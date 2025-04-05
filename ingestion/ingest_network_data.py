@@ -1,34 +1,40 @@
-from kafka import KafkaConsumer
-import psycopg2
+"""
+Network data ingestion module.
+"""
+import asyncio
+from aiokafka import AIOKafkaConsumer
 import json
-from config.settings import DATABASE, KAFKA
+import logging
+from config.settings import KAFKA, DATABASE
+from storage.mock_database import mock_db
 
-def ingest_network_data():
-    """Ingest network data from Kafka into PostgreSQL."""
-    consumer = KafkaConsumer(
-        KAFKA['topics']['network'],
-        bootstrap_servers=KAFKA['bootstrap_servers'],
-        value_deserializer=lambda x: json.loads(x.decode('utf-8'))
-    )
+logger = logging.getLogger(__name__)
 
-    conn = psycopg2.connect(
-        host=DATABASE['host'],
-        port=DATABASE['port'],
-        user=DATABASE['user'],
-        password=DATABASE['password'],
-        dbname=DATABASE['db_name']
-    )
-    cursor = conn.cursor()
-
-    for message in consumer:
-        data = message.value
-        cursor.execute(
-            "INSERT INTO network_data (traffic_1, traffic_2, traffic_3) VALUES (%s, %s, %s)",
-            (data['traffic_1'], data['traffic_2'], data['traffic_3'])
+async def ingest_network_data():
+    try:
+        consumer = AIOKafkaConsumer(
+            KAFKA['topics']['network'],
+            bootstrap_servers=KAFKA['bootstrap_servers'][0],
+            auto_offset_reset='earliest',
+            value_deserializer=lambda x: json.loads(x.decode('utf-8'))
         )
-        conn.commit()
 
-    conn.close()
+        await consumer.start()
+        logger.info("Starting network data ingestion...")
+        
+        try:
+            async for message in consumer:
+                data = message.value
+                logger.debug(f"Received network data: {data}")
+                
+                # Store in mock database
+                mock_db.insert_network_data(data)
+        finally:
+            await consumer.stop()
+            
+    except Exception as e:
+        logger.error(f"Error in network data ingestion: {e}")
+        raise
 
 if __name__ == "__main__":
-    ingest_network_data()
+    asyncio.run(ingest_network_data())
