@@ -1,34 +1,40 @@
-from kafka import KafkaConsumer
-import psycopg2
+"""
+Sensor data ingestion module.
+"""
+import asyncio
+from aiokafka import AIOKafkaConsumer
 import json
-from config.settings import DATABASE, KAFKA
+import logging
+from config.settings import KAFKA, DATABASE
+from storage.mock_database import mock_db
 
-def ingest_sensor_data():
-    """Ingest sensor data from Kafka into PostgreSQL."""
-    consumer = KafkaConsumer(
-        KAFKA['topics']['sensor'],
-        bootstrap_servers=KAFKA['bootstrap_servers'],
-        value_deserializer=lambda x: json.loads(x.decode('utf-8'))
-    )
+logger = logging.getLogger(__name__)
 
-    conn = psycopg2.connect(
-        host=DATABASE['host'],
-        port=DATABASE['port'],
-        user=DATABASE['user'],
-        password=DATABASE['password'],
-        dbname=DATABASE['db_name']
-    )
-    cursor = conn.cursor()
-
-    for message in consumer:
-        data = message.value
-        cursor.execute(
-            "INSERT INTO sensor_data (sensor_1, sensor_2, sensor_3) VALUES (%s, %s, %s)",
-            (data['sensor_1'], data['sensor_2'], data['sensor_3'])
+async def ingest_sensor_data():
+    try:
+        consumer = AIOKafkaConsumer(
+            KAFKA['topics']['sensor'],
+            bootstrap_servers=KAFKA['bootstrap_servers'][0],
+            auto_offset_reset='earliest',
+            value_deserializer=lambda x: json.loads(x.decode('utf-8'))
         )
-        conn.commit()
 
-    conn.close()
+        await consumer.start()
+        logger.info("Starting sensor data ingestion...")
+        
+        try:
+            async for message in consumer:
+                data = message.value
+                logger.debug(f"Received sensor data: {data}")
+                
+                # Store in mock database
+                mock_db.insert_sensor_data(data)
+        finally:
+            await consumer.stop()
+            
+    except Exception as e:
+        logger.error(f"Error in sensor data ingestion: {e}")
+        raise
 
 if __name__ == "__main__":
-    ingest_sensor_data()
+    asyncio.run(ingest_sensor_data())

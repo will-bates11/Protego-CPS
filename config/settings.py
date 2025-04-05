@@ -3,7 +3,8 @@ DATABASE = {
     "port": 5432,
     "user": "cps_user",
     "password": "secure_password",
-    "db_name": "cps_data"
+    "db_name": "cps_data",
+    "mock": True
 }
 
 KAFKA = {
