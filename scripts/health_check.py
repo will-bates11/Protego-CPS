@@ -9,7 +9,6 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config.settings import DATABASE, KAFKA
-from storage.mock_database import mock_db
 
 
 def check_database():
