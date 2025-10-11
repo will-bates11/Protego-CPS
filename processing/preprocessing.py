@@ -10,7 +10,19 @@ def load_data(table_name):
     """
     if DATABASE.get('mock', False):
         # Use mock database
-        from storage.mock_database import mock_db
+        try:
+            from storage.mock_database import mock_db
+        except ImportError:
+            # Fallback mock_db implementation
+            class MockDB:
+                def get_sensor_data(self):
+                    # Return an empty DataFrame or dummy data
+                    return pd.DataFrame({'sensor_id': [], 'value': [], 'timestamp': []})
+                def get_network_data(self):
+                    return pd.DataFrame({'network_id': [], 'status': [], 'timestamp': []})
+                def get_application_data(self):
+                    return pd.DataFrame({'app_id': [], 'metric': [], 'timestamp': []})
+            mock_db = MockDB()
         if table_name == 'sensor_data':
             return mock_db.get_sensor_data()
         elif table_name == 'network_data':
