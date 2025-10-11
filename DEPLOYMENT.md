@@ -149,6 +149,9 @@ python scripts/main.py
 ## Testing the Deployment
 
 ```bash
+# Validate setup (checks directories, config, modules)
+python scripts/validate_setup.py
+
 # Run health check
 python scripts/health_check.py
 

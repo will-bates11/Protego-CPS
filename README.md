@@ -116,6 +116,9 @@ See `requirements.txt` for the complete list.
 ## Testing
 
 ```bash
+# Validate setup before running
+python scripts/validate_setup.py
+
 # Run health check
 python scripts/health_check.py
 
