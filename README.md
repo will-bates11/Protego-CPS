@@ -98,7 +98,7 @@ DEPLOYMENT.md          # Production deployment guide
 - numpy==1.24.2
 - scikit-learn==1.5.0
 - aiokafka==0.8.0
-- psycopg2==2.9.6
+- psycopg2-binary==2.9.6
 - joblib==1.3.0
 
 See `requirements.txt` for the complete list.
