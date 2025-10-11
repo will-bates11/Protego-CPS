@@ -71,8 +71,7 @@ def validate_python_files():
         'detection.correlation',
         'ingestion.ingest_sensor_data',
         'processing.preprocessing',
-        'processing.feature_extraction',
-        'storage.mock_database'
+        'processing.feature_extraction'
     ]
     
     failed = []
