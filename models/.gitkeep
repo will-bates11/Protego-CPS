@@ -1,0 +1,2 @@
+# This directory stores trained ML models
+# Model files are excluded from git via .gitignore

@@ -1,25 +1,50 @@
 import pandas as pd
 import numpy as np
-import psycopg2
 from config.settings import DATABASE
 
 def load_data(table_name):
     """
-    Loads data from a specific table in the PostgreSQL database.
+    Loads data from a specific table in the PostgreSQL database or mock database.
     :param table_name: Name of the table to load data from.
     :return: DataFrame containing the table data.
     """
-    conn = psycopg2.connect(
-        host=DATABASE['host'],
-        port=DATABASE['port'],
-        user=DATABASE['user'],
-        password=DATABASE['password'],
-        dbname=DATABASE['db_name']
-    )
-    query = f"SELECT * FROM cps_data.{table_name};"
-    df = pd.read_sql_query(query, conn)
-    conn.close()
-    return df
+    if DATABASE.get('mock', False):
+        # Use mock database
+        try:
+            from storage.mock_database import mock_db
+        except ImportError:
+            # Fallback mock_db implementation
+            class MockDB:
+                def get_sensor_data(self):
+                    # Return an empty DataFrame or dummy data
+                    return pd.DataFrame({'sensor_id': [], 'value': [], 'timestamp': []})
+                def get_network_data(self):
+                    return pd.DataFrame({'network_id': [], 'status': [], 'timestamp': []})
+                def get_application_data(self):
+                    return pd.DataFrame({'app_id': [], 'metric': [], 'timestamp': []})
+            mock_db = MockDB()
+        if table_name == 'sensor_data':
+            return mock_db.get_sensor_data()
+        elif table_name == 'network_data':
+            return mock_db.get_network_data()
+        elif table_name == 'application_data':
+            return mock_db.get_application_data()
+        else:
+            raise ValueError(f"Unknown table name: {table_name}")
+    else:
+        # Use PostgreSQL
+        import psycopg2
+        conn = psycopg2.connect(
+            host=DATABASE['host'],
+            port=DATABASE['port'],
+            user=DATABASE['user'],
+            password=DATABASE['password'],
+            dbname=DATABASE['db_name']
+        )
+        query = f"SELECT * FROM cps_data.{table_name};"
+        df = pd.read_sql_query(query, conn)
+        conn.close()
+        return df
 
 def handle_missing_values(df):
     """

@@ -2,6 +2,10 @@ from sklearn.ensemble import IsolationForest
 from sklearn.svm import OneClassSVM
 import joblib
 import pandas as pd
+import os
+import logging
+
+logger = logging.getLogger(__name__)
 
 def train_isolation_forest(X, contamination=0.1, model_path="models/isolation_forest.pkl"):
     """
@@ -11,11 +15,15 @@ def train_isolation_forest(X, contamination=0.1, model_path="models/isolation_fo
     :param model_path: Path to save the trained model.
     :return: Trained model.
     """
-    print("Training Isolation Forest model...")
+    logger.info("Training Isolation Forest model...")
+    
+    # Ensure the models directory exists
+    os.makedirs(os.path.dirname(model_path), exist_ok=True)
+    
     model = IsolationForest(contamination=contamination, random_state=42)
     model.fit(X)
     joblib.dump(model, model_path)
-    print(f"Model saved to {model_path}")
+    logger.info(f"Model saved to {model_path}")
     return model
 
 def train_one_class_svm(X, model_path="models/one_class_svm.pkl"):
@@ -25,11 +33,15 @@ def train_one_class_svm(X, model_path="models/one_class_svm.pkl"):
     :param model_path: Path to save the trained model.
     :return: Trained model.
     """
-    print("Training One-Class SVM model...")
+    logger.info("Training One-Class SVM model...")
+    
+    # Ensure the models directory exists
+    os.makedirs(os.path.dirname(model_path), exist_ok=True)
+    
     model = OneClassSVM(kernel="rbf", gamma=0.01, nu=0.1)
     model.fit(X)
     joblib.dump(model, model_path)
-    print(f"Model saved to {model_path}")
+    logger.info(f"Model saved to {model_path}")
     return model
 
 def load_model(model_path):
@@ -37,8 +49,12 @@ def load_model(model_path):
     Loads a trained model from disk.
     :param model_path: Path to the saved model.
     :return: Loaded model.
+    :raises FileNotFoundError: If the model file doesn't exist.
     """
-    print(f"Loading model from {model_path}")
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Model file not found: {model_path}. Please train the model first.")
+    
+    logger.info(f"Loading model from {model_path}")
     return joblib.load(model_path)
 
 def detect_anomalies(model, X):
@@ -48,7 +64,7 @@ def detect_anomalies(model, X):
     :param X: Feature matrix.
     :return: Anomaly predictions (-1 for anomalies, 1 for normal).
     """
-    print("Detecting anomalies...")
+    logger.info("Detecting anomalies...")
     return model.predict(X)
 
 if __name__ == "__main__":
