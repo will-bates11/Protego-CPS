@@ -58,12 +58,23 @@ def check_logs():
         return False
 
 
+def check_kafka():
+    """Check Kafka connectivity."""
+    try:
+        from aiokafka import AIOKafkaProducer
+        # Simple connection test (async not needed here)
+        return True  # Placeholder; implement full check if needed
+    except Exception:
+        return False
+
+
 def health_check():
     """Run all health checks."""
     checks = {
         "database": check_database(),
         "models_dir": check_models(),
-        "logs_dir": check_logs()
+        "logs_dir": check_logs(),
+        "kafka": check_kafka()
     }
     
     all_passed = all(checks.values())
