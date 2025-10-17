@@ -25,3 +25,12 @@ LOGGING = {
     "log_file": os.getenv("LOG_FILE", "logs/cps_detection.log"),
     "log_level": os.getenv("LOG_LEVEL", "INFO")
 }
+
+def validate_config():
+    """Validate critical configuration."""
+    if not DATABASE['mock'] and not all([DATABASE['host'], DATABASE['user'], DATABASE['password']]):
+        raise ValueError("PostgreSQL config incomplete when DB_MOCK=False")
+    if not KAFKA['bootstrap_servers']:
+        raise ValueError("Kafka bootstrap servers required")
+
+validate_config()
