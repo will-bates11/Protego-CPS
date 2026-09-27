@@ -16,9 +16,10 @@ import json
 import logging
 import math
 import re
-from collections import Counter
+import time
 from datetime import UTC, datetime, timedelta
 
+from protego_cps import metrics
 from protego_cps.config.settings import INGESTION, KAFKA
 from protego_cps.layers import (
     DEFAULT_SOURCE_ID,
@@ -38,9 +39,6 @@ LAYER_FIELDS = FIELDS
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 
 _SOURCE_ID = re.compile(SOURCE_ID_PATTERN)
-
-# Rejected message counts keyed by (layer, reason), for monitoring.
-rejected_messages = Counter()
 
 
 class MessageRejected(ValueError):
@@ -130,7 +128,7 @@ def handle_message(layer, message, max_bytes):
         values = parse_message(layer, message.value, max_bytes)
     except MessageRejected as e:
         reason = str(e)
-        rejected_messages[(layer, reason)] += 1
+        metrics.MESSAGES_REJECTED.inc(layer=layer, reason=reason)
         logger.warning(
             "Rejected %s message (topic=%s partition=%s offset=%s): %s",
             layer,
@@ -168,24 +166,31 @@ async def consume_layer(layer, consumer_factory=None, storage=None):
     consumer = consumer_factory(KAFKA["topics"][layer])
     try:
         await consumer.start()
+        metrics.CONSUMER_UP.set(1, layer=layer)
         logger.info("Starting %s data ingestion", layer)
         while True:
             batches = await consumer.getmany(timeout_ms=timeout_ms, max_records=batch_size)
             if not batches:
                 continue
             records = []
+            consumed = 0
             for messages in batches.values():
                 for message in messages:
+                    consumed += 1
                     record = handle_message(layer, message, max_bytes)
                     if record is not None:
                         records.append(record)
+            metrics.MESSAGES_CONSUMED.inc(consumed, layer=layer)
             if records:
                 # Storage calls block, so they run off the event loop.
                 await asyncio.to_thread(storage.insert_records, layer, records)
+                metrics.RECORDS_STORED.inc(len(records), layer=layer)
+                metrics.LAST_BATCH_STORED.set(time.time(), layer=layer)
             # Commit only after the batch is stored (at-least-once delivery).
             await consumer.commit()
     except Exception as e:
         logger.error("Error in %s data ingestion: %s", layer, e)
         raise
     finally:
+        metrics.CONSUMER_UP.set(0, layer=layer)
         await consumer.stop()

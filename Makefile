@@ -50,7 +50,7 @@ docker:
 	test "$$(docker run --rm protego-cps:ci id -u)" != "0"
 	test "$$(docker run --rm protego-cps:ci ls -A /app | tr '\n' ' ')" = "logs models "
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-validate
-	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-health
+	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-health --skip-kafka
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps evaluate --windows 20 > /dev/null
 
 format:

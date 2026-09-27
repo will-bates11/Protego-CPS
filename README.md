@@ -98,7 +98,7 @@ Installing the package provides these commands:
 | `protego-cps prune --days N` | Delete records and findings older than N days |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
 | `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report |
-| `protego-cps-health` | Check database, directories and Kafka client availability |
+| `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection service's readiness |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
 
@@ -112,7 +112,8 @@ Runtime and development dependencies are declared in `pyproject.toml`. Python 3.
 
 - ✅ Environment variable configuration
 - ✅ Docker and Docker Compose support
-- ✅ Health check command (Kafka connectivity is not checked yet, see #18)
+- ✅ Health, readiness and Prometheus metrics endpoints for the detection service
+- ✅ Findings stored in PostgreSQL and optionally published as Kafka alerts
 - ✅ CI/CD pipeline with GitHub Actions
 - ✅ Mock database mode for testing
 - ✅ Comprehensive error handling

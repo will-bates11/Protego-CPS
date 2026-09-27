@@ -299,3 +299,24 @@ def test_database_and_service_overrides():
     s = load(DB_MOCK="true", DB_AUTO_MIGRATE="no", RETENTION_DAYS="90")
     assert s.database["auto_migrate"] is False
     assert s.service["retention_days"] == 90.0
+
+
+def test_status_and_alert_defaults():
+    s = load(DB_MOCK="true")
+    assert s.status == {"bind": "127.0.0.1", "port": 8000}
+    assert s.alerts == {"topic": None, "min_severity": "medium"}
+
+
+def test_status_and_alert_overrides():
+    s = load(DB_MOCK="true", STATUS_PORT="0", ALERT_TOPIC="cps_alerts", ALERT_MIN_SEVERITY="HIGH")
+    assert s.status["port"] == 0
+    assert s.alerts == {"topic": "cps_alerts", "min_severity": "high"}
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("ALERT_TOPIC", "bad topic!"), ("ALERT_MIN_SEVERITY", "critical"), ("STATUS_PORT", "70000")],
+)
+def test_invalid_status_and_alert_settings(name, value):
+    with pytest.raises(ConfigError, match=name):
+        load(DB_MOCK="true", **{name: value})

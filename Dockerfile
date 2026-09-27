@@ -29,7 +29,8 @@ RUN mkdir -p logs models && chown protego:protego logs models
 
 USER 10001:10001
 
+# Matches the default command: readiness of the running detection service.
 HEALTHCHECK --interval=30s --timeout=15s --start-period=30s --retries=3 \
-    CMD ["protego-cps-health"]
+    CMD ["protego-cps-health", "--service"]
 
 CMD ["protego-cps", "detect"]

@@ -13,6 +13,7 @@ include its value.
 """
 
 import os
+import re
 from dataclasses import dataclass, field
 
 from protego_cps.config.errors import ConfigError
@@ -39,6 +40,8 @@ class Settings:
     detection: dict = field(default_factory=dict)
     correlation: dict = field(default_factory=dict)
     service: dict = field(default_factory=dict)
+    status: dict = field(default_factory=dict)
+    alerts: dict = field(default_factory=dict)
     # Excluded from repr so the key never appears in logs or tracebacks.
     model_signing_key: bytes | None = field(default=None, repr=False)
 
@@ -281,6 +284,29 @@ def _service(env):
     }
 
 
+_SEVERITIES = ("low", "medium", "high")
+_TOPIC = re.compile(r"[A-Za-z0-9._-]{1,249}")
+
+
+def _status(env):
+    return {
+        # The listener has no authentication; keep it on loopback unless a
+        # trusted scraper on another host needs it.
+        "bind": _required(env, "STATUS_BIND", "127.0.0.1"),
+        "port": _int(env, "STATUS_PORT", 8000, 0, 65535),
+    }
+
+
+def _alerts(env):
+    topic = _get(env, "ALERT_TOPIC", "")
+    if topic and not _TOPIC.fullmatch(topic):
+        raise ConfigError("ALERT_TOPIC must be a valid Kafka topic name")
+    severity = _get(env, "ALERT_MIN_SEVERITY", "medium").lower()
+    if severity not in _SEVERITIES:
+        raise ConfigError(f"ALERT_MIN_SEVERITY must be one of {', '.join(_SEVERITIES)}")
+    return {"topic": topic or None, "min_severity": severity}
+
+
 def _signing_key(env):
     key = _secret(env, "MODEL_SIGNING_KEY")
     if not key:
@@ -307,6 +333,8 @@ def load_settings(env=None):
         detection=_detection(env),
         correlation=_correlation(env),
         service=_service(env),
+        status=_status(env),
+        alerts=_alerts(env),
         model_signing_key=_signing_key(env),
     )
 
@@ -325,3 +353,5 @@ INGESTION = SETTINGS.ingestion
 DETECTION = SETTINGS.detection
 CORRELATION = SETTINGS.correlation
 SERVICE = SETTINGS.service
+STATUS = SETTINGS.status
+ALERTS = SETTINGS.alerts
