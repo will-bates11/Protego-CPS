@@ -32,4 +32,4 @@ USER 10001:10001
 HEALTHCHECK --interval=30s --timeout=15s --start-period=30s --retries=3 \
     CMD ["protego-cps-health"]
 
-CMD ["protego-cps"]
+CMD ["protego-cps", "detect"]

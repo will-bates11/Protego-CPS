@@ -22,11 +22,14 @@ cd Protego-CPS
 cp .env.example .env
 # Edit .env
 
-# Start Kafka, PostgreSQL and the pipeline
+# Start Kafka, PostgreSQL and the detection service
 docker compose up -d
 
-# Also start the synthetic data generator
+# Optionally start the synthetic data generator (1% of rounds carry an anomaly)
 docker compose --profile testdata up -d
+
+# Once enough normal data is stored (TRAIN_MIN_RECORDS per layer), train the models
+docker compose --profile train run --rm trainer
 
 # Check service health and logs
 docker compose ps
@@ -36,18 +39,18 @@ docker compose logs -f protego-cps
 This starts:
 - Kafka 4 as a single-node KRaft broker (no ZooKeeper)
 - PostgreSQL 18, initialized from `sql/database_setup.sql` on first start
-- The Protego CPS pipeline
+- The detection service (`protego-cps detect`), which ingests continuously and waits for models
 - The test data generator, only with `--profile testdata`
+- The trainer (`protego-cps train`), only when run with `--profile train`
 
 Notes:
 - Compose refuses to start if `DB_PASSWORD` or `MODEL_SIGNING_KEY` is missing from `.env`.
 - Images are pinned by version and digest. Services wait for Kafka and PostgreSQL health checks before starting.
 - Kafka (`9094`) and PostgreSQL (`5432`) are published on `127.0.0.1` only, for local tools. Inside the compose network Kafka uses plaintext without authentication; do not expose this stack beyond a single trusted host without enabling TLS/SASL on the broker and in the application.
-- Application logs go to stderr (`docker compose logs`); trained models are kept in the `models` volume.
+- Application logs go to stderr (`docker compose logs`); trained models are kept in the `models` volume, which only the trainer can write (the detection service mounts it read-only).
+- Retrain periodically (for example from a scheduler) with the same `run --rm trainer` command; the detection service loads the new models on its next cycle.
 
 PostgreSQL data lives in the `postgres18_data` volume; the name carries the major version so a volume from another major is never mounted by accident. A `postgres_data` volume left from an earlier version of this stack (PostgreSQL 15) is no longer used and can be removed with `docker volume rm protego-cps_postgres_data`.
-
-**Known limitation:** the pipeline currently ingests for a few seconds, runs one training and detection pass over the data stored so far, and exits (tracked in issue #6).
 
 ### Option 2: Manual Deployment
 
@@ -100,8 +103,11 @@ protego-cps-validate
 # Run health check
 protego-cps-health
 
-# Start the application
-protego-cps
+# Start ingestion and detection (runs until stopped)
+protego-cps detect
+
+# In another shell, once enough normal data is stored, train the models
+protego-cps train
 ```
 
 ## Environment Variables
@@ -142,8 +148,27 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `DETECTOR_RANDOM_STATE` | Seed for reproducible training | 42 |
 | `CORRELATION_WINDOW_SECONDS` | Length of the time windows used to correlate anomalies across layers | 60 |
 | `CORRELATION_MIN_LAYERS` | Anomalous layers needed in one window to mark it correlated (1-3) | 2 |
-| `MODEL_SIGNING_KEY` | Secret of at least 32 characters used to sign and verify model files. Required by `protego-cps`. | none |
+| `DETECT_INTERVAL_SECONDS` | Seconds between detection cycles | 30 |
+| `DETECT_MAX_RECORDS` | Records scored per layer per cycle | 10000 |
+| `TRAIN_WINDOW_HOURS` | How far back `protego-cps train` reads records | 24 |
+| `TRAIN_MIN_RECORDS` | Minimum records per layer to train | 50 |
+| `TRAIN_MAX_RECORDS` | Maximum records per layer to train on | 200000 |
+| `MODEL_SIGNING_KEY` | Secret of at least 32 characters used to sign and verify model files. Required by `protego-cps detect`, `train` and `demo`. | none |
 | `MODEL_SIGNING_KEY_FILE` | Path to a file containing the signing key, as an alternative to `MODEL_SIGNING_KEY` | none |
+
+## Running detection
+
+`protego-cps detect` runs until it receives SIGTERM or SIGINT, then shuts down cleanly (exit status 0). It runs one Kafka consumer per layer and, every `DETECT_INTERVAL_SECONDS`, a detection cycle:
+
+1. Load any model whose manifest changed. A model that fails verification is not used; a previously verified model for that layer stays in use.
+2. Score the records stored since the previous cycle (at most `DETECT_MAX_RECORDS` per layer per cycle; cycles repeat immediately while there is a backlog). Records a model was trained on are never scored.
+3. Correlate anomalies and store findings in `cps_data.anomalies`. A window is only reported once it has closed (window end plus one window of grace), so a window spanning two cycles is still correlated. Findings are also logged: correlated ones at WARNING, single-layer ones at INFO.
+
+Until all three models exist the service keeps ingesting and logs that it is waiting for `protego-cps train`. If a consumer or a detection cycle fails, the service exits with status 1 so the supervisor restarts it.
+
+`protego-cps train` trains every layer on the records stored in the last `TRAIN_WINDOW_HOURS` and fails without writing anything if any layer has fewer than `TRAIN_MIN_RECORDS`. Train on a period believed to be free of attacks: the threshold assumes the training data is normal.
+
+Each stored finding has `anomaly_layer` set to the layers involved (for example `sensor,network`) and `anomaly_details` holding the finding as JSON (window, severity, correlated flag, and per-layer counts, lowest scores and record ids).
 
 ## Ingestion and storage
 
@@ -315,8 +340,8 @@ docker compose down
 docker compose up -d --build
 
 # Restart services (Manual)
-# Stop the application, then restart with:
-protego-cps
+# Stop the service, then restart with:
+protego-cps detect
 ```
 
 ## Support

@@ -152,7 +152,7 @@ def main():
         print("=" * 60)
         print()
         print("To start the application:")
-        print("  protego-cps")
+        print("  protego-cps detect    (or: protego-cps demo, with DB_MOCK=true)")
         print()
         print("To generate test data:")
         print("  protego-cps-generate")

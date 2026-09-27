@@ -38,6 +38,7 @@ class Settings:
     ingestion: dict = field(default_factory=dict)
     detection: dict = field(default_factory=dict)
     correlation: dict = field(default_factory=dict)
+    service: dict = field(default_factory=dict)
     # Excluded from repr so the key never appears in logs or tracebacks.
     model_signing_key: bytes | None = field(default=None, repr=False)
 
@@ -250,6 +251,16 @@ def _correlation(env):
     }
 
 
+def _service(env):
+    return {
+        "detect_interval_seconds": _float(env, "DETECT_INTERVAL_SECONDS", 30.0, 1.0, 3600.0),
+        "detect_max_records": _int(env, "DETECT_MAX_RECORDS", 10000, 1, 1_000_000),
+        "train_window_hours": _float(env, "TRAIN_WINDOW_HOURS", 24.0, 0.01, 24.0 * 366),
+        "train_min_records": _int(env, "TRAIN_MIN_RECORDS", 50, 1, 10_000_000),
+        "train_max_records": _int(env, "TRAIN_MAX_RECORDS", 200_000, 1, 10_000_000),
+    }
+
+
 def _signing_key(env):
     key = _secret(env, "MODEL_SIGNING_KEY")
     if not key:
@@ -275,6 +286,7 @@ def load_settings(env=None):
         ingestion=_ingestion(env),
         detection=_detection(env),
         correlation=_correlation(env),
+        service=_service(env),
         model_signing_key=_signing_key(env),
     )
 
@@ -292,3 +304,4 @@ MODEL_SIGNING_KEY = SETTINGS.model_signing_key
 INGESTION = SETTINGS.ingestion
 DETECTION = SETTINGS.detection
 CORRELATION = SETTINGS.correlation
+SERVICE = SETTINGS.service
