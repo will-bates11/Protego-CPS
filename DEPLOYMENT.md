@@ -328,81 +328,75 @@ Trained models are stored with joblib, which uses Python pickle; loading a pickl
 
 ### Security
 
-1. **Change default passwords**: Update all default credentials in `.env` file
-2. **Use secrets management**: Consider using tools like HashiCorp Vault or AWS Secrets Manager
-3. **Enable TLS**: Set `KAFKA_SECURITY_PROTOCOL=SASL_SSL` (or `SSL`) with the matching `KAFKA_SSL_*` and `KAFKA_SASL_*` settings. PostgreSQL TLS is not yet configurable from the application.
-4. **Network isolation**: Use firewalls and VPCs to isolate services
-5. **Least privilege**: Ensure database user has minimal required permissions
-6. **Container image**: The image runs as an unprivileged user (uid 10001), contains only the installed application, and defines a `HEALTHCHECK` that runs `protego-cps-health`. Build it with `make docker`, which also verifies these properties.
+1. **Secrets**: generate a unique `DB_PASSWORD`, `MODEL_SIGNING_KEY` and Kafka credentials per deployment, and supply them through `*_FILE` variables from a secrets manager rather than plain environment variables where possible. Placeholder passwords are rejected.
+2. **Kafka TLS and authentication**: set `KAFKA_SECURITY_PROTOCOL=SASL_SSL` (or `SSL`) with the matching `KAFKA_SSL_*` and `KAFKA_SASL_*` settings; see the TLS compose override above.
+3. **PostgreSQL TLS**: the driver (libpq) reads the standard `PGSSLMODE` and `PGSSLROOTCERT` environment variables. Set `PGSSLMODE=verify-full` and `PGSSLROOTCERT` to the server's CA file to require an encrypted, verified connection.
+4. **Least privilege**: run the services with `DB_AUTO_MIGRATE=false` and a database user limited to `SELECT, INSERT, DELETE` on the `cps_data` tables, and apply migrations separately (see "Schema migrations").
+5. **Network isolation**: keep Kafka, PostgreSQL and the status endpoints on private networks.
+6. **Container image**: the image runs as an unprivileged user (uid 10001), contains only the installed application with hash-pinned dependencies, and its `HEALTHCHECK` runs `protego-cps-health --service`. `make docker` builds it and verifies these properties.
+7. **Model files**: only the trainer should be able to write `MODEL_DIR`; the detection service needs read access only (the compose stack mounts it read-only).
 
-### High Availability
+### Availability and Scaling
 
-1. **Multiple Kafka brokers**: Run at least 3 Kafka brokers for fault tolerance
-2. **PostgreSQL replication**: Set up primary-replica configuration
-3. **Load balancing**: Use a load balancer for multiple application instances
-4. **Health checks**: Configure orchestration tools to use `protego-cps-health`
+1. **One detection service per database.** Each `protego-cps detect` instance scores every newly stored record, so a second instance would duplicate every finding and alert. Run exactly one, under a supervisor that restarts it (the compose stack uses `restart: unless-stopped`; the service exits with status 1 on consumer or storage failures so it gets restarted).
+2. **Ingestion throughput** (experimental): `protego-cps detect --no-ingest` runs detection without consuming Kafka, so ingestion can run in other processes. The only separate ingestion entry points today are the per-layer modules (`python -m protego_cps.ingestion.ingest_sensor_data`, and `ingest_network_data` and `ingest_application_data`); they share the consumer group, so Kafka divides a topic's partitions between them, but they do not configure logging, apply migrations or serve a status endpoint. A supported `ingest` command is tracked in #33. Otherwise, raise `INGEST_BATCH_SIZE` for higher message rates.
+3. **Kafka**: run at least three brokers with replication for fault tolerance. The consumers use one consumer group, so multiple partitions per topic are consumed correctly.
+4. **PostgreSQL**: use a replicated primary with backups (see "Backup"), and set `RETENTION_DAYS` so tables do not grow without bound.
 
 ### Monitoring and Logging
 
-1. **Centralized logging**: forward container stderr to your log platform. Correlated findings are logged at WARNING.
-2. **Metrics**: scrape `/metrics` (see "Monitoring" below).
+1. **Logs**: forward container stderr to your log platform. Correlated findings are logged at WARNING.
+2. **Metrics**: scrape `/metrics` (see "Monitoring").
 3. **Alerting**: consume the alert topic (`ALERT_TOPIC`), and alert on the metrics for service failures, stalled ingestion, rejected messages and rejected models.
-
-### Scaling
-
-1. **Horizontal scaling**: Run multiple instances of the application
-2. **Kafka partitioning**: Increase topic partitions for higher throughput
-3. **Database optimization**: Add indexes and tune PostgreSQL for your workload
-4. **Model caching**: Consider caching loaded models in memory
 
 ## Testing the Deployment
 
 ```bash
-# Validate setup (checks directories, config, modules)
+# Validate configuration and create runtime directories
 protego-cps-validate
 
-# Run health check
+# Check database, Kafka and directories; then the running service's readiness
 protego-cps-health
+protego-cps-health --service
 
-# Generate test data
-protego-cps-generate
+# Send synthetic data with labelled anomalies from three simulated devices
+protego-cps-generate --anomaly-rate 0.01 --sources 3
 
-# Monitor logs
-tail -f logs/cps_detection.log
-
-# Check Docker logs (if using Docker)
+# Follow the service (Docker)
 docker compose logs -f protego-cps
 ```
 
 ## Troubleshooting
 
-### Application won't start
+### A command exits immediately with "Configuration error"
 
-1. Check logs: `tail -f logs/cps_detection.log`
-2. Verify environment variables are set correctly
-3. Run `protego-cps-validate` to check configuration and create the log and model directories
-4. Check database connectivity: `psql -h $DB_HOST -U $DB_USER -d $DB_NAME`
-5. Verify Kafka is accessible: Check Kafka broker logs
+The message names the variable that is missing or invalid (exit status 2). Secret values are never printed. `protego-cps-validate` checks the whole configuration.
 
-### No data being processed
+### The detection service reports unhealthy
 
-1. Verify Kafka topics exist and have data
-2. Check consumer group lag
-3. Ensure data generator is running
-4. Verify network connectivity between services
+`protego-cps-health --service` (or `/readyz`) lists the failing checks:
 
-### Models not found
+- `model_<layer>`: no verified model yet. Run `protego-cps train` (compose: `docker compose --profile train run --rm trainer`). If a model exists but is rejected, the log says why (for example a signature mismatch after `MODEL_SIGNING_KEY` changed, or a model from an older version that needs retraining).
+- `consumer_<layer>`: the Kafka consumer is not running; check broker connectivity and credentials with `protego-cps-health`.
+- `detection_loop`: no detection cycle completed recently; check the service logs.
 
-1. Run the training phase first (initial run of main.py)
-2. Check `models/` directory permissions
-3. Verify sufficient disk space
+### Training fails with "Not enough records"
+
+Each layer needs at least `TRAIN_MIN_RECORDS` records within the last `TRAIN_WINDOW_HOURS`. Check that ingestion is running (`protego_records_stored_total`) and that producers send all three layers.
+
+### No data is being stored
+
+1. Check `protego_messages_rejected_total`; rejected messages are also logged with their reason.
+2. Check that the topics exist and receive data, and the consumer group's lag: `kafka-consumer-groups.sh --describe --group protego-cps`.
+3. Check database connectivity with `protego-cps-health`.
+
+### Too many findings or alerts
+
+Check the per-layer false positive rate (`protego_record_anomalies_total` divided by `protego_records_scored_total`). Retrain on a longer period of normal operation, lower `DETECTOR_CONTAMINATION`, raise `ALERT_MIN_SEVERITY`, or shorten `CORRELATION_WINDOW_SECONDS` if windows hold many records per layer (the service logs a warning when they do).
 
 ### High memory usage
 
-1. Reduce Kafka consumer batch size
-2. Adjust ML model parameters (e.g., contamination rate)
-3. Increase available system memory
-4. Consider data sampling for large datasets
+Lower `DETECT_MAX_RECORDS` and `INGEST_BATCH_SIZE`, or `TRAIN_MAX_RECORDS` for training. In mock mode, lower `MOCK_MAX_ROWS`.
 
 ## Maintenance
 
@@ -415,8 +409,6 @@ pg_dump -U cps_user cps_data > backup_$(date +%Y%m%d).sql
 # Backup models (includes the signed manifests)
 tar -czf models_backup_$(date +%Y%m%d).tar.gz models/
 
-# Backup logs
-tar -czf logs_backup_$(date +%Y%m%d).tar.gz logs/
 ```
 
 ### Upgrading PostgreSQL to a new major version
@@ -458,14 +450,14 @@ pip install --upgrade .
 docker compose down
 docker compose up -d --build
 
-# Restart services (Manual)
-# Stop the service, then restart with:
+# Restart services (manual installation): stop the service, apply
+# migrations, then start it again
+protego-cps migrate
 protego-cps detect
 ```
 
 ## Support
 
-For issues and questions:
-- Check the main [README.md](README.md)
-- Review logs in `logs/cps_detection.log`
-- Open an issue on GitHub
+- Usage and development: [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security issues: report privately as described in [SECURITY.md](SECURITY.md)
+- Everything else: open an issue on GitHub

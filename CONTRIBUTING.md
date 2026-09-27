@@ -1,0 +1,64 @@
+# Contributing
+
+## Setup
+
+Python 3.11 to 3.14 is supported. Docker is needed for the integration tests, the image checks and the dependency lock.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+## Validation
+
+The Makefile is the source of truth; CI runs the same targets.
+
+| Target | What it runs |
+|--------|--------------|
+| `make check` | Format check, lint, type check, tests with coverage, dependency audit |
+| `make integration` | Integration tests against a throwaway PostgreSQL container on `127.0.0.1:55432` |
+| `make docker` | Builds the image and checks it runs unprivileged, contains only runtime files and passes the validate, health and evaluate commands |
+| `make lock-check` | Fails if `requirements.txt` no longer matches `pyproject.toml` |
+| `make ci` | All of the above |
+| `make format` | Applies the formatter |
+
+Run `make ci` before pushing. Do not skip, disable or weaken a test or a security check to get a change through; fix the cause, or open an issue explaining why it cannot be fixed yet.
+
+## Dependencies
+
+Runtime and development dependencies are declared in `pyproject.toml`. The container image installs from `requirements.txt`, a hash-pinned lock generated inside the Python 3.14 image:
+
+- After changing dependencies in `pyproject.toml`, run `make lock` and commit `requirements.txt`.
+- `make lock-upgrade` moves every pin to the newest allowed version; run `make ci` afterwards.
+- Add a dependency only when the standard library or an existing dependency cannot reasonably do the job.
+
+## Database migrations
+
+The schema is created and changed only by the SQL files in `src/protego_cps/storage/migrations/`.
+
+- Add a new file named `NNNN_short_description.sql` with the next number; never edit a migration that has been pushed.
+- Each migration runs in its own transaction under an advisory lock, so do not use statements that cannot run in a transaction (for example `CREATE INDEX CONCURRENTLY`). A failing migration is rolled back completely.
+- Keep migrations backwards compatible with existing rows (defaults for new columns) and make them idempotent where PostgreSQL allows (`IF NOT EXISTS`).
+- Add or extend an integration test in `tests/test_postgres_storage.py`.
+
+## Code
+
+- Treat Kafka messages and all other external input as untrusted, and handle malformed input without stopping long-running processes.
+- Never log secrets or message contents.
+- Add tests with every change; tests must not need network access unless marked `integration`.
+- Keep changes focused; unrelated refactoring belongs in its own change.
+
+## Documentation
+
+Update README.md and DEPLOYMENT.md with the change, and keep "Status and Known Limitations" in the README accurate: say plainly whether a behaviour is implemented, experimental or planned. Record notable changes under "Unreleased" in CHANGELOG.md.
+
+Do not use the em dash character (U+2014) anywhere in the repository, including commit messages. Check with:
+
+```bash
+git grep -n $'\u2014'
+```
+
+## Issues
+
+Report bugs and propose features through GitHub issues, with enough detail to act on: what happens, what should happen, how to reproduce, and the affected configuration. Report security problems privately as described in [SECURITY.md](SECURITY.md). Every known problem should be either fixed or tracked in an issue rather than left as a TODO comment.
