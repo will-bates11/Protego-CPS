@@ -5,11 +5,14 @@ import json
 import logging
 import os
 import tempfile
+from datetime import UTC, datetime
 
 import joblib
+import pandas as pd
 import sklearn
-from sklearn.ensemble import IsolationForest
-from sklearn.svm import OneClassSVM
+
+from protego_cps.layers import check_layer
+from protego_cps.processing.features import FEATURE_NAMES, build_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -146,45 +149,65 @@ def load_model(model_path, *, signing_key):
     return joblib.load(io.BytesIO(data))
 
 
-def train_isolation_forest(
-    X, contamination=0.1, model_path="models/isolation_forest.pkl", *, signing_key
-):
-    """
-    Trains an Isolation Forest model for anomaly detection.
-    :param X: Feature matrix.
-    :param contamination: Proportion of anomalies in the dataset.
-    :param model_path: Path to save the trained model.
-    :param signing_key: HMAC key used to sign the saved model.
-    :return: Trained model.
-    """
-    logger.info("Training Isolation Forest model...")
-    model = IsolationForest(contamination=contamination, random_state=42)
-    model.fit(X)
-    save_model(model, model_path, signing_key=signing_key)
-    return model
+class ModelMismatchError(Exception):
+    """A verified model does not match the current layer or feature definition."""
 
 
-def train_one_class_svm(X, model_path="models/one_class_svm.pkl", *, signing_key):
-    """
-    Trains a One-Class SVM model for anomaly detection.
-    :param X: Feature matrix.
-    :param model_path: Path to save the trained model.
-    :param signing_key: HMAC key used to sign the saved model.
-    :return: Trained model.
-    """
-    logger.info("Training One-Class SVM model...")
-    model = OneClassSVM(kernel="rbf", gamma=0.01, nu=0.1)
-    model.fit(X)
-    save_model(model, model_path, signing_key=signing_key)
-    return model
+BUNDLE_FORMAT = 1
 
 
-def detect_anomalies(model, X):
+def model_path(model_dir, layer):
+    return os.path.join(model_dir, f"{layer}_model.pkl")
+
+
+def _iso(value):
+    return None if value is None or pd.isna(value) else pd.Timestamp(value).isoformat()
+
+
+def train_layer(layer, records, detection, *, model_path, signing_key):
     """
-    Detects anomalies using a trained model.
-    :param model: Trained anomaly detection model.
-    :param X: Feature matrix.
-    :return: Anomaly predictions (-1 for anomalies, 1 for normal).
+    Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
+    :param records: Stored records for the layer (id, timestamp and fields).
+    :param detection: DETECTION settings dict.
+    :return: The saved bundle.
+    :raises ValueError: If there are no records to train on.
     """
-    logger.info("Detecting anomalies...")
-    return model.predict(X)
+    check_layer(layer)
+    if records.empty:
+        raise ValueError(f"No {layer} records to train on")
+    logger.info("Training %s model on %d records", layer, len(records))
+    pipeline = build_pipeline(layer, detection)
+    pipeline.fit(records)
+    bundle = {
+        "format": BUNDLE_FORMAT,
+        "layer": layer,
+        "feature_names": list(FEATURE_NAMES[layer]),
+        "detection": dict(detection),
+        "pipeline": pipeline,
+        "trained_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
+        "train_rows": int(len(records)),
+        "train_first_id": int(records["id"].min()) if "id" in records else None,
+        "train_last_id": int(records["id"].max()) if "id" in records else None,
+        "train_start": _iso(records["timestamp"].min()) if "timestamp" in records else None,
+        "train_end": _iso(records["timestamp"].max()) if "timestamp" in records else None,
+        "sklearn_version": sklearn.__version__,
+    }
+    save_model(bundle, model_path, signing_key=signing_key)
+    return bundle
+
+
+def load_layer_model(layer, model_path, *, signing_key):
+    """
+    Load and check a layer's bundle.
+    :raises ModelIntegrityError: If verification fails (see load_model).
+    :raises ModelMismatchError: If the bundle is for another layer, format or feature set.
+    """
+    check_layer(layer)
+    bundle = load_model(model_path, signing_key=signing_key)
+    if not isinstance(bundle, dict) or bundle.get("format") != BUNDLE_FORMAT:
+        raise ModelMismatchError(f"{model_path} is not a current model bundle; retrain")
+    if bundle.get("layer") != layer:
+        raise ModelMismatchError(f"{model_path} holds a {bundle.get('layer')} model, not {layer}")
+    if bundle.get("feature_names") != list(FEATURE_NAMES[layer]):
+        raise ModelMismatchError(f"{model_path} was trained on different features; retrain")
+    return bundle

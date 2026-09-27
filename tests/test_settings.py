@@ -31,6 +31,14 @@ def test_mock_mode_defaults():
     assert s.logging == {"log_file": "logs/cps_detection.log", "log_level": "INFO"}
     assert s.model_dir == "models"
     assert s.model_signing_key is None
+    assert s.ingestion == {"batch_size": 500, "flush_seconds": 1.0, "mock_max_rows": 100_000}
+    assert s.detection == {
+        "detector": "isolation_forest",
+        "contamination": 0.01,
+        "n_estimators": 200,
+        "nu": 0.01,
+        "random_state": 42,
+    }
 
 
 def test_database_mode_with_password():
@@ -215,3 +223,46 @@ def test_signing_key_not_in_repr():
     key = "k" * 40
     s = load(DB_MOCK="true", MODEL_SIGNING_KEY=key)
     assert key not in repr(s)
+
+
+# Ingestion and detection
+
+
+def test_detection_overrides():
+    s = load(
+        DB_MOCK="true",
+        DETECTOR="ONE_CLASS_SVM",
+        DETECTOR_CONTAMINATION="auto",
+        DETECTOR_NU="0.2",
+        DETECTOR_N_ESTIMATORS="50",
+    )
+    assert s.detection["detector"] == "one_class_svm"
+    assert s.detection["contamination"] == "auto"
+    assert s.detection["nu"] == 0.2
+    assert s.detection["n_estimators"] == 50
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("DETECTOR", "kmeans"),
+        ("DETECTOR_CONTAMINATION", "0"),
+        ("DETECTOR_CONTAMINATION", "0.9"),
+        ("DETECTOR_CONTAMINATION", "nan"),
+        ("DETECTOR_NU", "abc"),
+        ("DETECTOR_N_ESTIMATORS", "1"),
+        ("INGEST_BATCH_SIZE", "0"),
+        ("INGEST_FLUSH_SECONDS", "inf"),
+        ("MOCK_MAX_ROWS", "-5"),
+    ],
+)
+def test_invalid_numeric_and_choice_settings_rejected(name, value):
+    with pytest.raises(ConfigError, match=name):
+        load(DB_MOCK="true", **{name: value})
+
+
+def test_ingestion_overrides():
+    s = load(
+        DB_MOCK="true", INGEST_BATCH_SIZE="50", INGEST_FLUSH_SECONDS="0.25", MOCK_MAX_ROWS="10"
+    )
+    assert s.ingestion == {"batch_size": 50, "flush_seconds": 0.25, "mock_max_rows": 10}

@@ -8,19 +8,23 @@ import os
 import random
 import sys
 
-from protego_cps.config.settings import DATABASE, LOGGING, MODEL_DIR, MODEL_SIGNING_KEY
-from protego_cps.detection.anomaly_detection import (
-    detect_anomalies,
-    load_model,
-    train_isolation_forest,
+import numpy as np
+
+from protego_cps.config.settings import (
+    DATABASE,
+    DETECTION,
+    LOGGING,
+    MODEL_DIR,
+    MODEL_SIGNING_KEY,
 )
+from protego_cps.detection.anomaly_detection import load_layer_model, model_path, train_layer
 from protego_cps.detection.correlation import correlate_anomalies
 from protego_cps.ingestion.ingest_application_data import ingest_application_data
 from protego_cps.ingestion.ingest_network_data import ingest_network_data
 from protego_cps.ingestion.ingest_sensor_data import ingest_sensor_data
+from protego_cps.layers import LAYERS
 from protego_cps.logging_setup import configure_logging
-from protego_cps.processing.feature_extraction import extract_features
-from protego_cps.processing.preprocessing import preprocess_data
+from protego_cps.processing.features import score_records
 from protego_cps.storage import get_storage
 
 logger = logging.getLogger(__name__)
@@ -62,59 +66,22 @@ async def main():
         # Wait for some data to be ingested
         await asyncio.sleep(5)
 
-        # Preprocess data
-        logger.info("Preprocessing data...")
-        sensor_data = preprocess_data("sensor_data")
-        network_data = preprocess_data("network_data")
-        app_data = preprocess_data("application_data")
-
-        # Extract features
-        logger.info("Extracting features...")
-        X_sensor, _ = extract_features(sensor_data, "sensor")
-        X_network, _ = extract_features(network_data, "network")
-        X_app, _ = extract_features(app_data, "application")
-
-        # Train models
-        logger.info("Training models...")
-        models_dir = MODEL_DIR
-        train_isolation_forest(
-            X_sensor,
-            model_path=os.path.join(models_dir, "sensor_model.pkl"),
-            signing_key=MODEL_SIGNING_KEY,
-        )
-        train_isolation_forest(
-            X_network,
-            model_path=os.path.join(models_dir, "network_model.pkl"),
-            signing_key=MODEL_SIGNING_KEY,
-        )
-        train_isolation_forest(
-            X_app,
-            model_path=os.path.join(models_dir, "app_model.pkl"),
-            signing_key=MODEL_SIGNING_KEY,
-        )
-
-        # Load models and detect anomalies
-        logger.info("Detecting anomalies...")
-        sensor_model = load_model(
-            os.path.join(models_dir, "sensor_model.pkl"), signing_key=MODEL_SIGNING_KEY
-        )
-        network_model = load_model(
-            os.path.join(models_dir, "network_model.pkl"), signing_key=MODEL_SIGNING_KEY
-        )
-        app_model = load_model(
-            os.path.join(models_dir, "app_model.pkl"), signing_key=MODEL_SIGNING_KEY
-        )
-
-        sensor_anomalies = detect_anomalies(sensor_model, X_sensor)
-        network_anomalies = detect_anomalies(network_model, X_network)
-        app_anomalies = detect_anomalies(app_model, X_app)
+        # Train one pipeline per layer on the stored records, then score them
+        storage = get_storage()
+        results = {}
+        for layer in LAYERS:
+            records = storage.fetch_records(layer)
+            path = model_path(MODEL_DIR, layer)
+            train_layer(layer, records, DETECTION, model_path=path, signing_key=MODEL_SIGNING_KEY)
+            bundle = load_layer_model(layer, path, signing_key=MODEL_SIGNING_KEY)
+            results[layer] = score_records(bundle["pipeline"], records)
 
         # Correlate anomalies
         logger.info("Correlating anomalies across layers...")
         correlated_anomalies = correlate_anomalies(
-            sensor_anomalies, network_anomalies, app_anomalies
+            *(np.where(results[layer]["is_anomaly"], -1, 1) for layer in LAYERS)
         )
-        logger.info(f"Correlated Anomalies Detected: {sum(correlated_anomalies)}")
+        logger.info("Correlated Anomalies Detected: %d", sum(correlated_anomalies))
 
         # Cancel ingestion tasks
         sensor_task.cancel()

@@ -12,7 +12,6 @@ from protego_cps.ingestion import (
     ingest_network_data,
     ingest_sensor_data,
 )
-from protego_cps.processing.preprocessing import load_data
 from protego_cps.storage import create_storage
 from protego_cps.storage.mock_database import MockStorage
 
@@ -86,17 +85,6 @@ def test_create_storage_selects_backend():
     store = create_storage({"mock": True}, {"mock_max_rows": 7})
     assert isinstance(store, MockStorage)
     assert store.max_rows == 7
-
-
-def test_load_data_reads_shared_storage(storage):
-    storage.insert_records("network", [{"traffic_1": 1, "traffic_2": 2, "traffic_3": 3}])
-    assert load_data("network_data")["traffic_2"].tolist() == [2.0]
-
-
-@pytest.mark.parametrize("table", ["anomalies", "sensor_data; DROP TABLE x", "", "SENSOR_DATA"])
-def test_load_data_rejects_unknown_tables(table):
-    with pytest.raises(ValueError, match="Unknown table name"):
-        load_data(table)
 
 
 # Ingestion
