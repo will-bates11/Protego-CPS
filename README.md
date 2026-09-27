@@ -117,6 +117,9 @@ pip install -e ".[dev]"
 # Run the full local validation gate (format, lint, tests, dependency audit)
 make check
 
+# Everything CI runs, including the Docker image build and smoke test
+make ci
+
 # Or run the steps individually
 ruff format --check .
 ruff check .
