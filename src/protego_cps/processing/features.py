@@ -12,6 +12,8 @@ the imputer keeps every feature even when a column is entirely empty, so the
 model never sees NaN or infinite values.
 """
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
@@ -31,7 +33,7 @@ DERIVED = {
 FEATURE_NAMES = {layer: (*FIELDS[layer], *DERIVED[layer]) for layer in FIELDS}
 
 
-def derive_features(df, layer):
+def derive_features(df: pd.DataFrame, layer: str) -> pd.DataFrame:
     """
     Select a layer's measurement columns by name and add derived features.
     :param df: Records with at least the layer's fields; other columns are ignored.
@@ -59,7 +61,7 @@ def derive_features(df, layer):
     return X.loc[:, list(FEATURE_NAMES[layer])]
 
 
-def build_detector(detection):
+def build_detector(detection: dict[str, Any]) -> Any:
     """Create the unfitted detector described by DETECTION settings."""
     if detection["detector"] == "isolation_forest":
         return IsolationForest(
@@ -72,7 +74,7 @@ def build_detector(detection):
     raise ValueError(f"Unknown detector: {detection['detector']}")
 
 
-def build_pipeline(layer, detection):
+def build_pipeline(layer: str, detection: dict[str, Any]) -> Pipeline:
     """
     Build the unfitted pipeline for a layer.
     :param detection: DETECTION settings dict.
@@ -91,7 +93,7 @@ def build_pipeline(layer, detection):
     )
 
 
-def score_records(pipeline, df):
+def score_records(pipeline: Pipeline, df: pd.DataFrame) -> pd.DataFrame:
     """
     Score records with a fitted pipeline.
     :return: DataFrame with the input's id, timestamp and source_id (when present), "score"
@@ -119,7 +121,9 @@ HOLDOUT_SHARE = 0.2
 MIN_HOLDOUT_RECORDS = 50
 
 
-def calibrate(layer, detection, records, pipeline):
+def calibrate(
+    layer: str, detection: dict[str, Any], records: pd.DataFrame, pipeline: Pipeline
+) -> dict[str, float]:
     """
     Measure a layer model for correlation.
 

@@ -28,7 +28,7 @@ SOURCE_ID_MAX_LENGTH = 128
 SOURCE_ID_PATTERN = r"[A-Za-z0-9._:-]+"
 
 
-def check_layer(layer):
+def check_layer(layer: str) -> str:
     """Raise ValueError unless layer is one of LAYERS."""
     if layer not in FIELDS:
         raise ValueError(f"Unknown layer: {layer}")

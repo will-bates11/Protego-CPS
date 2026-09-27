@@ -5,7 +5,10 @@ PostgreSQL storage for the cps_data schema (sql/database_setup.sql).
 import json
 import logging
 import re
+from collections.abc import Iterable, Mapping
+from datetime import datetime
 from importlib import resources
+from typing import Any
 
 import pandas as pd
 import psycopg2
@@ -26,7 +29,7 @@ MIGRATION_LOCK_ID = 7_210_431_901
 _MIGRATION_FILE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
 
 
-def migration_files():
+def migration_files() -> list[tuple[int, str, str]]:
     """Return [(version, name, sql)] for the packaged migrations, in order."""
     found = []
     for entry in resources.files("protego_cps.storage").joinpath("migrations").iterdir():
@@ -69,7 +72,7 @@ class PostgresStorage:
             finally:
                 self._pool.putconn(conn, close=broken)
 
-    def insert_records(self, layer, records):
+    def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> None:
         """Insert validated records for a layer in one statement."""
         check_layer(layer)
         if not records:
@@ -100,12 +103,19 @@ class PostgresStorage:
 
         self._run(operation)
 
-    def fetch_records(self, layer, since=None, until=None, after_id=None, limit=None):
+    def fetch_records(
+        self,
+        layer: str,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        after_id: int | None = None,
+        limit: int | None = None,
+    ) -> pd.DataFrame:
         """Return a layer's records ordered by id, filtered by time window and/or id."""
         check_layer(layer)
         columns = ["id", "timestamp", "source_id", *FIELDS[layer]]
         conditions = []
-        params = []
+        params: list[Any] = []
         if since is not None:
             conditions.append(sql.SQL("{} >= %s").format(sql.Identifier("timestamp")))
             params.append(since)
@@ -135,7 +145,7 @@ class PostgresStorage:
 
         return pd.DataFrame(self._run(operation), columns=columns)
 
-    def insert_anomalies(self, anomalies):
+    def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None:
         """Store detection results in cps_data.anomalies."""
         if not anomalies:
             return
@@ -152,7 +162,7 @@ class PostgresStorage:
 
         self._run(operation)
 
-    def delete_before(self, cutoff):
+    def delete_before(self, cutoff: datetime) -> int:
         """
         Delete records and anomalies older than cutoff (naive UTC).
         :return: Number of rows deleted.
@@ -173,7 +183,7 @@ class PostgresStorage:
 
         return self._run(operation)
 
-    def migrate(self):
+    def migrate(self) -> list[str]:
         """
         Apply packaged migrations that have not been applied yet.
 
@@ -210,7 +220,7 @@ class PostgresStorage:
                 applied.append(name)
         return applied
 
-    def count(self, layer):
+    def count(self, layer: str) -> int:
         check_layer(layer)
         query = sql.SQL("SELECT count(*) FROM {}.{}").format(
             sql.Identifier(SCHEMA), sql.Identifier(TABLES[layer])
@@ -222,5 +232,5 @@ class PostgresStorage:
 
         return self._run(operation)
 
-    def close(self):
+    def close(self) -> None:
         self._pool.closeall()

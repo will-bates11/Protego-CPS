@@ -7,12 +7,45 @@ backend selected by DB_MOCK.
 """
 
 import threading
+from collections.abc import Iterable, Mapping
+from datetime import datetime
+from typing import Any, Protocol
+
+import pandas as pd
+
+
+class Storage(Protocol):
+    """The interface both storage backends implement."""
+
+    def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> None: ...
+
+    def fetch_records(
+        self,
+        layer: str,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        after_id: int | None = None,
+        limit: int | None = None,
+    ) -> pd.DataFrame: ...
+
+    def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None: ...
+
+    def delete_before(self, cutoff: datetime) -> int: ...
+
+    def migrate(self) -> list[str]: ...
+
+    def count(self, layer: str) -> int: ...
+
+    def close(self) -> None: ...
+
 
 _lock = threading.Lock()
-_storage = None
+_storage: Storage | None = None
 
 
-def create_storage(database=None, ingestion=None):
+def create_storage(
+    database: dict[str, Any] | None = None, ingestion: dict[str, Any] | None = None
+) -> Storage:
     """Create a new backend from settings (defaults to the process configuration)."""
     from protego_cps.config.settings import DATABASE, INGESTION
 
@@ -28,7 +61,7 @@ def create_storage(database=None, ingestion=None):
     return PostgresStorage(database)
 
 
-def get_storage():
+def get_storage() -> Storage:
     """Return the shared backend, creating it on first use."""
     global _storage
     with _lock:
@@ -37,7 +70,7 @@ def get_storage():
         return _storage
 
 
-def set_storage(storage):
+def set_storage(storage: Storage | None) -> None:
     """Replace the shared backend (used by tests and the demo command)."""
     global _storage
     with _lock:

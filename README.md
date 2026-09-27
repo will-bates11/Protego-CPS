@@ -124,7 +124,7 @@ Runtime and development dependencies are declared in `pyproject.toml`. Python 3.
 ```bash
 pip install -e ".[dev]"
 
-# Run the full local validation gate (format, lint, tests, dependency audit)
+# Run the full local validation gate (format, lint, type check, tests, dependency audit)
 make check
 
 # Integration tests against a throwaway PostgreSQL container (needs Docker)
@@ -141,6 +141,7 @@ make lock
 # Or run the steps individually
 ruff format --check .
 ruff check .
+mypy
 pytest
 pip-audit
 ```

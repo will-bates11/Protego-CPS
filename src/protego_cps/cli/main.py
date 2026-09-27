@@ -173,6 +173,8 @@ async def detect_forever(storage, ingest=True, service=None, publisher=None):
 
 async def _run_detect(ingest):
     task = asyncio.current_task()
+    if task is None:
+        raise RuntimeError("_run_detect must run inside a task")
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:

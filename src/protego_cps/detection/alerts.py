@@ -25,6 +25,7 @@ schema name.
 """
 
 import logging
+from typing import Any
 
 from protego_cps import metrics
 
@@ -45,12 +46,12 @@ _FIELDS = (
 )
 
 
-def should_alert(finding, min_severity):
+def should_alert(finding: dict[str, Any], min_severity: str) -> bool:
     return _RANK[finding["severity"]] >= _RANK[min_severity]
 
 
-def build_alert(finding):
-    alert = {"schema": ALERT_SCHEMA}
+def build_alert(finding: dict[str, Any]) -> dict[str, Any]:
+    alert: dict[str, Any] = {"schema": ALERT_SCHEMA}
     for field in _FIELDS:
         alert[field] = finding.get(field)
     return alert

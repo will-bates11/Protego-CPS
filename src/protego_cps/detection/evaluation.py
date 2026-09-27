@@ -7,6 +7,7 @@ per-layer record metrics and window-level metrics for correlated incidents.
 """
 
 from datetime import datetime
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -71,7 +72,7 @@ def evaluate(
         windows, records_per_window, window_seconds, single_rate, coordinated_rate, rng, start
     )
 
-    report = {"layers": {}}
+    report: dict[str, Any] = {"layers": {}}
     scored = {}
     for layer in LAYERS:
         frame = pd.DataFrame(records[layer])
