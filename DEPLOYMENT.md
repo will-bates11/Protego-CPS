@@ -4,40 +4,48 @@ This guide provides instructions for deploying Protego CPS in a production envir
 
 ## Prerequisites
 
-- Docker and Docker Compose (recommended) OR
+- Docker with the Compose plugin (`docker compose`), OR
 - Python 3.11+ with pip
 - PostgreSQL 12+ (if not using Docker)
-- Apache Kafka 2.8+ (if not using Docker)
+- Apache Kafka 3.x or 4.x (if not using Docker)
 
 ## Deployment Options
 
-### Option 1: Docker Compose (Recommended)
-
-The easiest way to deploy the entire stack:
+### Option 1: Docker Compose
 
 ```bash
 # Clone the repository
 git clone https://github.com/will-bates11/Protego-CPS
 cd Protego-CPS
 
-# Copy and configure environment variables
+# Create .env; DB_PASSWORD and MODEL_SIGNING_KEY are required
 cp .env.example .env
-# Edit .env with your production values
+# Edit .env
 
-# Start all services
-docker-compose up -d
+# Start Kafka, PostgreSQL and the pipeline
+docker compose up -d
 
-# Check service health
-docker-compose ps
-docker-compose logs protego-cps
+# Also start the synthetic data generator
+docker compose --profile testdata up -d
+
+# Check service health and logs
+docker compose ps
+docker compose logs -f protego-cps
 ```
 
-This will start:
-- Zookeeper (Kafka dependency)
-- Kafka broker
-- PostgreSQL database
-- Protego CPS application
-- Test data generator (optional)
+This starts:
+- Kafka 4 as a single-node KRaft broker (no ZooKeeper)
+- PostgreSQL 15, initialized from `sql/database_setup.sql`
+- The Protego CPS pipeline
+- The test data generator, only with `--profile testdata`
+
+Notes:
+- Compose refuses to start if `DB_PASSWORD` or `MODEL_SIGNING_KEY` is missing from `.env`.
+- Images are pinned by version and digest. Services wait for Kafka and PostgreSQL health checks before starting.
+- Kafka (`9094`) and PostgreSQL (`5432`) are published on `127.0.0.1` only, for local tools. Inside the compose network Kafka uses plaintext without authentication; do not expose this stack beyond a single trusted host without enabling TLS/SASL on the broker and in the application.
+- Application logs go to stderr (`docker compose logs`); trained models are kept in the `models` volume.
+
+**Known limitation:** with `DB_MOCK=false`, which the compose stack uses, ingestion does not yet write to PostgreSQL, so the pipeline finds no training data and exits with an error (tracked in issue #5). Use mock mode for end-to-end runs until that is fixed.
 
 ### Option 2: Manual Deployment
 
@@ -57,10 +65,9 @@ psql -U cps_user -d cps_data -f sql/database_setup.sql
 #### 2. Kafka Setup
 
 ```bash
-# Start Zookeeper
-bin/zookeeper-server-start.sh config/zookeeper.properties
-
-# Start Kafka
+# Format storage and start a single-node KRaft broker (Kafka 4.x)
+KAFKA_CLUSTER_ID="$(bin/kafka-storage.sh random-uuid)"
+bin/kafka-storage.sh format --standalone -t "$KAFKA_CLUSTER_ID" -c config/server.properties
 bin/kafka-server-start.sh config/server.properties
 
 # Create topics
@@ -186,7 +193,7 @@ protego-cps-generate
 tail -f logs/cps_detection.log
 
 # Check Docker logs (if using Docker)
-docker-compose logs -f protego-cps
+docker compose logs -f protego-cps
 ```
 
 ## Troubleshooting
@@ -244,8 +251,8 @@ git pull origin main
 pip install --upgrade .
 
 # Restart services (Docker)
-docker-compose down
-docker-compose up -d --build
+docker compose down
+docker compose up -d --build
 
 # Restart services (Manual)
 # Stop the application, then restart with:

@@ -1,72 +1,114 @@
-version: '3.8'
+# Local and single-host deployment stack.
+#
+# Secrets and settings come from .env (copy .env.example). DB_PASSWORD and
+# MODEL_SIGNING_KEY are required; compose refuses to start without them.
+#
+# Backend ports are published on 127.0.0.1 only, for local tools. Kafka runs
+# without TLS or authentication inside the compose network; see DEPLOYMENT.md
+# before exposing this stack beyond a single trusted host.
+name: protego-cps
 
 services:
-  zookeeper:
-    image: confluentinc/cp-zookeeper:latest
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-    ports:
-      - "2181:2181"
-
   kafka:
-    image: confluentinc/cp-kafka:latest
-    depends_on:
-      - zookeeper
-    ports:
-      - "9092:9092"
+    image: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
     environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      # Single-node KRaft broker (no ZooKeeper).
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,HOST://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,HOST://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 1
+    ports:
+      - "127.0.0.1:9094:9094"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
 
   postgres:
-    image: postgres:15
+    image: postgres:15.19@sha256:724292da1f2e50bdccfc3302ce75bbba7f4a6076701b588cc795fcac65683550
     environment:
-      POSTGRES_DB: cps_data
-      POSTGRES_USER: cps_user
-      POSTGRES_PASSWORD: secure_password
+      POSTGRES_DB: ${DB_NAME:-cps_data}
+      POSTGRES_USER: ${DB_USER:-cps_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./sql/database_setup.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./sql/database_setup.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
 
   protego-cps:
     build: .
     depends_on:
-      - kafka
-      - postgres
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
     environment:
+      DB_MOCK: "false"
       DB_HOST: postgres
       DB_PORT: 5432
-      DB_USER: cps_user
-      DB_PASSWORD: secure_password
-      DB_NAME: cps_data
-      DB_MOCK: "False"
-      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      KAFKA_TOPIC_SENSOR: sensor_data
-      KAFKA_TOPIC_NETWORK: network_data
-      KAFKA_TOPIC_APP: app_data
-      LOG_LEVEL: INFO
+      DB_USER: ${DB_USER:-cps_user}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      DB_NAME: ${DB_NAME:-cps_data}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC_SENSOR: ${KAFKA_TOPIC_SENSOR:-sensor_data}
+      KAFKA_TOPIC_NETWORK: ${KAFKA_TOPIC_NETWORK:-network_data}
+      KAFKA_TOPIC_APP: ${KAFKA_TOPIC_APP:-app_data}
+      KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-protego-cps}
+      MODEL_SIGNING_KEY: ${MODEL_SIGNING_KEY:?Set MODEL_SIGNING_KEY in .env}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Logs go to stderr; read them with docker compose logs.
+      LOG_FILE: ""
     volumes:
-      - ./logs:/app/logs
-      - ./models:/app/models
+      - models:/app/models
+    # The pipeline currently runs once and exits (see issue #6); retry only on failure.
+    restart: on-failure:3
+    deploy:
+      resources:
+        limits:
+          memory: 2g
 
   test-data-generator:
     build: .
-    depends_on:
-      - kafka
-    environment:
-      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      KAFKA_TOPIC_SENSOR: sensor_data
-      KAFKA_TOPIC_NETWORK: network_data
-      KAFKA_TOPIC_APP: app_data
     command: protego-cps-generate
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      # The generator does not use the database.
+      DB_MOCK: "true"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC_SENSOR: ${KAFKA_TOPIC_SENSOR:-sensor_data}
+      KAFKA_TOPIC_NETWORK: ${KAFKA_TOPIC_NETWORK:-network_data}
+      KAFKA_TOPIC_APP: ${KAFKA_TOPIC_APP:-app_data}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FILE: ""
+    restart: on-failure:3
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+    profiles: ["testdata"]
 
 volumes:
   postgres_data:
+  models:

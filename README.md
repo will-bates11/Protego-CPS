@@ -53,16 +53,18 @@ For production deployment with Docker, Kafka, and PostgreSQL:
 git clone https://github.com/will-bates11/Protego-CPS
 cd Protego-CPS
 
-# 2. Configure environment
+# 2. Configure environment (DB_PASSWORD and MODEL_SIGNING_KEY are required)
 cp .env.example .env
 # Edit .env with your settings
 
-# 3. Start with Docker Compose
-docker-compose up -d
+# 3. Start with Docker Compose (add --profile testdata for synthetic data)
+docker compose up -d
 
 # 4. Check logs
-docker-compose logs -f protego-cps
+docker compose logs -f protego-cps
 ```
+
+Ingestion does not yet write to PostgreSQL (issue #5), so the compose stack cannot complete a detection run yet; use mock mode for end-to-end runs.
 
 **See [DEPLOYMENT.md](DEPLOYMENT.md) for comprehensive production deployment instructions.**
 
