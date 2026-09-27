@@ -68,12 +68,27 @@ class FakeConsumer:
 
 
 LAYERS = [
-    (ingest_sensor_data, "ingest_sensor_data", "sensor_data", "sensor_data",
-     {"sensor_1": 1.0, "sensor_2": 2.0, "sensor_3": 3.0}),
-    (ingest_network_data, "ingest_network_data", "network_data", "network_data",
-     {"traffic_1": 1.0, "traffic_2": 2.0, "traffic_3": 3.0}),
-    (ingest_application_data, "ingest_application_data", "app_data", "application_data",
-     {"log_1": 1.0, "log_2": 2.0}),
+    (
+        ingest_sensor_data,
+        "ingest_sensor_data",
+        "sensor_data",
+        "sensor_data",
+        {"sensor_1": 1.0, "sensor_2": 2.0, "sensor_3": 3.0},
+    ),
+    (
+        ingest_network_data,
+        "ingest_network_data",
+        "network_data",
+        "network_data",
+        {"traffic_1": 1.0, "traffic_2": 2.0, "traffic_3": 3.0},
+    ),
+    (
+        ingest_application_data,
+        "ingest_application_data",
+        "app_data",
+        "application_data",
+        {"log_1": 1.0, "log_2": 2.0},
+    ),
 ]
 
 

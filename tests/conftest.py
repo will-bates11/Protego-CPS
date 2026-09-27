@@ -7,14 +7,22 @@ from protego_cps.config import settings
 from protego_cps.storage.mock_database import mock_db
 
 
+def _clear_mock_db():
+    for store in (
+        mock_db.sensor_data,
+        mock_db.network_data,
+        mock_db.application_data,
+        mock_db.anomalies,
+    ):
+        store.clear()
+
+
 @pytest.fixture(autouse=True)
 def clean_mock_db():
     """Give every test an empty in-memory store."""
-    for store in (mock_db.sensor_data, mock_db.network_data, mock_db.application_data, mock_db.anomalies):
-        store.clear()
+    _clear_mock_db()
     yield
-    for store in (mock_db.sensor_data, mock_db.network_data, mock_db.application_data, mock_db.anomalies):
-        store.clear()
+    _clear_mock_db()
 
 
 @pytest.fixture
@@ -27,9 +35,19 @@ def reload_settings(monkeypatch):
     restored afterwards so other tests see the defaults.
     """
     managed = [
-        "DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME", "DB_MOCK",
-        "KAFKA_BOOTSTRAP_SERVERS", "KAFKA_TOPIC_SENSOR", "KAFKA_TOPIC_NETWORK",
-        "KAFKA_TOPIC_APP", "LOG_FILE", "LOG_LEVEL", "MODEL_DIR",
+        "DB_HOST",
+        "DB_PORT",
+        "DB_USER",
+        "DB_PASSWORD",
+        "DB_NAME",
+        "DB_MOCK",
+        "KAFKA_BOOTSTRAP_SERVERS",
+        "KAFKA_TOPIC_SENSOR",
+        "KAFKA_TOPIC_NETWORK",
+        "KAFKA_TOPIC_APP",
+        "LOG_FILE",
+        "LOG_LEVEL",
+        "MODEL_DIR",
     ]
 
     def _reload(**env):

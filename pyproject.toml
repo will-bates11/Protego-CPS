@@ -38,3 +38,18 @@ where = ["src"]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 filterwarnings = ["error::FutureWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# E/W: pycodestyle, F: pyflakes, I: import order, B: bugbear, UP: pyupgrade,
+# S: flake8-bandit security checks.
+select = ["E", "F", "W", "I", "B", "UP", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+# Synthetic data generation does not need cryptographic randomness.
+"src/protego_cps/cli/generate_test_data.py" = ["S311"]
+"src/protego_cps/cli/main.py" = ["S311"]
+"tests/**" = ["S101"]

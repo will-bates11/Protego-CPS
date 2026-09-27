@@ -1,6 +1,7 @@
 """
 Process-wide logging configuration for the command-line entry points.
 """
+
 import logging
 import logging.handlers
 import os

@@ -2,6 +2,7 @@
 Health check script for monitoring system status.
 Can be used by orchestration tools like Kubernetes or Docker Compose.
 """
+
 import os
 import sys
 
@@ -11,18 +12,19 @@ from protego_cps.config.settings import DATABASE, LOGGING, MODEL_DIR
 def check_database():
     """Check if database is accessible."""
     try:
-        if DATABASE.get('mock', False):
+        if DATABASE.get("mock", False):
             # Mock database is always available
             return True
         else:
             import psycopg2
+
             conn = psycopg2.connect(
-                host=DATABASE['host'],
-                port=DATABASE['port'],
-                user=DATABASE['user'],
-                password=DATABASE['password'],
-                dbname=DATABASE['db_name'],
-                connect_timeout=5
+                host=DATABASE["host"],
+                port=DATABASE["port"],
+                user=DATABASE["user"],
+                password=DATABASE["password"],
+                dbname=DATABASE["db_name"],
+                connect_timeout=5,
             )
             conn.close()
             return True
@@ -44,11 +46,11 @@ def check_logs():
     logs_dir = os.path.dirname(LOGGING["log_file"]) or "."
     if not os.path.isdir(logs_dir):
         return False
-    
+
     # Try to create a test file
     try:
         test_file = os.path.join(logs_dir, ".health_check")
-        with open(test_file, 'w') as f:
+        with open(test_file, "w") as f:
             f.write("test")
         os.remove(test_file)
         return True
@@ -75,16 +77,16 @@ def health_check():
         "database": check_database(),
         "models_dir": check_models(),
         "logs_dir": check_logs(),
-        "kafka": check_kafka()
+        "kafka": check_kafka(),
     }
-    
+
     all_passed = all(checks.values())
-    
+
     print("Health Check Results:")
     for check_name, result in checks.items():
         status = "✓ PASS" if result else "✗ FAIL"
         print(f"  {check_name}: {status}")
-    
+
     return all_passed
 
 

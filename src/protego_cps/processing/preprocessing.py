@@ -50,6 +50,7 @@ def load_data(table_name):
     finally:
         conn.close()
 
+
 def handle_missing_values(df):
     """
     Handles missing values by filling them with the mean of each column.
@@ -58,6 +59,7 @@ def handle_missing_values(df):
     """
     return df.fillna(df.mean())
 
+
 def normalize_data(df):
     """
     Normalizes data using min-max scaling.
@@ -65,6 +67,7 @@ def normalize_data(df):
     :return: Normalized DataFrame.
     """
     return (df - df.min()) / (df.max() - df.min())
+
 
 def preprocess_data(table_name):
     """
