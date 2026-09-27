@@ -4,24 +4,31 @@ Kafka ingestion shared by the sensor, network and application layers.
 Messages come from outside the trust boundary, so each one is decoded and
 validated on its own. A message that fails validation is counted, logged
 without its payload, and skipped; it never stops the consumer.
+
+Delivery is at least once: messages are consumed in batches, each batch's
+valid records are written to storage, and only then are the batch's offsets
+committed. If storage fails the offsets are not committed and the batch is
+consumed again after a restart.
 """
 
+import asyncio
 import json
 import logging
 import math
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 
-from protego_cps.config.settings import KAFKA
-from protego_cps.storage.mock_database import mock_db
+from protego_cps.config.settings import INGESTION, KAFKA
+from protego_cps.layers import FIELDS, check_layer
 
 logger = logging.getLogger(__name__)
 
-# Required numeric fields per layer. Extra fields are ignored.
-LAYER_FIELDS = {
-    "sensor": ("sensor_1", "sensor_2", "sensor_3"),
-    "network": ("traffic_1", "traffic_2", "traffic_3"),
-    "application": ("log_1", "log_2"),
-}
+# Kept for callers that validated against the old name.
+LAYER_FIELDS = FIELDS
+
+# Producers set message timestamps, so they are untrusted. Timestamps further
+# in the future than this are replaced with the ingest time.
+MAX_FUTURE_SKEW = timedelta(minutes=5)
 
 # Rejected message counts keyed by (layer, reason), for monitoring.
 rejected_messages = Counter()
@@ -61,7 +68,7 @@ def parse_message(layer, raw, max_bytes):
         raise MessageRejected("not_an_object")
 
     values = {}
-    for name in LAYER_FIELDS[layer]:
+    for name in FIELDS[layer]:
         if name not in payload:
             raise MessageRejected("missing_field")
         value = payload[name]
@@ -75,18 +82,30 @@ def parse_message(layer, raw, max_bytes):
     return values
 
 
-def _store_for(layer):
-    return {
-        "sensor": mock_db.insert_sensor_data,
-        "network": mock_db.insert_network_data,
-        "application": mock_db.insert_application_data,
-    }[layer]
-
-
-def handle_message(layer, message, store, max_bytes):
+def event_time(message, now=None):
     """
-    Validate and store one consumed message.
-    :return: True if stored, False if rejected.
+    Return the message's event time as a naive UTC datetime.
+
+    Uses the Kafka message timestamp when present and not in the future
+    (beyond MAX_FUTURE_SKEW); otherwise the ingest time.
+    """
+    now = now or datetime.now(UTC).replace(tzinfo=None)
+    timestamp_ms = getattr(message, "timestamp", None)
+    if not isinstance(timestamp_ms, int) or timestamp_ms <= 0:
+        return now
+    try:
+        stamp = datetime.fromtimestamp(timestamp_ms / 1000, UTC).replace(tzinfo=None)
+    except (OverflowError, OSError, ValueError):
+        return now
+    if stamp > now + MAX_FUTURE_SKEW:
+        return now
+    return stamp
+
+
+def handle_message(layer, message, max_bytes):
+    """
+    Validate one consumed message.
+    :return: Record dict (fields plus "timestamp") to store, or None if rejected.
     """
     try:
         values = parse_message(layer, message.value, max_bytes)
@@ -101,34 +120,51 @@ def handle_message(layer, message, store, max_bytes):
             getattr(message, "offset", None),
             reason,
         )
-        return False
-    store(values)
-    return True
+        return None
+    values["timestamp"] = event_time(message)
+    return values
 
 
-async def consume_layer(layer, consumer_factory=None, store=None):
+async def consume_layer(layer, consumer_factory=None, storage=None):
     """
-    Consume one layer's topic until cancelled, storing valid messages.
+    Consume one layer's topic until cancelled, storing valid records.
     :param layer: "sensor", "network" or "application".
     :param consumer_factory: Callable(topic) returning a consumer; defaults to
         protego_cps.kafka_client.create_consumer.
-    :param store: Callable receiving each validated record; defaults to the mock store.
+    :param storage: Storage backend; defaults to protego_cps.storage.get_storage().
     """
-    if layer not in LAYER_FIELDS:
-        raise ValueError(f"Unknown layer: {layer}")
+    check_layer(layer)
     if consumer_factory is None:
         from protego_cps.kafka_client import create_consumer
 
         consumer_factory = create_consumer
-    store = store or _store_for(layer)
+    if storage is None:
+        from protego_cps.storage import get_storage
+
+        storage = get_storage()
     max_bytes = KAFKA["max_message_bytes"]
+    batch_size = INGESTION["batch_size"]
+    timeout_ms = int(INGESTION["flush_seconds"] * 1000)
 
     consumer = consumer_factory(KAFKA["topics"][layer])
     try:
         await consumer.start()
         logger.info("Starting %s data ingestion", layer)
-        async for message in consumer:
-            handle_message(layer, message, store, max_bytes)
+        while True:
+            batches = await consumer.getmany(timeout_ms=timeout_ms, max_records=batch_size)
+            if not batches:
+                continue
+            records = []
+            for messages in batches.values():
+                for message in messages:
+                    record = handle_message(layer, message, max_bytes)
+                    if record is not None:
+                        records.append(record)
+            if records:
+                # Storage calls block, so they run off the event loop.
+                await asyncio.to_thread(storage.insert_records, layer, records)
+            # Commit only after the batch is stored (at-least-once delivery).
+            await consumer.commit()
     except Exception as e:
         logger.error("Error in %s data ingestion: %s", layer, e)
         raise

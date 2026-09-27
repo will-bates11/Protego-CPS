@@ -40,17 +40,15 @@ def create_consumer(topic, kafka=None):
     """
     Create a consumer for one topic in the configured consumer group.
 
-    Offsets are committed automatically for messages the application has
-    already handled. Handlers store each record synchronously before the
-    next message is requested, so a committed offset never covers a record
-    that has not been stored.
+    Auto-commit is disabled: the ingestion loop commits offsets itself after
+    each batch has been stored, so a crash never skips unstored records.
     """
     kafka = KAFKA if kafka is None else kafka
     return AIOKafkaConsumer(
         topic,
         group_id=kafka["group_id"],
         auto_offset_reset="earliest",
-        enable_auto_commit=True,
+        enable_auto_commit=False,
         **connection_options(kafka),
     )
 

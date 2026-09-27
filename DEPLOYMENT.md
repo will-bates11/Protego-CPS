@@ -47,7 +47,7 @@ Notes:
 
 PostgreSQL data lives in the `postgres18_data` volume; the name carries the major version so a volume from another major is never mounted by accident. A `postgres_data` volume left from an earlier version of this stack (PostgreSQL 15) is no longer used and can be removed with `docker volume rm protego-cps_postgres_data`.
 
-**Known limitation:** with `DB_MOCK=false`, which the compose stack uses, ingestion does not yet write to PostgreSQL, so the pipeline finds no training data and exits with an error (tracked in issue #5). Use mock mode for end-to-end runs until that is fixed.
+**Known limitation:** the pipeline currently ingests for a few seconds, runs one training and detection pass over the data stored so far, and exits (tracked in issue #6).
 
 ### Option 2: Manual Deployment
 
@@ -121,6 +121,9 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `KAFKA_TOPIC_SENSOR` | Sensor data topic | sensor_data |
 | `KAFKA_TOPIC_NETWORK` | Network data topic | network_data |
 | `KAFKA_TOPIC_APP` | Application data topic | app_data |
+| `INGEST_BATCH_SIZE` | Maximum messages stored per batch | 500 |
+| `INGEST_FLUSH_SECONDS` | Longest wait before storing a partial batch | 1.0 |
+| `MOCK_MAX_ROWS` | Records kept per layer by the in-memory store; oldest are dropped first | 100000 |
 | `KAFKA_GROUP_ID` | Consumer group; committed offsets let a restart resume where it stopped | protego-cps |
 | `KAFKA_MAX_MESSAGE_BYTES` | Largest accepted message; larger messages are rejected | 65536 |
 | `KAFKA_SECURITY_PROTOCOL` | PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL | PLAINTEXT |
@@ -134,6 +137,14 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `MODEL_DIR` | Directory for trained models | models |
 | `MODEL_SIGNING_KEY` | Secret of at least 32 characters used to sign and verify model files. Required by `protego-cps`. | none |
 | `MODEL_SIGNING_KEY_FILE` | Path to a file containing the signing key, as an alternative to `MODEL_SIGNING_KEY` | none |
+
+## Ingestion and storage
+
+Each layer's consumer reads messages in batches of up to `INGEST_BATCH_SIZE`, stores the batch's valid records in one database transaction, and then commits the batch's Kafka offsets. Delivery is at least once: if storage fails, the offsets are not committed and the batch is consumed again after a restart, so a crash can produce duplicate rows but never lost ones.
+
+Records keep the Kafka message timestamp as their event time. Timestamps are set by producers, so one more than five minutes in the future is replaced with the ingest time.
+
+With `DB_MOCK=true` records live in memory in the current process only and are lost on exit.
 
 ## Model integrity
 

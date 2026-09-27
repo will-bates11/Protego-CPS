@@ -37,6 +37,9 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+markers = [
+    "integration: needs a PostgreSQL server; run with `make integration`",
+]
 filterwarnings = ["error::FutureWarning"]
 
 [tool.ruff]

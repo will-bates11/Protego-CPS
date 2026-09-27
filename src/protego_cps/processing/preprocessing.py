@@ -1,54 +1,28 @@
 import logging
 
-import pandas as pd
-
-from protego_cps.config.settings import DATABASE
+from protego_cps.layers import TABLES
 
 logger = logging.getLogger(__name__)
 
-# Table names are interpolated into SQL as identifiers, so only these are accepted.
-TABLES = ("sensor_data", "network_data", "application_data")
+_LAYER_BY_TABLE = {table: layer for layer, table in TABLES.items()}
 
 
-def load_data(table_name):
+def load_data(table_name, storage=None):
     """
-    Loads data from a specific table in the PostgreSQL database or mock database.
-    :param table_name: Name of the table to load data from.
-    :return: DataFrame containing the table data.
+    Loads all records from one layer table.
+    :param table_name: "sensor_data", "network_data" or "application_data".
+    :param storage: Storage backend; defaults to the shared backend.
+    :return: DataFrame with id, timestamp and the layer's fields.
     :raises ValueError: If the table name is not a known data table.
     """
-    if table_name not in TABLES:
+    layer = _LAYER_BY_TABLE.get(table_name)
+    if layer is None:
         raise ValueError(f"Unknown table name: {table_name}")
+    if storage is None:
+        from protego_cps.storage import get_storage
 
-    if DATABASE.get("mock", False):
-        from protego_cps.storage.mock_database import mock_db
-
-        if table_name == "sensor_data":
-            return mock_db.get_sensor_data()
-        if table_name == "network_data":
-            return mock_db.get_network_data()
-        return mock_db.get_application_data()
-
-    import psycopg2
-    from psycopg2 import sql
-
-    query = sql.SQL("SELECT * FROM {}.{}").format(
-        sql.Identifier("cps_data"), sql.Identifier(table_name)
-    )
-    conn = psycopg2.connect(
-        host=DATABASE["host"],
-        port=DATABASE["port"],
-        user=DATABASE["user"],
-        password=DATABASE["password"],
-        dbname=DATABASE["db_name"],
-    )
-    try:
-        with conn.cursor() as cur:
-            cur.execute(query)
-            columns = [desc.name for desc in cur.description]
-            return pd.DataFrame(cur.fetchall(), columns=columns)
-    finally:
-        conn.close()
+        storage = get_storage()
+    return storage.fetch_records(layer)
 
 
 def handle_missing_values(df):

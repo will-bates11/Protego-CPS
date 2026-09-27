@@ -64,7 +64,7 @@ docker compose up -d
 docker compose logs -f protego-cps
 ```
 
-Ingestion does not yet write to PostgreSQL (issue #5), so the compose stack cannot complete a detection run yet; use mock mode for end-to-end runs.
+The pipeline currently runs one training and detection pass and then exits; continuous detection is tracked in issue #6.
 
 **See [DEPLOYMENT.md](DEPLOYMENT.md) for comprehensive production deployment instructions.**
 
@@ -122,7 +122,10 @@ pip install -e ".[dev]"
 # Run the full local validation gate (format, lint, tests, dependency audit)
 make check
 
-# Everything CI runs, including the Docker image build and smoke test
+# Integration tests against a throwaway PostgreSQL container (needs Docker)
+make integration
+
+# Everything CI runs, including integration tests and the Docker image checks
 make ci
 
 # Or run the steps individually

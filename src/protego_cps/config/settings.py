@@ -35,6 +35,7 @@ class Settings:
     kafka: dict
     logging: dict
     model_dir: str
+    ingestion: dict = field(default_factory=dict)
     # Excluded from repr so the key never appears in logs or tracebacks.
     model_signing_key: bytes | None = field(default=None, repr=False)
 
@@ -81,6 +82,20 @@ def _int(env, name, default, minimum, maximum):
         value = int(raw)
     except ValueError:
         raise ConfigError(f"{name} must be an integer") from None
+    if not minimum <= value <= maximum:
+        raise ConfigError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
+def _float(env, name, default, minimum, maximum):
+    raw = _get(env, name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a number") from None
+    # The comparison also rejects NaN.
     if not minimum <= value <= maximum:
         raise ConfigError(f"{name} must be between {minimum} and {maximum}")
     return value
@@ -194,6 +209,14 @@ def _logging(env):
     }
 
 
+def _ingestion(env):
+    return {
+        "batch_size": _int(env, "INGEST_BATCH_SIZE", 500, 1, 10000),
+        "flush_seconds": _float(env, "INGEST_FLUSH_SECONDS", 1.0, 0.05, 60.0),
+        "mock_max_rows": _int(env, "MOCK_MAX_ROWS", 100_000, 1, 10_000_000),
+    }
+
+
 def _signing_key(env):
     key = _secret(env, "MODEL_SIGNING_KEY")
     if not key:
@@ -216,6 +239,7 @@ def load_settings(env=None):
         kafka=_kafka(env),
         logging=_logging(env),
         model_dir=_required(env, "MODEL_DIR", "models"),
+        ingestion=_ingestion(env),
         model_signing_key=_signing_key(env),
     )
 
@@ -230,3 +254,4 @@ LOGGING = SETTINGS.logging
 # Relative paths resolve against the working directory.
 MODEL_DIR = SETTINGS.model_dir
 MODEL_SIGNING_KEY = SETTINGS.model_signing_key
+INGESTION = SETTINGS.ingestion
