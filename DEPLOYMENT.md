@@ -76,6 +76,7 @@ bin/kafka-topics.sh --create --topic app_data --bootstrap-server localhost:9092
 pip install .
 
 # Set environment variables
+export MODEL_SIGNING_KEY_FILE=/path/to/model_signing_key
 export DB_HOST=localhost
 export DB_PORT=5432
 export DB_USER=cps_user
@@ -122,6 +123,17 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `LOG_FILE` | Log file path; empty disables file logging (logs always go to stderr) | logs/cps_detection.log |
 | `LOG_LEVEL` | DEBUG, INFO, WARNING, ERROR or CRITICAL | INFO |
 | `MODEL_DIR` | Directory for trained models | models |
+| `MODEL_SIGNING_KEY` | Secret of at least 32 characters used to sign and verify model files. Required by `protego-cps`. | none |
+| `MODEL_SIGNING_KEY_FILE` | Path to a file containing the signing key, as an alternative to `MODEL_SIGNING_KEY` | none |
+
+## Model integrity
+
+Trained models are stored with joblib, which uses Python pickle; loading a pickle can run arbitrary code. Each model file (`<name>.pkl`) is therefore written with a manifest (`<name>.pkl.manifest.json`) holding an HMAC-SHA256 of the model's file name and contents under `MODEL_SIGNING_KEY`. A model is only unpickled after its HMAC verifies, so a process that can write to `MODEL_DIR` but does not hold the key cannot get code executed or substitute a different model. A missing or mismatched manifest stops the pipeline.
+
+- Generate the key with `python -c 'import secrets; print(secrets.token_hex(32))'` and keep it in a secrets manager; supply it through `MODEL_SIGNING_KEY_FILE` where possible.
+- Back up manifests together with model files.
+- Rotating the key invalidates existing models; retrain after rotating.
+- The manifest also records the scikit-learn version; a mismatch on load is logged as a warning.
 
 ## Production Best Practices
 
@@ -214,7 +226,7 @@ docker-compose logs -f protego-cps
 # Backup PostgreSQL database
 pg_dump -U cps_user cps_data > backup_$(date +%Y%m%d).sql
 
-# Backup models
+# Backup models (includes the signed manifests)
 tar -czf models_backup_$(date +%Y%m%d).tar.gz models/
 
 # Backup logs

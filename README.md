@@ -34,8 +34,10 @@ python -m venv .venv
 source .venv/bin/activate
 pip install .
 
-# 3. Use the in-memory mock database (no PostgreSQL required)
+# 3. Use the in-memory mock database (no PostgreSQL required) and
+#    generate a key for signing trained models
 export DB_MOCK=true
+export MODEL_SIGNING_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 
 # 4. Run health check, then the pipeline
 protego-cps-health
@@ -154,6 +156,7 @@ The application supports configuration via environment variables. Copy `.env.exa
 
 - `DB_MOCK=true` - Use the in-memory mock database (development and tests only)
 - `DB_MOCK=false` (default) - Use PostgreSQL; `DB_PASSWORD` or `DB_PASSWORD_FILE` is then required
+- `MODEL_SIGNING_KEY` - Required to train or load models; see "Model integrity" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `MODEL_DIR` - Directory for trained models (default `models`, relative to the working directory)
 - `LOG_FILE` - Log file path (default `logs/cps_detection.log`); set it to an empty value to log to stderr only. Logs are always written to stderr.
 - See [DEPLOYMENT.md](DEPLOYMENT.md) for all configuration options

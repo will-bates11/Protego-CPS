@@ -8,7 +8,7 @@ import os
 import random
 import sys
 
-from protego_cps.config.settings import DATABASE, LOGGING, MODEL_DIR
+from protego_cps.config.settings import DATABASE, LOGGING, MODEL_DIR, MODEL_SIGNING_KEY
 from protego_cps.detection.anomaly_detection import (
     detect_anomalies,
     load_model,
@@ -76,15 +76,33 @@ async def main():
         # Train models
         logger.info("Training models...")
         models_dir = MODEL_DIR
-        train_isolation_forest(X_sensor, model_path=os.path.join(models_dir, "sensor_model.pkl"))
-        train_isolation_forest(X_network, model_path=os.path.join(models_dir, "network_model.pkl"))
-        train_isolation_forest(X_app, model_path=os.path.join(models_dir, "app_model.pkl"))
+        train_isolation_forest(
+            X_sensor,
+            model_path=os.path.join(models_dir, "sensor_model.pkl"),
+            signing_key=MODEL_SIGNING_KEY,
+        )
+        train_isolation_forest(
+            X_network,
+            model_path=os.path.join(models_dir, "network_model.pkl"),
+            signing_key=MODEL_SIGNING_KEY,
+        )
+        train_isolation_forest(
+            X_app,
+            model_path=os.path.join(models_dir, "app_model.pkl"),
+            signing_key=MODEL_SIGNING_KEY,
+        )
 
         # Load models and detect anomalies
         logger.info("Detecting anomalies...")
-        sensor_model = load_model(os.path.join(models_dir, "sensor_model.pkl"))
-        network_model = load_model(os.path.join(models_dir, "network_model.pkl"))
-        app_model = load_model(os.path.join(models_dir, "app_model.pkl"))
+        sensor_model = load_model(
+            os.path.join(models_dir, "sensor_model.pkl"), signing_key=MODEL_SIGNING_KEY
+        )
+        network_model = load_model(
+            os.path.join(models_dir, "network_model.pkl"), signing_key=MODEL_SIGNING_KEY
+        )
+        app_model = load_model(
+            os.path.join(models_dir, "app_model.pkl"), signing_key=MODEL_SIGNING_KEY
+        )
 
         sensor_anomalies = detect_anomalies(sensor_model, X_sensor)
         network_anomalies = detect_anomalies(network_model, X_network)
@@ -118,6 +136,12 @@ def run():
     except (OSError, ValueError) as e:
         print(f"Logging configuration error: {e}", file=sys.stderr)
         return 1
+    if not MODEL_SIGNING_KEY:
+        print(
+            "Configuration error: MODEL_SIGNING_KEY (or MODEL_SIGNING_KEY_FILE) is required",
+            file=sys.stderr,
+        )
+        return 2
     os.makedirs(MODEL_DIR, exist_ok=True)
     asyncio.run(main())
     return 0
