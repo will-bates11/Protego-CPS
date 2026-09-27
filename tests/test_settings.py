@@ -1,63 +1,217 @@
 import pytest
 
+from protego_cps.config.errors import ConfigError
+from protego_cps.config.settings import load_settings
 
-def test_defaults(reload_settings):
-    s = reload_settings()
-    assert s.DATABASE["host"] == "localhost"
-    assert s.DATABASE["port"] == 5432
-    assert s.DATABASE["mock"] is True
-    assert s.KAFKA["bootstrap_servers"] == ["localhost:9092"]
-    assert s.KAFKA["topics"] == {
+REAL_DB = {"DB_PASSWORD": "a-real-database-password"}
+
+
+def load(**env):
+    return load_settings(env)
+
+
+def test_defaults_require_database_password():
+    with pytest.raises(ConfigError, match="DB_PASSWORD .* is required when DB_MOCK is false"):
+        load()
+
+
+def test_mock_mode_defaults():
+    s = load(DB_MOCK="true")
+    assert s.database["mock"] is True
+    assert s.database["port"] == 5432
+    assert s.kafka["bootstrap_servers"] == ["localhost:9092"]
+    assert s.kafka["topics"] == {
         "sensor": "sensor_data",
         "network": "network_data",
         "application": "app_data",
     }
-    assert s.LOGGING == {"log_file": "logs/cps_detection.log", "log_level": "INFO"}
-    assert s.MODEL_DIR == "models"
+    assert s.kafka["group_id"] == "protego-cps"
+    assert s.kafka["security_protocol"] == "PLAINTEXT"
+    assert s.kafka["max_message_bytes"] == 65536
+    assert s.logging == {"log_file": "logs/cps_detection.log", "log_level": "INFO"}
+    assert s.model_dir == "models"
+    assert s.model_signing_key is None
 
 
-def test_environment_overrides(reload_settings):
-    s = reload_settings(
+def test_database_mode_with_password():
+    s = load(**REAL_DB)
+    assert s.database["mock"] is False
+    assert s.database["password"] == "a-real-database-password"
+
+
+def test_environment_overrides():
+    s = load(
+        **REAL_DB,
         DB_HOST="db.internal",
         DB_PORT="6543",
-        DB_MOCK="False",
-        KAFKA_BOOTSTRAP_SERVERS="k1:9092,k2:9092",
+        KAFKA_BOOTSTRAP_SERVERS=" k1:9092 , k2:9093 ,",
         KAFKA_TOPIC_APP="apps",
+        KAFKA_GROUP_ID="detectors",
+        LOG_LEVEL="debug",
         MODEL_DIR="/var/lib/protego/models",
     )
-    assert s.DATABASE["host"] == "db.internal"
-    assert s.DATABASE["port"] == 6543
-    assert s.DATABASE["mock"] is False
-    assert s.KAFKA["bootstrap_servers"] == ["k1:9092", "k2:9092"]
-    assert s.KAFKA["topics"]["application"] == "apps"
-    assert s.MODEL_DIR == "/var/lib/protego/models"
+    assert s.database["host"] == "db.internal"
+    assert s.database["port"] == 6543
+    assert s.kafka["bootstrap_servers"] == ["k1:9092", "k2:9093"]
+    assert s.kafka["topics"]["application"] == "apps"
+    assert s.kafka["group_id"] == "detectors"
+    assert s.logging["log_level"] == "DEBUG"
+    assert s.model_dir == "/var/lib/protego/models"
 
 
-@pytest.mark.parametrize("value", ["true", "TRUE", "True"])
-def test_db_mock_true_spellings(reload_settings, value):
-    assert reload_settings(DB_MOCK=value).DATABASE["mock"] is True
+@pytest.mark.parametrize("value", ["true", "TRUE", "1", "yes", "on"])
+def test_boolean_true_spellings(value):
+    assert load(DB_MOCK=value).database["mock"] is True
 
 
-@pytest.mark.parametrize("value", ["false", "False", "0", "no"])
-def test_db_mock_other_values_disable_mock(reload_settings, value):
-    assert reload_settings(DB_MOCK=value).DATABASE["mock"] is False
+@pytest.mark.parametrize("value", ["false", "False", "0", "no", "off"])
+def test_boolean_false_spellings(value):
+    assert load(DB_MOCK=value, **REAL_DB).database["mock"] is False
 
 
-def test_non_integer_port_is_rejected(reload_settings):
-    with pytest.raises(ValueError):
-        reload_settings(DB_PORT="abc")
+def test_unrecognised_boolean_rejected():
+    with pytest.raises(ConfigError, match="DB_MOCK must be one of"):
+        load(DB_MOCK="maybe")
 
 
-def test_empty_password_rejected_when_not_mock(reload_settings):
-    with pytest.raises(ValueError, match="PostgreSQL config incomplete"):
-        reload_settings(DB_MOCK="False", DB_PASSWORD="")
+@pytest.mark.parametrize("port", ["abc", "0", "65536", "-1", "5432.0"])
+def test_invalid_port_rejected(port):
+    with pytest.raises(ConfigError, match="DB_PORT"):
+        load(DB_MOCK="true", DB_PORT=port)
 
 
-def test_empty_password_allowed_in_mock_mode(reload_settings):
-    assert reload_settings(DB_MOCK="True", DB_PASSWORD="").DATABASE["mock"] is True
+@pytest.mark.parametrize("password", ["secure_password", "ChangeMe", "password"])
+def test_placeholder_password_rejected(password):
+    with pytest.raises(ConfigError, match="placeholder"):
+        load(DB_PASSWORD=password)
 
 
-@pytest.mark.xfail(strict=True, reason="Empty broker list passes validation, see #8 and #16")
-def test_empty_bootstrap_servers_rejected(reload_settings):
-    with pytest.raises(ValueError):
-        reload_settings(KAFKA_BOOTSTRAP_SERVERS="")
+@pytest.mark.parametrize("name", ["DB_HOST", "DB_USER", "DB_NAME"])
+def test_empty_database_field_rejected(name):
+    with pytest.raises(ConfigError, match=name):
+        load(**REAL_DB, **{name: ""})
+
+
+def test_error_messages_do_not_include_secret_values():
+    with pytest.raises(ConfigError) as info:
+        load(DB_PASSWORD="secure_password")
+    assert "secure_password" not in str(info.value)
+
+
+def test_password_from_file(tmp_path):
+    secret = tmp_path / "db_password"
+    secret.write_text("from-a-file\n")
+    assert load(DB_PASSWORD_FILE=str(secret)).database["password"] == "from-a-file"
+
+
+def test_password_and_password_file_are_exclusive(tmp_path):
+    secret = tmp_path / "db_password"
+    secret.write_text("x")
+    with pytest.raises(ConfigError, match="only one of DB_PASSWORD and DB_PASSWORD_FILE"):
+        load(DB_PASSWORD="a-real-database-password", DB_PASSWORD_FILE=str(secret))
+
+
+def test_unreadable_password_file(tmp_path):
+    with pytest.raises(ConfigError, match="Cannot read DB_PASSWORD_FILE"):
+        load(DB_PASSWORD_FILE=str(tmp_path / "missing"))
+
+
+@pytest.mark.parametrize("servers", ["", " , ", "localhost", "host:port", ":9092", "h:70000"])
+def test_invalid_bootstrap_servers_rejected(servers):
+    with pytest.raises(ConfigError, match="KAFKA_BOOTSTRAP_SERVERS"):
+        load(DB_MOCK="true", KAFKA_BOOTSTRAP_SERVERS=servers)
+
+
+def test_empty_topic_rejected():
+    with pytest.raises(ConfigError, match="KAFKA_TOPIC_SENSOR"):
+        load(DB_MOCK="true", KAFKA_TOPIC_SENSOR="")
+
+
+def test_invalid_log_level_rejected():
+    with pytest.raises(ConfigError, match="LOG_LEVEL"):
+        load(DB_MOCK="true", LOG_LEVEL="loud")
+
+
+# Kafka security
+
+
+def test_unknown_security_protocol_rejected():
+    with pytest.raises(ConfigError, match="KAFKA_SECURITY_PROTOCOL"):
+        load(DB_MOCK="true", KAFKA_SECURITY_PROTOCOL="TLS")
+
+
+def test_ssl_files_must_exist(tmp_path):
+    with pytest.raises(ConfigError, match="KAFKA_SSL_CAFILE"):
+        load(DB_MOCK="true", KAFKA_SECURITY_PROTOCOL="SSL", KAFKA_SSL_CAFILE=str(tmp_path / "x"))
+
+
+def test_client_cert_requires_key(tmp_path):
+    cert = tmp_path / "cert.pem"
+    cert.write_text("x")
+    with pytest.raises(ConfigError, match="must be set together"):
+        load(DB_MOCK="true", KAFKA_SECURITY_PROTOCOL="SSL", KAFKA_SSL_CERTFILE=str(cert))
+
+
+def test_sasl_scram_configuration():
+    s = load(
+        DB_MOCK="true",
+        KAFKA_SECURITY_PROTOCOL="sasl_ssl",
+        KAFKA_SASL_MECHANISM="scram-sha-512",
+        KAFKA_SASL_USERNAME="protego",
+        KAFKA_SASL_PASSWORD="kafka-secret",
+    )
+    assert s.kafka["security_protocol"] == "SASL_SSL"
+    assert s.kafka["sasl_mechanism"] == "SCRAM-SHA-512"
+    assert s.kafka["sasl_username"] == "protego"
+    assert s.kafka["sasl_password"] == "kafka-secret"
+
+
+@pytest.mark.parametrize(
+    ("missing", "message"),
+    [
+        ("KAFKA_SASL_MECHANISM", "KAFKA_SASL_MECHANISM is required"),
+        ("KAFKA_SASL_USERNAME", "KAFKA_SASL_USERNAME is required"),
+        ("KAFKA_SASL_PASSWORD", "KAFKA_SASL_PASSWORD .* is required"),
+    ],
+)
+def test_sasl_requires_all_fields(missing, message):
+    env = {
+        "DB_MOCK": "true",
+        "KAFKA_SECURITY_PROTOCOL": "SASL_SSL",
+        "KAFKA_SASL_MECHANISM": "SCRAM-SHA-256",
+        "KAFKA_SASL_USERNAME": "protego",
+        "KAFKA_SASL_PASSWORD": "kafka-secret",
+    }
+    del env[missing]
+    with pytest.raises(ConfigError, match=message):
+        load(**env)
+
+
+def test_sasl_plain_over_plaintext_rejected():
+    with pytest.raises(ConfigError, match="PLAIN requires"):
+        load(
+            DB_MOCK="true",
+            KAFKA_SECURITY_PROTOCOL="SASL_PLAINTEXT",
+            KAFKA_SASL_MECHANISM="PLAIN",
+            KAFKA_SASL_USERNAME="protego",
+            KAFKA_SASL_PASSWORD="kafka-secret",
+        )
+
+
+# Model signing key
+
+
+def test_signing_key_is_bytes():
+    key = "k" * 40
+    assert load(DB_MOCK="true", MODEL_SIGNING_KEY=key).model_signing_key == key.encode()
+
+
+def test_short_signing_key_rejected():
+    with pytest.raises(ConfigError, match="at least 32"):
+        load(DB_MOCK="true", MODEL_SIGNING_KEY="short")
+
+
+def test_signing_key_not_in_repr():
+    key = "k" * 40
+    s = load(DB_MOCK="true", MODEL_SIGNING_KEY=key)
+    assert key not in repr(s)

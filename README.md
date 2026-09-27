@@ -34,10 +34,11 @@ python -m venv .venv
 source .venv/bin/activate
 pip install .
 
-# 3. Run health check
-protego-cps-health
+# 3. Use the in-memory mock database (no PostgreSQL required)
+export DB_MOCK=true
 
-# 4. Run the pipeline (uses mock database by default)
+# 4. Run health check, then the pipeline
+protego-cps-health
 protego-cps
 ```
 
@@ -71,7 +72,7 @@ src/protego_cps/
     ingestion/            # Kafka consumers for sensor, network and application data
     processing/           # Preprocessing and feature extraction
     detection/            # Anomaly detection models and cross-layer correlation
-    storage/              # Mock database used when DB_MOCK=True
+    storage/              # Mock database used when DB_MOCK=true
     cli/                  # Command-line entry points
     logging_setup.py      # Logging configuration used by the entry points
 sql/database_setup.sql    # PostgreSQL schema
@@ -139,8 +140,8 @@ protego-cps-generate   # requires Kafka
 
 The application supports configuration via environment variables. Copy `.env.example` to `.env` and customize:
 
-- `DB_MOCK=True` - Use mock database (no PostgreSQL required)
-- `DB_MOCK=False` - Use PostgreSQL database
+- `DB_MOCK=true` - Use the in-memory mock database (development and tests only)
+- `DB_MOCK=false` (default) - Use PostgreSQL; `DB_PASSWORD` or `DB_PASSWORD_FILE` is then required
 - `MODEL_DIR` - Directory for trained models (default `models`, relative to the working directory)
 - `LOG_FILE` - Log file path (default `logs/cps_detection.log`); set it to an empty value to log to stderr only. Logs are always written to stderr.
 - See [DEPLOYMENT.md](DEPLOYMENT.md) for all configuration options

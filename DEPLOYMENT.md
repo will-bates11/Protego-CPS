@@ -48,7 +48,7 @@ This will start:
 createdb -U postgres cps_data
 
 # Create database user
-psql -U postgres -c "CREATE USER cps_user WITH PASSWORD 'secure_password';"
+psql -U postgres -c "CREATE USER cps_user WITH PASSWORD '<database password>';"
 
 # Run database schema setup
 psql -U cps_user -d cps_data -f sql/database_setup.sql
@@ -79,9 +79,8 @@ pip install .
 export DB_HOST=localhost
 export DB_PORT=5432
 export DB_USER=cps_user
-export DB_PASSWORD=secure_password
+export DB_PASSWORD='<database password>'
 export DB_NAME=cps_data
-export DB_MOCK=False
 export KAFKA_BOOTSTRAP_SERVERS=localhost:9092
 export LOG_LEVEL=INFO
 
@@ -97,21 +96,24 @@ protego-cps
 
 ## Environment Variables
 
+Configuration is validated at startup. Invalid or missing values stop the process with a one-line error that names the variable (exit status 2); secret values are never printed.
+
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `DB_MOCK` | Use the in-memory mock database instead of PostgreSQL (`true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`). For development and tests only. | false |
 | `DB_HOST` | PostgreSQL host | localhost |
-| `DB_PORT` | PostgreSQL port | 5432 |
+| `DB_PORT` | PostgreSQL port (1-65535) | 5432 |
 | `DB_USER` | Database user | cps_user |
-| `DB_PASSWORD` | Database password | secure_password |
+| `DB_PASSWORD` | Database password. Required when `DB_MOCK` is false. Placeholder values such as `secure_password` or `changeme` are rejected. | none |
+| `DB_PASSWORD_FILE` | Path to a file containing the database password, as an alternative to `DB_PASSWORD` | none |
 | `DB_NAME` | Database name | cps_data |
-| `DB_MOCK` | Use mock database (True/False) | True |
-| `KAFKA_BOOTSTRAP_SERVERS` | Kafka broker addresses (comma-separated) | localhost:9092 |
+| `KAFKA_BOOTSTRAP_SERVERS` | Comma-separated `host:port` list | localhost:9092 |
 | `KAFKA_TOPIC_SENSOR` | Sensor data topic | sensor_data |
 | `KAFKA_TOPIC_NETWORK` | Network data topic | network_data |
 | `KAFKA_TOPIC_APP` | Application data topic | app_data |
 | `LOG_FILE` | Log file path; empty disables file logging (logs always go to stderr) | logs/cps_detection.log |
+| `LOG_LEVEL` | DEBUG, INFO, WARNING, ERROR or CRITICAL | INFO |
 | `MODEL_DIR` | Directory for trained models | models |
-| `LOG_LEVEL` | Logging level (DEBUG/INFO/WARNING/ERROR) | INFO |
 
 ## Production Best Practices
 

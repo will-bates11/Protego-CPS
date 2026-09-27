@@ -1,10 +1,16 @@
-import importlib
 import logging
+import os
 
 import pytest
 
-from protego_cps.config import settings
-from protego_cps.storage.mock_database import mock_db
+# Settings are validated when first imported, so the test environment must be
+# in place before any protego_cps module loads. Tests that exercise parsing
+# call load_settings() with their own mapping instead.
+os.environ["DB_MOCK"] = "true"
+os.environ["MODEL_SIGNING_KEY"] = "test-signing-key-0123456789abcdef"
+os.environ["LOG_FILE"] = ""
+
+from protego_cps.storage.mock_database import mock_db  # noqa: E402
 
 
 def _clear_mock_db():
@@ -23,43 +29,6 @@ def clean_mock_db():
     _clear_mock_db()
     yield
     _clear_mock_db()
-
-
-@pytest.fixture
-def reload_settings(monkeypatch):
-    """
-    Reload the settings module under a modified environment.
-
-    Settings are read at import time, so each call applies the given
-    environment and re-executes the module. The original module state is
-    restored afterwards so other tests see the defaults.
-    """
-    managed = [
-        "DB_HOST",
-        "DB_PORT",
-        "DB_USER",
-        "DB_PASSWORD",
-        "DB_NAME",
-        "DB_MOCK",
-        "KAFKA_BOOTSTRAP_SERVERS",
-        "KAFKA_TOPIC_SENSOR",
-        "KAFKA_TOPIC_NETWORK",
-        "KAFKA_TOPIC_APP",
-        "LOG_FILE",
-        "LOG_LEVEL",
-        "MODEL_DIR",
-    ]
-
-    def _reload(**env):
-        for name in managed:
-            monkeypatch.delenv(name, raising=False)
-        for name, value in env.items():
-            monkeypatch.setenv(name, value)
-        return importlib.reload(settings)
-
-    yield _reload
-    monkeypatch.undo()
-    importlib.reload(settings)
 
 
 @pytest.fixture
