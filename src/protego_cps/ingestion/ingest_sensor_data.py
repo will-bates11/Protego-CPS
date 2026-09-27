@@ -5,8 +5,8 @@ import asyncio
 from aiokafka import AIOKafkaConsumer
 import json
 import logging
-from config.settings import KAFKA, DATABASE
-from storage.mock_database import mock_db
+from protego_cps.config.settings import KAFKA, DATABASE
+from protego_cps.storage.mock_database import mock_db
 
 logger = logging.getLogger(__name__)
 

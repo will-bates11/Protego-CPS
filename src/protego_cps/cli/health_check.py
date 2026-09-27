@@ -2,13 +2,10 @@
 Health check script for monitoring system status.
 Can be used by orchestration tools like Kubernetes or Docker Compose.
 """
-import sys
 import os
+import sys
 
-# Add parent directory to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from config.settings import DATABASE, KAFKA
+from protego_cps.config.settings import DATABASE, LOGGING, MODEL_DIR
 
 
 def check_database():
@@ -35,15 +32,17 @@ def check_database():
 
 
 def check_models():
-    """Check if required model directories exist."""
-    models_dir = "models"
-    return os.path.exists(models_dir) and os.path.isdir(models_dir)
+    """Check if the configured model directory exists."""
+    return os.path.isdir(MODEL_DIR)
 
 
 def check_logs():
-    """Check if logs directory exists and is writable."""
-    logs_dir = "logs"
-    if not os.path.exists(logs_dir):
+    """Check that the configured log file's directory exists and is writable."""
+    if not LOGGING["log_file"]:
+        # File logging is disabled; logs go to stderr only.
+        return True
+    logs_dir = os.path.dirname(LOGGING["log_file"]) or "."
+    if not os.path.isdir(logs_dir):
         return False
     
     # Try to create a test file
@@ -59,13 +58,15 @@ def check_logs():
 
 
 def check_kafka():
-    """Check Kafka connectivity."""
+    """Check that the Kafka client library is available.
+
+    This does not contact the broker yet; a real connectivity check is tracked in #18.
+    """
     try:
-        from aiokafka import AIOKafkaProducer
-        # Simple connection test (async not needed here)
-        return True  # Placeholder; implement full check if needed
-    except Exception:
+        import aiokafka  # noqa: F401
+    except ImportError:
         return False
+    return True
 
 
 def health_check():
@@ -87,6 +88,10 @@ def health_check():
     return all_passed
 
 
+def main():
+    """Console entry point. Returns a process exit code."""
+    return 0 if health_check() else 1
+
+
 if __name__ == "__main__":
-    success = health_check()
-    sys.exit(0 if success else 1)
+    sys.exit(main())

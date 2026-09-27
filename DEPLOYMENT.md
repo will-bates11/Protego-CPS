@@ -5,7 +5,7 @@ This guide provides instructions for deploying Protego CPS in a production envir
 ## Prerequisites
 
 - Docker and Docker Compose (recommended) OR
-- Python 3.8+ with pip
+- Python 3.11+ with pip
 - PostgreSQL 12+ (if not using Docker)
 - Apache Kafka 2.8+ (if not using Docker)
 
@@ -51,7 +51,7 @@ createdb -U postgres cps_data
 psql -U postgres -c "CREATE USER cps_user WITH PASSWORD 'secure_password';"
 
 # Run database schema setup
-psql -U cps_user -d cps_data -f storage/database_setup.sql
+psql -U cps_user -d cps_data -f sql/database_setup.sql
 ```
 
 #### 2. Kafka Setup
@@ -72,8 +72,8 @@ bin/kafka-topics.sh --create --topic app_data --bootstrap-server localhost:9092
 #### 3. Application Setup
 
 ```bash
-# Install Python dependencies
-pip install -r requirements.txt
+# Install the application and its dependencies
+pip install .
 
 # Set environment variables
 export DB_HOST=localhost
@@ -85,14 +85,14 @@ export DB_MOCK=False
 export KAFKA_BOOTSTRAP_SERVERS=localhost:9092
 export LOG_LEVEL=INFO
 
-# Create required directories
-mkdir -p logs models
+# Validate configuration and create the log and model directories
+protego-cps-validate
 
 # Run health check
-python scripts/health_check.py
+protego-cps-health
 
 # Start the application
-python scripts/main.py
+protego-cps
 ```
 
 ## Environment Variables
@@ -109,7 +109,8 @@ python scripts/main.py
 | `KAFKA_TOPIC_SENSOR` | Sensor data topic | sensor_data |
 | `KAFKA_TOPIC_NETWORK` | Network data topic | network_data |
 | `KAFKA_TOPIC_APP` | Application data topic | app_data |
-| `LOG_FILE` | Log file path | logs/cps_detection.log |
+| `LOG_FILE` | Log file path; empty disables file logging (logs always go to stderr) | logs/cps_detection.log |
+| `MODEL_DIR` | Directory for trained models | models |
 | `LOG_LEVEL` | Logging level (DEBUG/INFO/WARNING/ERROR) | INFO |
 
 ## Production Best Practices
@@ -127,7 +128,7 @@ python scripts/main.py
 1. **Multiple Kafka brokers**: Run at least 3 Kafka brokers for fault tolerance
 2. **PostgreSQL replication**: Set up primary-replica configuration
 3. **Load balancing**: Use a load balancer for multiple application instances
-4. **Health checks**: Configure orchestration tools to use `scripts/health_check.py`
+4. **Health checks**: Configure orchestration tools to use `protego-cps-health`
 
 ### Monitoring and Logging
 
@@ -150,13 +151,13 @@ python scripts/main.py
 
 ```bash
 # Validate setup (checks directories, config, modules)
-python scripts/validate_setup.py
+protego-cps-validate
 
 # Run health check
-python scripts/health_check.py
+protego-cps-health
 
 # Generate test data
-python scripts/generate_test_data.py
+protego-cps-generate
 
 # Monitor logs
 tail -f logs/cps_detection.log
@@ -171,7 +172,7 @@ docker-compose logs -f protego-cps
 
 1. Check logs: `tail -f logs/cps_detection.log`
 2. Verify environment variables are set correctly
-3. Ensure required directories exist: `logs/` and `models/`
+3. Run `protego-cps-validate` to check configuration and create the log and model directories
 4. Check database connectivity: `psql -h $DB_HOST -U $DB_USER -d $DB_NAME`
 5. Verify Kafka is accessible: Check Kafka broker logs
 
@@ -217,7 +218,7 @@ tar -czf logs_backup_$(date +%Y%m%d).tar.gz logs/
 git pull origin main
 
 # Update dependencies
-pip install -r requirements.txt --upgrade
+pip install --upgrade .
 
 # Restart services (Docker)
 docker-compose down
@@ -225,7 +226,7 @@ docker-compose up -d --build
 
 # Restart services (Manual)
 # Stop the application, then restart with:
-python scripts/main.py
+protego-cps
 ```
 
 ## Support

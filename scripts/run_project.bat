@@ -6,9 +6,9 @@ if not exist "logs" mkdir logs
 if not exist "models" mkdir models
 
 REM Start the main application
-start "CPS Detection" python scripts/main.py
+start "CPS Detection" protego-cps
 
 REM Start the test data generator
-start "Test Data Generator" python scripts/generate_test_data.py
+start "Test Data Generator" protego-cps-generate
 
 echo System started! Check the logs directory for output. 
