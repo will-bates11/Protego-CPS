@@ -38,7 +38,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: postgres:15.19@sha256:724292da1f2e50bdccfc3302ce75bbba7f4a6076701b588cc795fcac65683550
+    image: postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
     environment:
       POSTGRES_DB: ${DB_NAME:-cps_data}
       POSTGRES_USER: ${DB_USER:-cps_user}
@@ -46,7 +46,10 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # PostgreSQL 18 images keep data under /var/lib/postgresql/<major>/docker.
+      # The volume name carries the major version so a volume from another
+      # major is never mounted by accident.
+      - postgres18_data:/var/lib/postgresql
       - ./sql/database_setup.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
@@ -110,5 +113,5 @@ services:
     profiles: ["testdata"]
 
 volumes:
-  postgres_data:
+  postgres18_data:
   models:
