@@ -40,10 +40,20 @@ CREATE INDEX IF NOT EXISTS idx_sensor_timestamp ON cps_data.sensor_data (timesta
 CREATE INDEX IF NOT EXISTS idx_network_timestamp ON cps_data.network_data (timestamp);
 CREATE INDEX IF NOT EXISTS idx_application_timestamp ON cps_data.application_data (timestamp);
 
--- Grant permissions to a specific database user (e.g., 'cps_user')
-GRANT USAGE ON SCHEMA cps_data TO cps_user;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA cps_data TO cps_user;
-
--- Ensure future tables inherit permissions
-ALTER DEFAULT PRIVILEGES IN SCHEMA cps_data
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO cps_user;
+-- Grant permissions to the application role when it exists and is not the
+-- owner running this script (the owner already has full access). The check
+-- keeps initialization working when a different DB_USER is configured.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cps_user')
+       AND current_user <> 'cps_user' THEN
+        GRANT USAGE ON SCHEMA cps_data TO cps_user;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA cps_data TO cps_user;
+        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA cps_data TO cps_user;
+        ALTER DEFAULT PRIVILEGES IN SCHEMA cps_data
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO cps_user;
+        ALTER DEFAULT PRIVILEGES IN SCHEMA cps_data
+            GRANT USAGE, SELECT ON SEQUENCES TO cps_user;
+    END IF;
+END
+$$;
