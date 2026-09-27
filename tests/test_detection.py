@@ -28,6 +28,7 @@ DETECTION = {
     "n_estimators": 50,
     "nu": 0.01,
     "random_state": 0,
+    "strong_quantile": 0.0002,
 }
 
 
@@ -63,6 +64,11 @@ def test_train_and_load_layer_bundle(tmp_path, records):
     assert (loaded["train_first_id"], loaded["train_last_id"]) == (101, 300)
     assert loaded["train_start"] == "2026-01-01T00:00:00"
     assert loaded["train_end"] == "2026-01-01T03:19:00"
+    calibration = loaded["calibration"]
+    # 20% of 200 records is below the holdout minimum, so fitted data is used.
+    assert calibration["holdout_records"] == 0
+    assert 0 < calibration["fp_rate"] < 0.1
+    assert calibration["strong_threshold"] < 0
     pd.testing.assert_frame_equal(
         score_records(bundle["pipeline"], records), score_records(loaded["pipeline"], records)
     )
@@ -90,7 +96,7 @@ def test_load_rejects_bundle_for_other_layer(tmp_path, records):
     "bundle",
     [
         "not a dict",
-        {"format": 0, "layer": "sensor"},
+        {"format": 1, "layer": "sensor"},
         {"format": 1, "layer": "sensor", "feature_names": ["sensor_1"]},
     ],
 )

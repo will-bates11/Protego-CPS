@@ -4,8 +4,10 @@ import pytest
 
 from protego_cps.processing.features import (
     FEATURE_NAMES,
+    MIN_FP_RATE,
     build_detector,
     build_pipeline,
+    calibrate,
     derive_features,
     score_records,
 )
@@ -16,6 +18,7 @@ IFOREST = {
     "n_estimators": 100,
     "nu": 0.01,
     "random_state": 0,
+    "strong_quantile": 0.0002,
 }
 OCSVM = IFOREST | {"detector": "one_class_svm"}
 
@@ -167,3 +170,32 @@ def test_score_records_empty():
     scored = score_records(pipeline, sensor_frame(0))
     assert scored.empty
     assert list(scored.columns) == ["id", "timestamp", "score", "is_anomaly"]
+
+
+# calibrate
+
+
+def test_calibration_uses_a_holdout_when_there_is_enough_data():
+    train = sensor_frame(1000)
+    pipeline = build_pipeline("sensor", IFOREST).fit(train)
+    calibration = calibrate("sensor", IFOREST, train, pipeline)
+    assert calibration["holdout_records"] == 200
+    # Never below the configured 1% the threshold targets on fitted data.
+    assert 0.009 <= calibration["fp_rate"] <= 0.05
+    scores = pipeline.decision_function(train)
+    assert calibration["strong_threshold"] <= np.quantile(scores, 0.01)
+
+
+def test_calibration_falls_back_to_fitted_data_when_small():
+    train = sensor_frame(100)
+    pipeline = build_pipeline("sensor", IFOREST).fit(train)
+    assert calibrate("sensor", IFOREST, train, pipeline)["holdout_records"] == 0
+
+
+def test_calibration_fp_rate_has_a_floor():
+    train = sensor_frame(300)
+    detection = IFOREST | {"contamination": "auto"}
+    pipeline = build_pipeline("sensor", detection).fit(train)
+    # Force a model that flags nothing.
+    pipeline[-1].offset_ = -10.0
+    assert calibrate("sensor", detection, train, pipeline)["fp_rate"] >= MIN_FP_RATE

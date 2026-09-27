@@ -12,6 +12,7 @@ the imputer keeps every feature even when a column is entirely empty, so the
 model never sees NaN or infinite values.
 """
 
+import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
 from sklearn.impute import SimpleImputer
@@ -107,3 +108,49 @@ def score_records(pipeline, df):
     result["score"] = pipeline.decision_function(df)
     result["is_anomaly"] = pipeline.predict(df) == -1
     return result
+
+
+# Probability floor for the per-record false positive rate used by correlation,
+# so a model that flagged nothing still yields a usable test.
+MIN_FP_RATE = 1e-4
+# Share of training records held out to measure the false positive rate.
+HOLDOUT_SHARE = 0.2
+# Below this many records there is too little data to hold any out.
+MIN_HOLDOUT_RECORDS = 50
+
+
+def calibrate(layer, detection, records, pipeline):
+    """
+    Measure a layer model for correlation.
+
+    - fp_rate: the share of normal records the model flags, estimated on data
+      it was not fitted on. A pipeline is fitted on a random 80% of the
+      (assumed normal) training records and scored on the remaining 20%;
+      measuring on fitted data alone would understate the rate seen in
+      production. The estimate never goes below the rate on the fitted data.
+      With too few records only the fitted data is used.
+    - strong_threshold: the score at the DETECTOR_STRONG_QUANTILE quantile of
+      the final pipeline's scores on all training records. A record scoring
+      at or below it is a strong anomaly, significant on its own even in a
+      busy window.
+    :param pipeline: The final pipeline, already fitted on all records.
+    :return: {"fp_rate", "strong_threshold", "holdout_records"}
+    """
+    n = len(records)
+    holdout = int(n * HOLDOUT_SHARE)
+    if holdout < MIN_HOLDOUT_RECORDS:
+        held_scores = pipeline.decision_function(records)
+        holdout = 0
+    else:
+        order = np.random.default_rng(detection["random_state"]).permutation(n)
+        partial = build_pipeline(layer, detection).fit(records.iloc[order[holdout:]])
+        held_scores = partial.decision_function(records.iloc[order[:holdout]])
+    in_sample = pipeline.decision_function(records)
+    # A small holdout can contain no false positives by chance; never go
+    # below the rate on the fitted data, which is what the threshold targets.
+    fp_rate = max(float(np.mean(held_scores < 0)), float(np.mean(in_sample < 0)), MIN_FP_RATE)
+    return {
+        "fp_rate": fp_rate,
+        "strong_threshold": float(np.quantile(in_sample, detection["strong_quantile"])),
+        "holdout_records": holdout,
+    }
