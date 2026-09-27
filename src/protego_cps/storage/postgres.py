@@ -1,5 +1,5 @@
 """
-PostgreSQL storage for the cps_data schema (sql/database_setup.sql).
+PostgreSQL storage for the cps_data schema, defined by the SQL files in migrations/.
 """
 
 import json

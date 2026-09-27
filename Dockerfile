@@ -10,7 +10,7 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 WORKDIR /src
 # Copy only what the package build needs, so local files such as .env can
 # never end up in the image.
-COPY requirements.txt pyproject.toml README.md ./
+COPY requirements.txt pyproject.toml README.md LICENSE ./
 COPY src ./src
 # Every dependency, including the build backend, comes from the hash-pinned
 # lock; nothing unpinned is downloaded.

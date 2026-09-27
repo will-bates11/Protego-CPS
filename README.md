@@ -1,21 +1,22 @@
 # Protego CPS
 
-This project implements a real-time, cross-layer threat detection framework for CPS environments, including sensor data, network traffic, and application logs.
+Protego CPS detects anomalies across the layers of a cyber-physical system (sensor readings, network traffic and application logs) and correlates them per device, so that an attack visible in several layers at once stands out from the isolated false alarms of any single detector. Records arrive through Kafka, are stored in PostgreSQL and are scored continuously. A finding is reported once its correlation window has closed, which with the defaults is at most about two and a half minutes after the event.
 
 ## Features
 
-- Data ingestion using Kafka
-- Data preprocessing and feature extraction
-- Anomaly detection with machine learning
-- Correlation of anomalies across layers
-- Modular design for scalability and extensibility
+- Validated, at-least-once Kafka ingestion (plaintext, TLS or SASL) with batched PostgreSQL storage and versioned schema migrations
+- One unsupervised detector per layer (Isolation Forest or One-Class SVM) with a threshold calibrated on held-out training data
+- Signed model files, verified before loading and reloaded automatically when retrained
+- Per-source cross-layer correlation that reports findings with a severity, stored in PostgreSQL and optionally published to a Kafka alert topic
+- Health, readiness and Prometheus metrics endpoints
+- Synthetic labelled attack scenarios for a demonstration and a repeatable quality evaluation
 
 ## Architecture
 
 1. **Ingestion**: one Kafka consumer per layer validates each message and stores records in batches (PostgreSQL, or memory with `DB_MOCK=true`).
 2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) on recent records and saves it as a signed model.
 3. **Detection** (`protego-cps detect`): continuously scores newly stored records with the current models.
-4. **Correlation**: groups anomalies into time windows and reports findings by how many layers are involved; findings are stored in `cps_data.anomalies`.
+4. **Correlation**: groups each source's anomalies into tumbling time windows. A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`, and optionally published as alerts.
 5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios.
 
 ## Quick Start
@@ -70,20 +71,28 @@ Then train once enough data has been ingested: `docker compose --profile train r
 
 ## Directory Structure
 ```
-.github/workflows/        # CI pipeline
+.github/                  # CI workflow and Dependabot configuration
 src/protego_cps/
-    config/settings.py    # Configuration from environment variables
-    ingestion/            # Kafka consumers for sensor, network and application data
-    processing/           # Preprocessing and feature extraction
-    detection/            # Anomaly detection models and cross-layer correlation
-    storage/              # PostgreSQL and in-memory storage, schema migrations
+    config/               # Configuration from environment variables
+    ingestion/            # Kafka consumers and message validation
+    processing/           # Feature derivation
+    detection/            # Models, correlation, the detection service, alerts, evaluation
+    storage/              # PostgreSQL and in-memory storage, SQL migrations
     cli/                  # Command-line entry points
-    logging_setup.py      # Logging configuration used by the entry points
+    layers.py             # Layer names and fields
+    kafka_client.py       # Kafka consumer and producer construction (TLS, SASL)
+    metrics.py            # Prometheus metrics
+    status_server.py      # /healthz, /readyz and /metrics
+    synthetic.py          # Synthetic data and attack scenarios
+    logging_setup.py      # Logging configuration
 scripts/                  # Windows setup scripts and development TLS certificates
 tests/                    # Test suite
-Dockerfile                # Container image definition
-docker-compose.yml        # Multi-service orchestration
-DEPLOYMENT.md             # Deployment guide
+Dockerfile                # Container image
+docker-compose.yml        # Kafka, PostgreSQL and the application
+docker-compose.tls.yml    # Override enabling Kafka TLS and SCRAM authentication
+requirements.txt          # Hash-pinned lock used by the image (generated)
+Makefile                  # Local validation gate
+DEPLOYMENT.md             # Deployment and operations guide
 ```
 
 ## Commands
@@ -108,17 +117,6 @@ Each command can also be run as a module, for example `python -m protego_cps.cli
 
 Runtime and development dependencies are declared in `pyproject.toml`. Python 3.11 or newer is required. `requirements.txt` is generated from it (`make lock`) and pins every runtime and build dependency with hashes for the container image; `make lock-check` fails when the two drift apart.
 
-## Production Features
-
-- ✅ Environment variable configuration
-- ✅ Docker and Docker Compose support
-- ✅ Health, readiness and Prometheus metrics endpoints for the detection service
-- ✅ Findings stored in PostgreSQL and optionally published as Kafka alerts
-- ✅ CI/CD pipeline with GitHub Actions
-- ✅ Mock database mode for testing
-- ✅ Comprehensive error handling
-- ✅ Production deployment guide
-
 ## Development and Testing
 
 ```bash
@@ -130,7 +128,8 @@ make check
 # Integration tests against a throwaway PostgreSQL container (needs Docker)
 make integration
 
-# Everything CI runs, including integration tests and the Docker image checks
+# Everything CI runs, including integration tests and the Docker image checks.
+# CI mirrors this target; run it locally before pushing
 make ci
 
 # After changing dependencies in pyproject.toml, regenerate the hash-pinned
@@ -183,9 +182,36 @@ The application supports configuration via environment variables. Copy `.env.exa
 - `LOG_FILE` - Log file path (default `logs/cps_detection.log`); set it to an empty value to log to stderr only. Logs are always written to stderr.
 - See [DEPLOYMENT.md](DEPLOYMENT.md) for all configuration options
 
-## Future Enhancements
-- Add support for edge device anomaly detection
-- Explore advanced correlation mechanisms (e.g., Bayesian models)
-- Add REST API for real-time queries
-- Implement distributed tracing
-- Add Prometheus metrics endpoint
+## Status and Known Limitations
+
+Implemented: everything described above and in [DEPLOYMENT.md](DEPLOYMENT.md), covered by the test suite (unit tests on Python 3.11 to 3.14 and integration tests against PostgreSQL 18).
+
+Experimental:
+
+- Running ingestion in separate processes from detection (`protego-cps detect --no-ingest`); see "Availability and Scaling" in [DEPLOYMENT.md](DEPLOYMENT.md) and #33.
+- The Windows batch and PowerShell scripts in `scripts/`. `setup_kafka.ps1` has been exercised with PowerShell 7 on Linux; the `.bat` files have not been run on Windows by the maintainers.
+
+Known limitations:
+
+- **Features are fixed and per record**: each layer uses its fixed input fields plus one or two derived values computed from the same record. There are no rate, trend or history features, so slow drifts that keep each record plausible are not detected. Other fields in a message are ignored.
+- **One model per layer, shared by all sources**: devices with different normal behaviour share one baseline, which raises false positives for unusual but benign devices. Per-source models are tracked in #32.
+- **Tumbling windows**: an attack that straddles a window boundary can be split across two windows and reported as two weaker findings.
+- **Window size matters**: the rule that lets one very strong anomaly make a layer count raises the correlated false alarm rate as windows grow. With the default settings it stays below 1% at about 60 records per layer per window and reaches about 8% at 300. The service logs a warning when windows hold more than 120 records; shorten `CORRELATION_WINDOW_SECONDS` in that case.
+- **Isolation Forest scores saturate** for extreme values, so the lowest score in a finding indicates that a record was anomalous, not by how much.
+- **Single detection instance**: running two `protego-cps detect` instances against one database duplicates every finding and alert.
+- **Training assumes normal data**: training on a period that contains an attack teaches the model that the attack is normal.
+- **Evaluation is synthetic**: `protego-cps evaluate` measures detection on generated scenarios; results on real plant data will differ.
+
+## Planned
+
+- Per-source models (#32) and a supported separate ingestion command (#33)
+- Sliding or session windows for correlation
+- Configurable feature sets per layer
+
+## Contributing and Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+
+## License
+
+Protego CPS is released under the [MIT License](LICENSE).

@@ -1,0 +1,41 @@
+# Changelog
+
+Notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project will use [Semantic Versioning](https://semver.org/) from its first release.
+
+## [Unreleased]
+
+The first release, 0.1.0, will contain everything below. It replaces the 2025 prototype, whose scripts, layout and configuration are not kept compatible.
+
+### Added
+
+- Installable `protego_cps` package with the `protego-cps` command (`detect`, `train`, `migrate`, `prune`, `demo`, `evaluate`) and the `protego-cps-health`, `protego-cps-validate` and `protego-cps-generate` commands.
+- Detection service that ingests from Kafka, scores new records with the current models and reloads models when they are retrained, without scoring the records a model was trained on.
+- Per-layer scikit-learn pipelines (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) with thresholds calibrated on held-out data, saved as signed model bundles.
+- Cross-layer correlation per source in tumbling windows, using the number of anomalies each layer's false positive rate explains; findings graded low, medium or high.
+- Optional `source_id` in every message, so devices are correlated separately.
+- Findings stored in PostgreSQL and optionally published to a Kafka alert topic (`protego-cps.alert.v1`).
+- Versioned SQL schema migrations applied under an advisory lock, and retention by age (`RETENTION_DAYS`, `protego-cps prune`).
+- `/healthz`, `/readyz` and Prometheus `/metrics` endpoints; `protego-cps-health --service` as the container health check.
+- Kafka TLS, SASL (PLAIN and SCRAM) and a compose override with TLS and SCRAM authentication.
+- Synthetic labelled attack scenarios, `protego-cps demo` and `protego-cps evaluate`.
+- Test suite (unit tests on Python 3.11 to 3.14 and PostgreSQL integration tests), ruff, mypy, pip-audit, and a Makefile gate that CI mirrors.
+- Hash-pinned `requirements.txt` for the image, Dependabot configuration.
+- MIT licence, SECURITY.md, CONTRIBUTING.md and this changelog.
+
+### Changed
+
+- Configuration is read from the environment, validated strictly and fails closed; secrets can come from `*_FILE` variables.
+- Ingested records are stored in PostgreSQL in batches, with offsets committed after storage (at-least-once).
+- The compose stack runs Kafka 4 in KRaft mode and PostgreSQL 18; images are pinned by digest.
+- The container image runs as an unprivileged user on Python 3.14.
+- The Windows scripts verify the Kafka download's SHA-512 checksum and set up Kafka 4 without ZooKeeper.
+
+### Security
+
+- Model files are verified with HMAC-SHA256 before they are unpickled.
+- Kafka messages are size-limited and validated field by field; malformed messages are skipped without stopping the consumer.
+- Placeholder passwords are rejected and secrets are never logged.
+
+### Removed
+
+- The prototype's `scripts/main.py` single-pass training and detection flow (replaced by the `train` and `detect` commands), `setup.py`, the ZooKeeper-based Kafka setup, and CHANGES.md.
