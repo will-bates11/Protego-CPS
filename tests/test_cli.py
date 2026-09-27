@@ -138,31 +138,85 @@ def test_validate_setup_reports_unwritable_directory(tmp_path, monkeypatch):
 # data generator
 
 
-def test_generator_payloads_match_schema():
-    sensor = asyncio.run(generate_test_data.generate_sensor_data())
-    network = asyncio.run(generate_test_data.generate_network_data())
-    app = asyncio.run(generate_test_data.generate_application_data())
-    assert set(sensor) == {"sensor_1", "sensor_2", "sensor_3"}
-    assert set(network) == {"traffic_1", "traffic_2", "traffic_3"}
-    assert set(app) == {"log_1", "log_2"}
+def test_generator_rounds_are_valid_consumer_input():
+    import json
+
+    import numpy as np
+
+    from protego_cps.ingestion.consumer import parse_message
+
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        for layer, payload in generate_test_data.build_round(rng, anomaly_rate=0.5).items():
+            raw = json.dumps(payload).encode()
+            assert parse_message(layer, raw, 65536)
+
+
+def test_generator_anomaly_rate_zero_sends_only_normal():
+    import numpy as np
+
+    rng = np.random.default_rng(1)
+    rounds = [generate_test_data.build_round(rng, 0.0) for _ in range(100)]
+    assert {p["scenario"] for r in rounds for p in r.values()} == {"normal"}
+
+
+def test_generator_injects_anomalies_at_rate_one():
+    import numpy as np
+
+    from protego_cps import synthetic
+
+    rng = np.random.default_rng(2)
+    rounds = [generate_test_data.build_round(rng, 1.0) for _ in range(100)]
+    for r in rounds:
+        assert any(p["scenario"] != "normal" for p in r.values())
+    assert any(all(p["scenario"] == synthetic.COORDINATED for p in r.values()) for r in rounds)
+
+
+def test_send_test_data_publishes_to_layer_topics(monkeypatch):
+    sent = []
+
+    class FakeProducer:
+        async def start(self):
+            pass
+
+        async def send(self, topic, value):
+            sent.append((topic, value))
+
+        async def flush(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(generate_test_data, "create_producer", FakeProducer)
+    asyncio.run(generate_test_data.send_test_data(interval=0.001, seed=0, rounds=2))
+    assert [t for t, _ in sent] == ["sensor_data", "network_data", "app_data"] * 2
+
+
+@pytest.mark.parametrize(
+    "argv", [["--anomaly-rate", "1.5"], ["--anomaly-rate", "-0.1"], ["--interval", "0"]]
+)
+def test_generator_rejects_invalid_arguments(argv):
+    with pytest.raises(SystemExit):
+        generate_test_data.parse_args(argv)
 
 
 @pytest.mark.usefixtures("restore_root_logging")
 def test_generator_returns_error_code_when_kafka_unavailable(monkeypatch):
-    async def fail():
+    async def fail(*_args):
         raise KafkaConnectionError("unreachable")
 
     monkeypatch.setattr(generate_test_data, "send_test_data", fail)
-    assert generate_test_data.main() == 1
+    assert generate_test_data.main([]) == 1
 
 
 @pytest.mark.usefixtures("restore_root_logging")
 def test_generator_exits_cleanly_on_interrupt(monkeypatch):
-    async def interrupt():
+    async def interrupt(*_args):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(generate_test_data, "send_test_data", interrupt)
-    assert generate_test_data.main() == 0
+    assert generate_test_data.main([]) == 0
 
 
 # pipeline

@@ -92,7 +92,8 @@ services:
 
   test-data-generator:
     build: .
-    command: protego-cps-generate
+    # About one round in a hundred carries a labelled anomaly.
+    command: ["protego-cps-generate", "--anomaly-rate", "0.01"]
     depends_on:
       kafka:
         condition: service_healthy

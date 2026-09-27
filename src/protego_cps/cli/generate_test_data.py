@@ -1,78 +1,124 @@
 """
-Script to generate and send test data to Kafka topics.
+Send synthetic layer data to the Kafka topics, optionally with labelled anomalies.
 """
 
+import argparse
 import asyncio
 import logging
-import random
 import sys
 
+import numpy as np
 from aiokafka.errors import KafkaError
 
+from protego_cps import synthetic
 from protego_cps.config.settings import KAFKA, LOGGING
 from protego_cps.kafka_client import create_producer
+from protego_cps.layers import LAYERS
 from protego_cps.logging_setup import configure_logging
 
 logger = logging.getLogger(__name__)
 
 
-async def generate_sensor_data():
-    return {
-        "sensor_1": random.uniform(0, 100),
-        "sensor_2": random.uniform(0, 100),
-        "sensor_3": random.uniform(0, 100),
-    }
+def build_round(rng, anomaly_rate):
+    """
+    Build one message per layer.
+
+    With probability anomaly_rate the round contains an anomaly: half of the
+    time a coordinated attack across all layers, otherwise a single-layer
+    scenario in a random layer. Each message carries a "scenario" field
+    ("normal" or the scenario name) for manual verification; the consumer
+    ignores it.
+    :return: Mapping of layer to message payload.
+    """
+    affected = {}
+    if rng.random() < anomaly_rate:
+        if rng.random() < 0.5:
+            affected = {layer: synthetic.COORDINATED for layer in LAYERS}
+        else:
+            layer = LAYERS[rng.integers(0, len(LAYERS))]
+            options = synthetic.SCENARIOS[layer]
+            affected = {layer: options[rng.integers(0, len(options))]}
+
+    messages = {}
+    for layer in LAYERS:
+        if layer in affected:
+            payload = synthetic.anomalous_record(layer, affected[layer], rng)
+            payload["scenario"] = affected[layer]
+        else:
+            payload = synthetic.normal_record(layer, rng)
+            payload["scenario"] = "normal"
+        messages[layer] = {k: float(v) if k != "scenario" else v for k, v in payload.items()}
+    return messages
 
 
-async def generate_network_data():
-    return {
-        "traffic_1": random.uniform(0, 1000),
-        "traffic_2": random.uniform(0, 1000),
-        "traffic_3": random.uniform(0, 1000),
-    }
-
-
-async def generate_application_data():
-    return {"log_1": random.uniform(0, 10), "log_2": random.uniform(0, 10)}
-
-
-async def send_test_data():
+async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None):
+    """
+    Send rounds of messages until cancelled (or for `rounds` rounds).
+    :param interval: Seconds between rounds.
+    :param anomaly_rate: Probability that a round contains an anomaly.
+    """
+    rng = np.random.default_rng(seed)
     producer = create_producer()
-
     try:
         await producer.start()
-        logger.info("Sending test data to Kafka topics")
-        while True:
-            # Send sensor data
-            sensor_data = await generate_sensor_data()
-            await producer.send(KAFKA["topics"]["sensor"], sensor_data)
-            logger.debug("Sent sensor data: %s", sensor_data)
-
-            # Send network data
-            network_data = await generate_network_data()
-            await producer.send(KAFKA["topics"]["network"], network_data)
-            logger.debug("Sent network data: %s", network_data)
-
-            # Send application data
-            app_data = await generate_application_data()
-            await producer.send(KAFKA["topics"]["application"], app_data)
-            logger.debug("Sent application data: %s", app_data)
-
-            await asyncio.sleep(1)  # Wait 1 second between sends
-
+        logger.info(
+            "Sending test data to Kafka topics (interval=%ss, anomaly_rate=%s)",
+            interval,
+            anomaly_rate,
+        )
+        sent = 0
+        while rounds is None or sent < rounds:
+            for layer, payload in build_round(rng, anomaly_rate).items():
+                await producer.send(KAFKA["topics"][layer], payload)
+                if payload["scenario"] != "normal":
+                    logger.info("Injected %s anomaly into %s", payload["scenario"], layer)
+            sent += 1
+            await asyncio.sleep(interval)
+        await producer.flush()
     finally:
         await producer.stop()
 
 
-def main():
+def _rate(value):
+    rate = float(value)
+    if not 0.0 <= rate <= 1.0:
+        raise argparse.ArgumentTypeError("must be between 0 and 1")
+    return rate
+
+
+def _positive(value):
+    number = float(value)
+    if not number > 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="protego-cps-generate", description="Send synthetic data to the Kafka topics."
+    )
+    parser.add_argument("--interval", type=_positive, default=1.0, help="seconds between rounds")
+    parser.add_argument(
+        "--anomaly-rate",
+        type=_rate,
+        default=0.0,
+        help="probability that a round contains an anomaly (default 0)",
+    )
+    parser.add_argument("--seed", type=int, default=None, help="random seed")
+    parser.add_argument("--rounds", type=int, default=None, help="stop after this many rounds")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
     """Console entry point. Sends test data until interrupted."""
+    args = parse_args(argv)
     try:
         configure_logging(LOGGING["log_level"], None)
     except ValueError as e:
         print(f"Logging configuration error: {e}", file=sys.stderr)
         return 1
     try:
-        asyncio.run(send_test_data())
+        asyncio.run(send_test_data(args.interval, args.anomaly_rate, args.seed, args.rounds))
     except KeyboardInterrupt:
         logger.info("Stopping test data generation")
     except KafkaError as e:

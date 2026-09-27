@@ -96,7 +96,7 @@ Installing the package provides these commands:
 | `protego-cps` | Run the detection pipeline |
 | `protego-cps-health` | Check database, directories and Kafka client availability |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
-| `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka) |
+| `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--interval`, `--seed` and `--rounds` control pacing |
 
 Each command can also be run as a module, for example `python -m protego_cps.cli.main`.
 
