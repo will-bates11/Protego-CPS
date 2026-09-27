@@ -1,6 +1,7 @@
 """
 Runs the detection pipeline: ingest, preprocess, train, detect, correlate.
 """
+
 import asyncio
 import logging
 import os
@@ -24,18 +25,33 @@ from protego_cps.storage.mock_database import mock_db
 
 logger = logging.getLogger(__name__)
 
+
 async def main():
     try:
         logger.info("Starting CPS Detection Pipeline...")
 
         # Insert dummy data for testing if mock and empty
-        if DATABASE['mock']:
+        if DATABASE["mock"]:
             if len(mock_db.get_sensor_data()) == 0:
                 logger.info("Inserting dummy data for testing...")
-                for i in range(100):
-                    mock_db.insert_sensor_data({'sensor_1': 50 + random.uniform(-10, 10), 'sensor_2': 50 + random.uniform(-10, 10), 'sensor_3': 50 + random.uniform(-10, 10)})
-                    mock_db.insert_network_data({'traffic_1': 500 + random.uniform(-100, 100), 'traffic_2': 500 + random.uniform(-100, 100), 'traffic_3': 500 + random.uniform(-100, 100)})
-                    mock_db.insert_application_data({'log_1': 5 + random.uniform(-2, 2), 'log_2': 5 + random.uniform(-2, 2)})
+                for _ in range(100):
+                    mock_db.insert_sensor_data(
+                        {
+                            "sensor_1": 50 + random.uniform(-10, 10),
+                            "sensor_2": 50 + random.uniform(-10, 10),
+                            "sensor_3": 50 + random.uniform(-10, 10),
+                        }
+                    )
+                    mock_db.insert_network_data(
+                        {
+                            "traffic_1": 500 + random.uniform(-100, 100),
+                            "traffic_2": 500 + random.uniform(-100, 100),
+                            "traffic_3": 500 + random.uniform(-100, 100),
+                        }
+                    )
+                    mock_db.insert_application_data(
+                        {"log_1": 5 + random.uniform(-2, 2), "log_2": 5 + random.uniform(-2, 2)}
+                    )
 
         # Start ingestion tasks
         sensor_task = asyncio.create_task(ingest_sensor_data())
@@ -76,7 +92,9 @@ async def main():
 
         # Correlate anomalies
         logger.info("Correlating anomalies across layers...")
-        correlated_anomalies = correlate_anomalies(sensor_anomalies, network_anomalies, app_anomalies)
+        correlated_anomalies = correlate_anomalies(
+            sensor_anomalies, network_anomalies, app_anomalies
+        )
         logger.info(f"Correlated Anomalies Detected: {sum(correlated_anomalies)}")
 
         # Cancel ingestion tasks
@@ -91,6 +109,7 @@ async def main():
     except Exception as e:
         logger.error(f"Error in CPS Detection Pipeline: {e}")
         raise
+
 
 def run():
     """Console entry point."""

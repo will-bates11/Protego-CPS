@@ -18,9 +18,7 @@ def test_stderr_only_when_no_log_file():
 
 def test_empty_log_file_disables_file_handler():
     configure_logging("INFO", "")
-    assert not any(
-        isinstance(h, logging.FileHandler) for h in logging.getLogger().handlers
-    )
+    assert not any(isinstance(h, logging.FileHandler) for h in logging.getLogger().handlers)
 
 
 def test_creates_missing_log_directory(tmp_path):
@@ -35,7 +33,8 @@ def test_creates_missing_log_directory(tmp_path):
     content = log_file.read_text()
     assert "INFO protego_cps.test: hello" in content
     file_handlers = [
-        h for h in logging.getLogger().handlers
+        h
+        for h in logging.getLogger().handlers
         if isinstance(h, logging.handlers.RotatingFileHandler)
     ]
     assert len(file_handlers) == 1

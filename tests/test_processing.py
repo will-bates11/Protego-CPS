@@ -109,7 +109,9 @@ def test_normalize_data_constant_column_is_finite():
 @pytest.mark.usefixtures("mock_mode")
 def test_preprocess_data_mock_end_to_end():
     for value in (1.0, 2.0, 3.0):
-        mock_db.insert_sensor_data({"sensor_1": value, "sensor_2": value * 2, "sensor_3": value * 3})
+        mock_db.insert_sensor_data(
+            {"sensor_1": value, "sensor_2": value * 2, "sensor_3": value * 3}
+        )
     df = preprocessing.preprocess_data("sensor_data")
     assert df["sensor_1"].tolist() == [0.0, 0.5, 1.0]
     assert not df[["sensor_1", "sensor_2", "sensor_3"]].isna().any().any()
@@ -119,13 +121,15 @@ def test_preprocess_data_mock_end_to_end():
 
 
 def test_extract_features_sensor():
-    df = pd.DataFrame({
-        "id": [1, 2],
-        "timestamp": ["t1", "t2"],
-        "sensor_1": [0.0, 3.0],
-        "sensor_2": [3.0, 3.0],
-        "sensor_3": [6.0, 3.0],
-    })
+    df = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "timestamp": ["t1", "t2"],
+            "sensor_1": [0.0, 3.0],
+            "sensor_2": [3.0, 3.0],
+            "sensor_3": [6.0, 3.0],
+        }
+    )
     X, y = extract_features(df, "sensor")
     assert y is None
     assert "id" not in X.columns and "timestamp" not in X.columns
@@ -148,13 +152,15 @@ def test_extract_features_application():
 
 
 def test_extract_features_separates_label():
-    df = pd.DataFrame({
-        "id": [1, 2],
-        "sensor_1": [0.1, 0.2],
-        "sensor_2": [0.1, 0.2],
-        "sensor_3": [0.1, 0.2],
-        "label": [0, 1],
-    })
+    df = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "sensor_1": [0.1, 0.2],
+            "sensor_2": [0.1, 0.2],
+            "sensor_3": [0.1, 0.2],
+            "label": [0, 1],
+        }
+    )
     X, y = extract_features(df, "sensor")
     assert y.tolist() == [0, 1]
     assert "label" not in X.columns
