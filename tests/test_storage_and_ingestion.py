@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime, timedelta
 
 import pytest
 from aiokafka.errors import KafkaConnectionError
@@ -11,41 +12,107 @@ from protego_cps.ingestion import (
     ingest_network_data,
     ingest_sensor_data,
 )
-from protego_cps.storage.mock_database import MockDatabase, mock_db
+from protego_cps.processing.preprocessing import load_data
+from protego_cps.storage import create_storage
+from protego_cps.storage.mock_database import MockStorage
+
+T0 = datetime(2026, 1, 1, 12, 0, 0)
+
+# MockStorage
 
 
-def test_mock_database_insert_and_read():
-    db = MockDatabase()
-    db.insert_sensor_data({"sensor_1": 1.0, "sensor_2": 2.0, "sensor_3": 3.0})
-    db.insert_network_data({"traffic_1": 4.0})
-    db.insert_application_data({"log_1": 5.0, "log_2": 6.0})
-    db.insert_anomaly("sensor", {"score": -0.2})
+def test_mock_storage_insert_and_fetch():
+    store = MockStorage()
+    store.insert_records(
+        "sensor",
+        [
+            {"timestamp": T0, "sensor_1": 1, "sensor_2": 2, "sensor_3": 3},
+            {"timestamp": T0 + timedelta(minutes=1), "sensor_1": 4, "sensor_2": 5, "sensor_3": 6},
+        ],
+    )
+    df = store.fetch_records("sensor")
+    assert list(df.columns) == ["id", "timestamp", "sensor_1", "sensor_2", "sensor_3"]
+    assert df["id"].tolist() == [1, 2]
+    assert df["sensor_3"].tolist() == [3.0, 6.0]
+    assert store.count("sensor") == 2
 
-    sensor = db.get_sensor_data()
-    assert sensor[["sensor_1", "sensor_2", "sensor_3"]].iloc[0].tolist() == [1.0, 2.0, 3.0]
-    # Missing fields are currently stored as 0.0.
-    assert db.get_network_data()[["traffic_2", "traffic_3"]].iloc[0].tolist() == [0.0, 0.0]
-    assert db.get_application_data()["log_2"].tolist() == [6.0]
-    assert db.anomalies[0]["anomaly_layer"] == "sensor"
+
+def test_mock_storage_filters():
+    store = MockStorage()
+    store.insert_records(
+        "application",
+        [{"timestamp": T0 + timedelta(minutes=m), "log_1": m, "log_2": m} for m in range(5)],
+    )
+    since, until = T0 + timedelta(minutes=1), T0 + timedelta(minutes=3)
+    assert store.fetch_records("application", since=since, until=until)["log_1"].tolist() == [1, 2]
+    assert store.fetch_records("application", after_id=3)["id"].tolist() == [4, 5]
+    assert store.fetch_records("application", limit=2)["id"].tolist() == [1, 2]
 
 
-def test_mock_database_empty_frames():
-    db = MockDatabase()
-    assert db.get_sensor_data().empty
-    assert db.get_network_data().empty
-    assert db.get_application_data().empty
+def test_mock_storage_empty_frame_has_columns():
+    df = MockStorage().fetch_records("network")
+    assert df.empty
+    assert list(df.columns) == ["id", "timestamp", "traffic_1", "traffic_2", "traffic_3"]
+
+
+def test_mock_storage_is_bounded():
+    store = MockStorage(max_rows=3)
+    store.insert_records("application", [{"log_1": i, "log_2": i} for i in range(10)])
+    df = store.fetch_records("application")
+    assert df["log_1"].tolist() == [7.0, 8.0, 9.0]
+    # Ids keep increasing so detection watermarks stay valid after eviction.
+    assert df["id"].tolist() == [8, 9, 10]
+
+
+def test_mock_storage_defaults_timestamp():
+    store = MockStorage()
+    store.insert_records("application", [{"log_1": 1, "log_2": 2}])
+    assert isinstance(store.fetch_records("application")["timestamp"][0], datetime)
+
+
+def test_mock_storage_anomalies():
+    store = MockStorage()
+    store.insert_anomalies([{"layer": "sensor", "details": {"score": -0.2}}])
+    assert store.anomalies[0]["anomaly_layer"] == "sensor"
+    assert store.anomalies[0]["anomaly_details"] == {"score": -0.2}
+
+
+def test_storage_rejects_unknown_layer():
+    with pytest.raises(ValueError, match="Unknown layer"):
+        MockStorage().fetch_records("physical")
+
+
+def test_create_storage_selects_backend():
+    store = create_storage({"mock": True}, {"mock_max_rows": 7})
+    assert isinstance(store, MockStorage)
+    assert store.max_rows == 7
+
+
+def test_load_data_reads_shared_storage(storage):
+    storage.insert_records("network", [{"traffic_1": 1, "traffic_2": 2, "traffic_3": 3}])
+    assert load_data("network_data")["traffic_2"].tolist() == [2.0]
+
+
+@pytest.mark.parametrize("table", ["anomalies", "sensor_data; DROP TABLE x", "", "SENSOR_DATA"])
+def test_load_data_rejects_unknown_tables(table):
+    with pytest.raises(ValueError, match="Unknown table name"):
+        load_data(table)
+
+
+# Ingestion
 
 
 class FakeMessage:
-    def __init__(self, value, offset=0):
+    def __init__(self, value, offset=0, timestamp=None):
         self.value = value
         self.topic = "t"
         self.partition = 0
         self.offset = offset
+        self.timestamp = timestamp
 
 
 class FakeConsumer:
-    """Stands in for AIOKafkaConsumer, yielding raw message values."""
+    """Stands in for AIOKafkaConsumer; delivers pending batches, then cancels."""
 
     instances = []
     pending = []
@@ -53,9 +120,11 @@ class FakeConsumer:
 
     def __init__(self, topic):
         self.topic = topic
-        self.raw_messages = list(FakeConsumer.pending)
+        self.batches = [list(b) for b in FakeConsumer.pending]
         self.started = False
         self.stopped = False
+        self.commits = 0
+        self.max_records = None
         FakeConsumer.instances.append(self)
 
     async def start(self):
@@ -66,12 +135,18 @@ class FakeConsumer:
     async def stop(self):
         self.stopped = True
 
-    def __aiter__(self):
-        return self._iterate()
+    async def commit(self):
+        self.commits += 1
 
-    async def _iterate(self):
-        for offset, raw in enumerate(self.raw_messages):
-            yield FakeMessage(raw, offset)
+    async def getmany(self, timeout_ms, max_records):
+        self.max_records = max_records
+        if not self.batches:
+            # Nothing left: end the test run the way shutdown would.
+            raise asyncio.CancelledError
+        raw = self.batches.pop(0)
+        if not raw:
+            return {}
+        return {"tp": [FakeMessage(v, offset) for offset, v in enumerate(raw)]}
 
 
 @pytest.fixture
@@ -85,6 +160,11 @@ def fake_consumer(monkeypatch):
     consumer.rejected_messages.clear()
 
 
+def run_until_drained(coro):
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(coro)
+
+
 def encode(payload):
     return json.dumps(payload).encode("utf-8")
 
@@ -92,56 +172,91 @@ def encode(payload):
 SENSOR = {"sensor_1": 1.0, "sensor_2": 2.0, "sensor_3": 3.0}
 
 LAYERS = [
-    (ingest_sensor_data.ingest_sensor_data, "sensor_data", "sensor_data", SENSOR),
+    (ingest_sensor_data.ingest_sensor_data, "sensor_data", "sensor", SENSOR),
     (
         ingest_network_data.ingest_network_data,
         "network_data",
-        "network_data",
+        "network",
         {"traffic_1": 1.0, "traffic_2": 2.0, "traffic_3": 3.0},
     ),
     (
         ingest_application_data.ingest_application_data,
         "app_data",
-        "application_data",
+        "application",
         {"log_1": 1.0, "log_2": 2.0},
     ),
 ]
 
 
-@pytest.mark.parametrize(("ingest", "topic", "store", "payload"), LAYERS)
-def test_ingestion_stores_valid_messages(fake_consumer, ingest, topic, store, payload):
-    fake_consumer.pending = [encode(payload), encode({**payload, "extra": "ignored"})]
-    asyncio.run(ingest())
+@pytest.mark.parametrize(("ingest", "topic", "layer", "payload"), LAYERS)
+def test_ingestion_stores_valid_messages(fake_consumer, storage, ingest, topic, layer, payload):
+    fake_consumer.pending = [[encode(payload), encode({**payload, "extra": "ignored"})]]
+    run_until_drained(ingest())
 
     instance = fake_consumer.instances[-1]
     assert instance.topic == topic
     assert instance.started and instance.stopped
-    rows = getattr(mock_db, store)
-    assert len(rows) == 2
+    assert instance.commits == 1
+    df = storage.fetch_records(layer)
+    assert len(df) == 2
     for key, value in payload.items():
-        assert rows[0][key] == value
-    assert "extra" not in rows[1]
+        assert df[key].tolist() == [value, value]
+    assert "extra" not in df.columns
 
 
-def test_ingestion_survives_malformed_messages(fake_consumer):
+def test_ingestion_batches_and_commits_after_each_batch(fake_consumer, storage):
+    fake_consumer.pending = [[encode(SENSOR)] * 3, [], [encode(SENSOR)] * 2]
+    run_until_drained(ingest_sensor_data.ingest_sensor_data())
+    instance = fake_consumer.instances[-1]
+    # Empty polls do not commit.
+    assert instance.commits == 2
+    assert instance.max_records == consumer.INGESTION["batch_size"]
+    assert storage.count("sensor") == 5
+
+
+def test_offsets_not_committed_when_storage_fails(fake_consumer):
+    class FailingStorage(MockStorage):
+        def insert_records(self, layer, records):
+            raise RuntimeError("database down")
+
+    fake_consumer.pending = [[encode(SENSOR)]]
+    with pytest.raises(RuntimeError, match="database down"):
+        asyncio.run(consumer.consume_layer("sensor", storage=FailingStorage()))
+    instance = fake_consumer.instances[-1]
+    assert instance.commits == 0
+    assert instance.stopped
+
+
+def test_ingestion_survives_malformed_messages(fake_consumer, storage):
     fake_consumer.pending = [
-        b"not json",
-        b"\xff\xfe",
-        None,
-        encode([1, 2]),
-        encode({"sensor_1": 1.0}),
-        encode(SENSOR),
+        [
+            b"not json",
+            b"\xff\xfe",
+            None,
+            encode([1, 2]),
+            encode({"sensor_1": 1.0}),
+            encode(SENSOR),
+        ]
     ]
-    asyncio.run(ingest_sensor_data.ingest_sensor_data())
-    assert len(mock_db.sensor_data) == 1
+    run_until_drained(ingest_sensor_data.ingest_sensor_data())
+    assert storage.count("sensor") == 1
     assert sum(consumer.rejected_messages.values()) == 5
+    # Rejected messages are committed too, so they are not redelivered.
+    assert fake_consumer.instances[-1].commits == 1
+
+
+def test_batch_of_only_rejected_messages_is_committed(fake_consumer, storage):
+    fake_consumer.pending = [[b"bad", b"worse"]]
+    run_until_drained(ingest_sensor_data.ingest_sensor_data())
+    assert storage.count("sensor") == 0
+    assert fake_consumer.instances[-1].commits == 1
 
 
 def test_rejected_message_payload_not_logged(fake_consumer, caplog):
     secret = {"sensor_1": "SECRET-PAYLOAD-VALUE", "sensor_2": 1, "sensor_3": 1}
-    fake_consumer.pending = [encode(secret)]
+    fake_consumer.pending = [[encode(secret)]]
     with caplog.at_level("DEBUG"):
-        asyncio.run(ingest_sensor_data.ingest_sensor_data())
+        run_until_drained(ingest_sensor_data.ingest_sensor_data())
     assert "SECRET-PAYLOAD-VALUE" not in caplog.text
     assert "non_numeric_value" in caplog.text
     assert "offset=0" in caplog.text
@@ -159,12 +274,53 @@ def test_consume_layer_rejects_unknown_layer():
         asyncio.run(consumer.consume_layer("physical"))
 
 
-def test_consume_layer_accepts_custom_store(fake_consumer):
-    stored = []
-    fake_consumer.pending = [encode(SENSOR)]
-    asyncio.run(consumer.consume_layer("sensor", store=stored.append))
-    assert stored == [SENSOR]
-    assert mock_db.sensor_data == []
+def test_consume_layer_accepts_custom_storage(fake_consumer, storage):
+    other = MockStorage()
+    fake_consumer.pending = [[encode(SENSOR)]]
+    run_until_drained(consumer.consume_layer("sensor", storage=other))
+    assert other.count("sensor") == 1
+    assert storage.count("sensor") == 0
+
+
+# Event time
+
+NOW = datetime(2026, 6, 1, 12, 0, 0)
+
+
+def _ms(dt):
+    return int((dt - datetime(1970, 1, 1)).total_seconds() * 1000)
+
+
+def test_event_time_uses_kafka_timestamp():
+    stamp = NOW - timedelta(hours=1)
+    assert consumer.event_time(FakeMessage(b"", timestamp=_ms(stamp)), now=NOW) == stamp
+
+
+def test_event_time_accepts_small_future_skew():
+    stamp = NOW + timedelta(minutes=4)
+    assert consumer.event_time(FakeMessage(b"", timestamp=_ms(stamp)), now=NOW) == stamp
+
+
+@pytest.mark.parametrize("timestamp", [None, -1, 0, "123", _ms(NOW + timedelta(hours=1)), 10**20])
+def test_event_time_falls_back_to_ingest_time(timestamp):
+    assert consumer.event_time(FakeMessage(b"", timestamp=timestamp), now=NOW) == NOW
+
+
+def test_stored_records_carry_event_time(fake_consumer, storage, monkeypatch):
+    stamp = datetime(2026, 1, 1, 0, 0, 0)
+
+    class StampedConsumer(FakeConsumer):
+        async def getmany(self, timeout_ms, max_records):
+            batches = await super().getmany(timeout_ms, max_records)
+            for messages in batches.values():
+                for m in messages:
+                    m.timestamp = _ms(stamp)
+            return batches
+
+    monkeypatch.setattr(kafka_client, "create_consumer", StampedConsumer)
+    fake_consumer.pending = [[encode(SENSOR)]]
+    run_until_drained(ingest_sensor_data.ingest_sensor_data())
+    assert storage.fetch_records("sensor")["timestamp"].tolist() == [stamp]
 
 
 # parse_message
@@ -268,7 +424,8 @@ def test_create_consumer_uses_group_and_all_brokers():
     created = asyncio.run(build())
     assert created._group_id == "g1"
     assert created._client._bootstrap_servers == ["a:1", "b:2"]
-    assert created._enable_auto_commit is True
+    # Offsets are committed by the ingestion loop after each stored batch.
+    assert created._enable_auto_commit is False
 
 
 def test_producer_serializes_json():

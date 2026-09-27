@@ -1,0 +1,237 @@
+"""
+PostgresStorage tests.
+
+The integration tests need a PostgreSQL server and run only when TEST_DB_HOST
+is set; `make integration` starts a throwaway server and sets the variables.
+They create the schema from sql/database_setup.sql and truncate the tables
+before each test, so never point them at a database holding real data.
+"""
+
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import psycopg2
+import pytest
+
+from protego_cps.storage.postgres import PostgresStorage
+
+SCHEMA_SQL = Path(__file__).resolve().parent.parent / "sql" / "database_setup.sql"
+T0 = datetime(2026, 1, 1, 12, 0, 0)
+
+
+# Retry behaviour (no server needed)
+
+
+class FakeCursor:
+    def __init__(self, error):
+        self.error = error
+
+    def __enter__(self):
+        if self.error:
+            raise self.error
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FakeConnection:
+    def __init__(self, error=None):
+        self.error = error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def cursor(self):
+        return FakeCursor(self.error)
+
+
+class FakePool:
+    def __init__(self, connections):
+        self.connections = list(connections)
+        self.returned = []
+
+    def getconn(self):
+        return self.connections.pop(0)
+
+    def putconn(self, conn, close=False):
+        self.returned.append((conn, close))
+
+
+def _storage_with_pool(fake_pool):
+    storage = PostgresStorage.__new__(PostgresStorage)
+    storage._pool = fake_pool
+    return storage
+
+
+def test_retries_once_on_broken_connection():
+    broken = FakeConnection(psycopg2.OperationalError("server closed the connection"))
+    healthy = FakeConnection()
+    fake_pool = FakePool([broken, healthy])
+    storage = _storage_with_pool(fake_pool)
+
+    assert storage._run(lambda cur: "ok") == "ok"
+    # The broken connection is discarded, the healthy one returned to the pool.
+    assert fake_pool.returned == [(broken, True), (healthy, False)]
+
+
+def test_gives_up_after_second_failure():
+    error = psycopg2.OperationalError("down")
+    fake_pool = FakePool([FakeConnection(error), FakeConnection(error)])
+    with pytest.raises(psycopg2.OperationalError):
+        _storage_with_pool(fake_pool)._run(lambda cur: None)
+    assert [close for _, close in fake_pool.returned] == [True, True]
+
+
+def test_other_errors_are_not_retried():
+    fake_pool = FakePool([FakeConnection(), FakeConnection()])
+
+    def fail(cur):
+        raise psycopg2.errors.UndefinedTable("missing")
+
+    with pytest.raises(psycopg2.errors.UndefinedTable):
+        _storage_with_pool(fake_pool)._run(fail)
+    assert len(fake_pool.returned) == 1
+    assert fake_pool.returned[0][1] is False
+
+
+# Integration
+
+
+def _database():
+    return {
+        "host": os.environ["TEST_DB_HOST"],
+        "port": int(os.environ.get("TEST_DB_PORT", "5432")),
+        "user": os.environ.get("TEST_DB_USER", "cps_user"),
+        "password": os.environ["TEST_DB_PASSWORD"],
+        "db_name": os.environ.get("TEST_DB_NAME", "cps_data"),
+        "mock": False,
+    }
+
+
+def _connect(database):
+    return psycopg2.connect(
+        host=database["host"],
+        port=database["port"],
+        user=database["user"],
+        password=database["password"],
+        dbname=database["db_name"],
+    )
+
+
+@pytest.fixture(scope="module")
+def pg_storage():
+    if not os.environ.get("TEST_DB_HOST"):
+        pytest.skip("TEST_DB_HOST not set; run `make integration`")
+    database = _database()
+    conn = _connect(database)
+    with conn, conn.cursor() as cur:
+        cur.execute(SCHEMA_SQL.read_text())
+    conn.close()
+    store = PostgresStorage(database)
+    yield store
+    store.close()
+
+
+@pytest.fixture
+def pg(pg_storage):
+    def truncate(cur):
+        cur.execute(
+            "TRUNCATE cps_data.sensor_data, cps_data.network_data, "
+            "cps_data.application_data, cps_data.anomalies RESTART IDENTITY"
+        )
+
+    pg_storage._run(truncate)
+    return pg_storage
+
+
+@pytest.mark.integration
+def test_insert_and_fetch_round_trip(pg):
+    pg.insert_records(
+        "sensor",
+        [
+            {"timestamp": T0, "sensor_1": 1, "sensor_2": 2.5, "sensor_3": -3},
+            {"timestamp": T0 + timedelta(seconds=1), "sensor_1": 4, "sensor_2": 5, "sensor_3": 6},
+        ],
+    )
+    df = pg.fetch_records("sensor")
+    assert list(df.columns) == ["id", "timestamp", "sensor_1", "sensor_2", "sensor_3"]
+    assert df["id"].tolist() == [1, 2]
+    assert df["timestamp"].tolist() == [T0, T0 + timedelta(seconds=1)]
+    assert df["sensor_2"].tolist() == [2.5, 5.0]
+    assert pg.count("sensor") == 2
+
+
+@pytest.mark.integration
+def test_missing_timestamp_uses_current_utc_time(pg):
+    now = datetime.now(UTC).replace(tzinfo=None)
+    pg.insert_records("application", [{"log_1": 1, "log_2": 2}])
+    stamp = pg.fetch_records("application")["timestamp"][0]
+    assert abs(stamp - now) < timedelta(seconds=30)
+
+
+@pytest.mark.integration
+def test_fetch_filters(pg):
+    pg.insert_records(
+        "network",
+        [
+            {"timestamp": T0 + timedelta(minutes=m), "traffic_1": m, "traffic_2": 0, "traffic_3": 0}
+            for m in range(5)
+        ],
+    )
+    since, until = T0 + timedelta(minutes=1), T0 + timedelta(minutes=3)
+    assert pg.fetch_records("network", since=since, until=until)["traffic_1"].tolist() == [1, 2]
+    assert pg.fetch_records("network", after_id=3)["id"].tolist() == [4, 5]
+    assert pg.fetch_records("network", limit=2)["id"].tolist() == [1, 2]
+    assert pg.fetch_records("network", after_id=1, limit=1)["id"].tolist() == [2]
+
+
+@pytest.mark.integration
+def test_empty_insert_is_a_no_op(pg):
+    pg.insert_records("sensor", [])
+    assert pg.count("sensor") == 0
+
+
+@pytest.mark.integration
+def test_large_batch(pg):
+    records = [{"sensor_1": i, "sensor_2": i, "sensor_3": i} for i in range(2500)]
+    pg.insert_records("sensor", records)
+    assert pg.count("sensor") == 2500
+
+
+@pytest.mark.integration
+def test_insert_anomalies(pg):
+    pg.insert_anomalies(
+        [{"layer": "sensor", "details": {"score": -0.25, "record_ids": [1, 2], "note": "x'); --"}}]
+    )
+
+    def read(cur):
+        cur.execute("SELECT anomaly_layer, anomaly_details FROM cps_data.anomalies")
+        return cur.fetchall()
+
+    assert pg._run(read) == [("sensor", {"score": -0.25, "record_ids": [1, 2], "note": "x'); --"})]
+
+
+@pytest.mark.integration
+def test_reconnects_after_server_side_disconnect(pg):
+    pg.insert_records("sensor", [{"sensor_1": 1, "sensor_2": 1, "sensor_3": 1}])
+    admin = _connect(_database())
+    admin.autocommit = True
+    with admin.cursor() as cur:
+        cur.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE application_name = 'protego-cps' AND pid <> pg_backend_pid()"
+        )
+    admin.close()
+    # The pooled connection is now dead; the operation retries on a new one.
+    assert pg.count("sensor") == 1
+
+
+@pytest.mark.integration
+def test_unknown_layer_never_reaches_sql(pg):
+    with pytest.raises(ValueError):
+        pg.fetch_records("sensor_data; DROP TABLE cps_data.anomalies")

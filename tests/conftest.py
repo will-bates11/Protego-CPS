@@ -10,25 +10,17 @@ os.environ["DB_MOCK"] = "true"
 os.environ["MODEL_SIGNING_KEY"] = "test-signing-key-0123456789abcdef"
 os.environ["LOG_FILE"] = ""
 
-from protego_cps.storage.mock_database import mock_db  # noqa: E402
-
-
-def _clear_mock_db():
-    for store in (
-        mock_db.sensor_data,
-        mock_db.network_data,
-        mock_db.application_data,
-        mock_db.anomalies,
-    ):
-        store.clear()
+from protego_cps.storage import set_storage  # noqa: E402
+from protego_cps.storage.mock_database import MockStorage  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def clean_mock_db():
-    """Give every test an empty in-memory store."""
-    _clear_mock_db()
-    yield
-    _clear_mock_db()
+def storage():
+    """Give every test its own empty in-memory store as the shared backend."""
+    store = MockStorage(max_rows=10_000)
+    set_storage(store)
+    yield store
+    set_storage(None)
 
 
 @pytest.fixture

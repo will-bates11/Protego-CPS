@@ -21,7 +21,7 @@ from protego_cps.ingestion.ingest_sensor_data import ingest_sensor_data
 from protego_cps.logging_setup import configure_logging
 from protego_cps.processing.feature_extraction import extract_features
 from protego_cps.processing.preprocessing import preprocess_data
-from protego_cps.storage.mock_database import mock_db
+from protego_cps.storage import get_storage
 
 logger = logging.getLogger(__name__)
 
@@ -32,26 +32,27 @@ async def main():
 
         # Insert dummy data for testing if mock and empty
         if DATABASE["mock"]:
-            if len(mock_db.get_sensor_data()) == 0:
+            storage = get_storage()
+            if storage.count("sensor") == 0:
                 logger.info("Inserting dummy data for testing...")
-                for _ in range(100):
-                    mock_db.insert_sensor_data(
-                        {
-                            "sensor_1": 50 + random.uniform(-10, 10),
-                            "sensor_2": 50 + random.uniform(-10, 10),
-                            "sensor_3": 50 + random.uniform(-10, 10),
-                        }
-                    )
-                    mock_db.insert_network_data(
-                        {
-                            "traffic_1": 500 + random.uniform(-100, 100),
-                            "traffic_2": 500 + random.uniform(-100, 100),
-                            "traffic_3": 500 + random.uniform(-100, 100),
-                        }
-                    )
-                    mock_db.insert_application_data(
-                        {"log_1": 5 + random.uniform(-2, 2), "log_2": 5 + random.uniform(-2, 2)}
-                    )
+                storage.insert_records(
+                    "sensor",
+                    [
+                        {f"sensor_{i}": 50 + random.uniform(-10, 10) for i in (1, 2, 3)}
+                        for _ in range(100)
+                    ],
+                )
+                storage.insert_records(
+                    "network",
+                    [
+                        {f"traffic_{i}": 500 + random.uniform(-100, 100) for i in (1, 2, 3)}
+                        for _ in range(100)
+                    ],
+                )
+                storage.insert_records(
+                    "application",
+                    [{f"log_{i}": 5 + random.uniform(-2, 2) for i in (1, 2)} for _ in range(100)],
+                )
 
         # Start ingestion tasks
         sensor_task = asyncio.create_task(ingest_sensor_data())
