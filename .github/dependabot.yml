@@ -20,3 +20,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # A PostgreSQL major upgrade changes the on-disk data format and needs a
+      # planned dump and restore (issue #30), so only patch and minor updates
+      # are proposed automatically.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
