@@ -10,10 +10,13 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 WORKDIR /src
 # Copy only what the package build needs, so local files such as .env can
 # never end up in the image.
-COPY pyproject.toml README.md ./
+COPY requirements.txt pyproject.toml README.md ./
 COPY src ./src
+# Every dependency, including the build backend, comes from the hash-pinned
+# lock; nothing unpinned is downloaded.
 RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install .
+    && /opt/venv/bin/pip install --require-hashes -r requirements.txt \
+    && /opt/venv/bin/pip install --no-deps --no-build-isolation .
 
 # Runtime stage: unprivileged user, application virtual environment only.
 FROM python:3.14.7-slim@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d

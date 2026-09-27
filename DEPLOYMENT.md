@@ -449,8 +449,10 @@ docker compose up -d
 # Pull latest code
 git pull origin main
 
-# Update dependencies
+# Update dependencies (manual install); the image uses requirements.txt
 pip install --upgrade .
+# To move the image's pinned dependencies forward, run `make lock-upgrade`,
+# then the full gate (`make ci`), and commit requirements.txt
 
 # Restart services (Docker)
 docker compose down
