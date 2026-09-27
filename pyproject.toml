@@ -53,3 +53,10 @@ select = ["E", "F", "W", "I", "B", "UP", "S"]
 "src/protego_cps/cli/generate_test_data.py" = ["S311"]
 "src/protego_cps/cli/main.py" = ["S311"]
 "tests/**" = ["S101"]
+
+[tool.coverage.run]
+source = ["protego_cps"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
