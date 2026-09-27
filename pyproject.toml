@@ -35,6 +35,9 @@ protego-cps-generate = "protego_cps.cli.launcher:generate"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"protego_cps.storage" = ["migrations/*.sql"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"

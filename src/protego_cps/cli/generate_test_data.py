@@ -19,9 +19,9 @@ from protego_cps.logging_setup import configure_logging
 logger = logging.getLogger(__name__)
 
 
-def build_round(rng, anomaly_rate):
+def build_round(rng, anomaly_rate, source_id=None):
     """
-    Build one message per layer.
+    Build one message per layer, optionally tagged with a source_id.
 
     With probability anomaly_rate the round contains an anomaly: half of the
     time a coordinated attack across all layers, otherwise a single-layer
@@ -48,16 +48,21 @@ def build_round(rng, anomaly_rate):
             payload = synthetic.normal_record(layer, rng)
             payload["scenario"] = "normal"
         messages[layer] = {k: float(v) if k != "scenario" else v for k, v in payload.items()}
+        if source_id is not None:
+            messages[layer]["source_id"] = source_id
     return messages
 
 
-async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None):
+async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None, sources=0):
     """
     Send rounds of messages until cancelled (or for `rounds` rounds).
     :param interval: Seconds between rounds.
-    :param anomaly_rate: Probability that a round contains an anomaly.
+    :param anomaly_rate: Probability that a round contains an anomaly (per source).
+    :param sources: 0 to send no source_id; otherwise each round sends every
+        layer for each of the sources "device-1" to "device-N".
     """
     rng = np.random.default_rng(seed)
+    source_ids = [f"device-{i}" for i in range(1, sources + 1)] or [None]
     producer = create_producer()
     try:
         await producer.start()
@@ -68,10 +73,16 @@ async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None)
         )
         sent = 0
         while rounds is None or sent < rounds:
-            for layer, payload in build_round(rng, anomaly_rate).items():
-                await producer.send(KAFKA["topics"][layer], payload)
-                if payload["scenario"] != "normal":
-                    logger.info("Injected %s anomaly into %s", payload["scenario"], layer)
+            for source_id in source_ids:
+                for layer, payload in build_round(rng, anomaly_rate, source_id).items():
+                    await producer.send(KAFKA["topics"][layer], payload)
+                    if payload["scenario"] != "normal":
+                        logger.info(
+                            "Injected %s anomaly into %s (source %s)",
+                            payload["scenario"],
+                            layer,
+                            source_id or "unknown",
+                        )
             sent += 1
             await asyncio.sleep(interval)
         await producer.flush()
@@ -93,6 +104,13 @@ def _positive(value):
     return number
 
 
+def _non_negative_int(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return number
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         prog="protego-cps-generate", description="Send synthetic data to the Kafka topics."
@@ -106,6 +124,12 @@ def parse_args(argv=None):
     )
     parser.add_argument("--seed", type=int, default=None, help="random seed")
     parser.add_argument("--rounds", type=int, default=None, help="stop after this many rounds")
+    parser.add_argument(
+        "--sources",
+        type=_non_negative_int,
+        default=0,
+        help="number of simulated devices, each tagged with a source_id (default 0: none)",
+    )
     return parser.parse_args(argv)
 
 
@@ -118,7 +142,9 @@ def main(argv=None):
         print(f"Logging configuration error: {e}", file=sys.stderr)
         return 1
     try:
-        asyncio.run(send_test_data(args.interval, args.anomaly_rate, args.seed, args.rounds))
+        asyncio.run(
+            send_test_data(args.interval, args.anomaly_rate, args.seed, args.rounds, args.sources)
+        )
     except KeyboardInterrupt:
         logger.info("Stopping test data generation")
     except KafkaError as e:

@@ -15,6 +15,10 @@ layer is significant when either:
 - one of its records scores at or below the layer's strong-anomaly
   threshold, so a single severe anomaly is not lost in a busy window.
 
+Records carry a source_id (the producing device, host or service; "unknown"
+when not sent) and are correlated per source: layers of one source in the
+same window correlate, different sources do not.
+
 Every window with a significant layer becomes a finding; windows where at
 least CORRELATION_MIN_LAYERS layers are significant are marked correlated.
 Testing against the window's record count keeps the correlated false alarm
@@ -34,7 +38,7 @@ import logging
 import pandas as pd
 from scipy.stats import binom
 
-from protego_cps.layers import LAYERS
+from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 
 logger = logging.getLogger(__name__)
 
@@ -55,12 +59,21 @@ def window_starts(timestamps, window_seconds):
     return pd.to_datetime(timestamps).dt.floor(pd.Timedelta(seconds=window_seconds))
 
 
+def _sources(frame):
+    if "source_id" in frame.columns:
+        return frame["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
+    return pd.Series(DEFAULT_SOURCE_ID, index=frame.index)
+
+
 def window_totals(frame, window_seconds):
-    """Count a layer's records per window start."""
+    """Count a layer's records per (source_id, window start)."""
     if frame is None or frame.empty:
         return {}
-    counts = window_starts(frame["timestamp"], window_seconds).value_counts()
-    return {pd.Timestamp(k): int(v) for k, v in counts.items()}
+    keys = pd.DataFrame(
+        {"source": _sources(frame), "start": window_starts(frame["timestamp"], window_seconds)}
+    )
+    counts = keys.groupby(["source", "start"]).size()
+    return {(source, pd.Timestamp(start)): int(n) for (source, start), n in counts.items()}
 
 
 def _layer_window(group, total, calibration, alpha):
@@ -108,11 +121,11 @@ def correlate(
         as significant.
     :param alpha: Significance level for the per-layer window test, or "auto"
         to use each layer's false positive rate.
-    :param totals: Optional mapping of layer to {window start: record count}.
+    :param totals: Optional mapping of layer to {(source_id, window start): record count}.
         When omitted the counts are taken from `scored`, which must then hold
         every record, not only anomalies.
-    :return: List of findings ordered by window start. Each finding has
-        window_start and window_end (ISO strings), layers, layer_count,
+    :return: List of findings ordered by window start and source. Each finding
+        has source_id, window_start and window_end (ISO strings), layers, layer_count,
         correlated, severity, and per_layer {layer: {count, records, min_score,
         p_value, strong, record_ids}} for the significant layers.
     """
@@ -136,21 +149,25 @@ def correlate(
         anomalies = frame[frame["is_anomaly"].astype(bool)]
         if anomalies.empty:
             continue
-        starts = window_starts(anomalies["timestamp"], window_seconds)
-        for start, group in anomalies.groupby(starts.values):
+        keys = [
+            _sources(anomalies).values,
+            window_starts(anomalies["timestamp"], window_seconds).values,
+        ]
+        for (source, start), group in anomalies.groupby(keys):
             start = pd.Timestamp(start)
             significant, stats = _layer_window(
-                group, layer_totals.get(start, 0), calibration.get(layer), alpha
+                group, layer_totals.get((source, start), 0), calibration.get(layer), alpha
             )
             if significant:
-                windows.setdefault(start, {})[layer] = stats
+                windows.setdefault((start, source), {})[layer] = stats
 
     findings = []
-    for start in sorted(windows):
-        per_layer = windows[start]
+    for start, source in sorted(windows):
+        per_layer = windows[(start, source)]
         layers = [layer for layer in LAYERS if layer in per_layer]
         findings.append(
             {
+                "source_id": source,
                 "window_start": start.isoformat(),
                 "window_end": (start + window).isoformat(),
                 "layers": layers,

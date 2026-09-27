@@ -15,11 +15,18 @@ import asyncio
 import json
 import logging
 import math
+import re
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 from protego_cps.config.settings import INGESTION, KAFKA
-from protego_cps.layers import FIELDS, check_layer
+from protego_cps.layers import (
+    DEFAULT_SOURCE_ID,
+    FIELDS,
+    SOURCE_ID_MAX_LENGTH,
+    SOURCE_ID_PATTERN,
+    check_layer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +36,8 @@ LAYER_FIELDS = FIELDS
 # Producers set message timestamps, so they are untrusted. Timestamps further
 # in the future than this are replaced with the ingest time.
 MAX_FUTURE_SKEW = timedelta(minutes=5)
+
+_SOURCE_ID = re.compile(SOURCE_ID_PATTERN)
 
 # Rejected message counts keyed by (layer, reason), for monitoring.
 rejected_messages = Counter()
@@ -49,7 +58,8 @@ def parse_message(layer, raw, max_bytes):
     :param layer: "sensor", "network" or "application".
     :param raw: Raw message value (bytes or None).
     :param max_bytes: Largest accepted message size.
-    :return: Dict of the layer's fields as floats.
+    :return: Dict of the layer's fields as floats plus "source_id" (the
+        message's source_id, or DEFAULT_SOURCE_ID when absent).
     :raises MessageRejected: With a short reason code if the message is invalid.
     """
     if raw is None:
@@ -79,6 +89,15 @@ def parse_message(layer, raw, max_bytes):
         if not math.isfinite(value):
             raise MessageRejected("non_finite_value")
         values[name] = value
+
+    source_id = payload.get("source_id", DEFAULT_SOURCE_ID)
+    if (
+        not isinstance(source_id, str)
+        or len(source_id) > SOURCE_ID_MAX_LENGTH
+        or not _SOURCE_ID.fullmatch(source_id)
+    ):
+        raise MessageRejected("invalid_source_id")
+    values["source_id"] = source_id
     return values
 
 

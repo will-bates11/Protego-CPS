@@ -4,19 +4,36 @@ PostgreSQL storage for the cps_data schema (sql/database_setup.sql).
 
 import json
 import logging
+import re
+from importlib import resources
 
 import pandas as pd
 import psycopg2
 from psycopg2 import pool, sql
 from psycopg2.extras import execute_values
 
-from protego_cps.layers import FIELDS, SCHEMA, TABLES, check_layer
+from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, SCHEMA, TABLES, check_layer
 
 logger = logging.getLogger(__name__)
 
 # Errors after which a connection is discarded and the operation retried once
 # on a fresh connection (for example after a database restart).
 _RETRYABLE = (psycopg2.OperationalError, psycopg2.InterfaceError)
+
+# Arbitrary constant identifying this application's migration lock, so that
+# concurrently starting services apply migrations one at a time.
+MIGRATION_LOCK_ID = 7_210_431_901
+_MIGRATION_FILE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
+
+
+def migration_files():
+    """Return [(version, name, sql)] for the packaged migrations, in order."""
+    found = []
+    for entry in resources.files("protego_cps.storage").joinpath("migrations").iterdir():
+        match = _MIGRATION_FILE.match(entry.name)
+        if match:
+            found.append((int(match.group(1)), entry.name, entry.read_text(encoding="utf-8")))
+    return sorted(found)
 
 
 class PostgresStorage:
@@ -57,16 +74,23 @@ class PostgresStorage:
         check_layer(layer)
         if not records:
             return
-        columns = ["timestamp", *FIELDS[layer]]
+        columns = ["timestamp", "source_id", *FIELDS[layer]]
         query = sql.SQL("INSERT INTO {}.{} ({}) VALUES %s").format(
             sql.Identifier(SCHEMA),
             sql.Identifier(TABLES[layer]),
             sql.SQL(", ").join(map(sql.Identifier, columns)),
         )
-        rows = [(r.get("timestamp"), *(float(r[name]) for name in FIELDS[layer])) for r in records]
+        rows = [
+            (
+                r.get("timestamp"),
+                r.get("source_id") or DEFAULT_SOURCE_ID,
+                *(float(r[name]) for name in FIELDS[layer]),
+            )
+            for r in records
+        ]
         # An explicit NULL would bypass the column default, so fill in the time here.
         template = (
-            "(COALESCE(%s, (now() AT TIME ZONE 'UTC')), "
+            "(COALESCE(%s, (now() AT TIME ZONE 'UTC')), %s, "
             + ", ".join(["%s"] * len(FIELDS[layer]))
             + ")"
         )
@@ -79,7 +103,7 @@ class PostgresStorage:
     def fetch_records(self, layer, since=None, until=None, after_id=None, limit=None):
         """Return a layer's records ordered by id, filtered by time window and/or id."""
         check_layer(layer)
-        columns = ["id", "timestamp", *FIELDS[layer]]
+        columns = ["id", "timestamp", "source_id", *FIELDS[layer]]
         conditions = []
         params = []
         if since is not None:
@@ -127,6 +151,64 @@ class PostgresStorage:
             execute_values(cur, query.as_string(cur), rows, template="(%s, %s::jsonb)")
 
         self._run(operation)
+
+    def delete_before(self, cutoff):
+        """
+        Delete records and anomalies older than cutoff (naive UTC).
+        :return: Number of rows deleted.
+        """
+        tables = [*TABLES.values(), "anomalies"]
+
+        def operation(cur):
+            deleted = 0
+            for table in tables:
+                cur.execute(
+                    sql.SQL("DELETE FROM {}.{} WHERE {} < %s").format(
+                        sql.Identifier(SCHEMA), sql.Identifier(table), sql.Identifier("timestamp")
+                    ),
+                    [cutoff],
+                )
+                deleted += cur.rowcount
+            return deleted
+
+        return self._run(operation)
+
+    def migrate(self):
+        """
+        Apply packaged migrations that have not been applied yet.
+
+        Each migration runs in its own transaction holding an advisory lock,
+        and is recorded in cps_data.schema_migrations, so concurrent callers
+        apply each migration exactly once.
+        :return: Names of the migrations applied by this call.
+        """
+        applied = []
+        for version, name, statements in migration_files():
+
+            def operation(cur, version=version, name=name, statements=statements):
+                cur.execute("SELECT pg_advisory_xact_lock(%s)", [MIGRATION_LOCK_ID])
+                cur.execute("CREATE SCHEMA IF NOT EXISTS cps_data")
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS cps_data.schema_migrations ("
+                    "version INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+                    "applied_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'))"
+                )
+                cur.execute(
+                    "SELECT 1 FROM cps_data.schema_migrations WHERE version = %s", [version]
+                )
+                if cur.fetchone():
+                    return False
+                cur.execute(statements)
+                cur.execute(
+                    "INSERT INTO cps_data.schema_migrations (version, name) VALUES (%s, %s)",
+                    [version, name],
+                )
+                return True
+
+            if self._run(operation):
+                logger.info("Applied database migration %s", name)
+                applied.append(name)
+        return applied
 
     def count(self, layer):
         check_layer(layer)

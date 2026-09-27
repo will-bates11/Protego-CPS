@@ -1,5 +1,5 @@
 """
-protego-cps command line: detect, train, demo and evaluate.
+protego-cps command line: detect, train, migrate, prune, demo and evaluate.
 """
 
 import argparse
@@ -9,6 +9,7 @@ import logging
 import os
 import signal
 import sys
+import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
@@ -97,9 +98,17 @@ def train_models(storage, now=None):
     }
 
 
+def _prepare_storage():
+    """Return the shared storage, applying pending migrations if DB_AUTO_MIGRATE is on."""
+    storage = get_storage()
+    if DATABASE["auto_migrate"]:
+        storage.migrate()
+    return storage
+
+
 def cmd_train(args):
     try:
-        bundles = train_models(get_storage())
+        bundles = train_models(_prepare_storage())
     except TrainingDataError as e:
         logger.error("%s", e)
         return EXIT_FAILURE
@@ -131,10 +140,16 @@ async def detect_forever(storage, ingest=True, service=None):
     """Run ingestion (optional) and periodic detection until cancelled or a task fails."""
     service = service or _service(storage)
     interval = SERVICE["detect_interval_seconds"]
+    retention_days = SERVICE["retention_days"]
+    last_prune = None
 
     async def detection_loop():
+        nonlocal last_prune
         while True:
             _, more = await asyncio.to_thread(service.run_cycle)
+            if retention_days and (last_prune is None or time.monotonic() - last_prune >= 3600):
+                await asyncio.to_thread(prune, storage, retention_days)
+                last_prune = time.monotonic()
             if not more:
                 await asyncio.sleep(interval)
 
@@ -152,7 +167,8 @@ async def _run_detect(ingest):
         loop.add_signal_handler(sig, task.cancel)
     logger.info("Starting detection service (ingest=%s)", ingest)
     try:
-        await detect_forever(get_storage(), ingest=ingest)
+        storage = await asyncio.to_thread(_prepare_storage)
+        await detect_forever(storage, ingest=ingest)
     except asyncio.CancelledError:
         logger.info("Detection service stopped")
         return EXIT_OK
@@ -167,6 +183,37 @@ async def _run_detect(ingest):
 
 def cmd_detect(args):
     return asyncio.run(_run_detect(ingest=not args.no_ingest))
+
+
+# migrate and prune
+
+
+def cmd_migrate(args):
+    if DATABASE["mock"]:
+        logger.info("DB_MOCK is true; the in-memory store has no schema to migrate")
+        return EXIT_OK
+    applied = get_storage().migrate()
+    logger.info(
+        "Applied %d migration(s)%s", len(applied), f": {', '.join(applied)}" if applied else ""
+    )
+    return EXIT_OK
+
+
+def prune(storage, days, now=None):
+    """Delete records and findings older than `days` days. :return: rows deleted."""
+    cutoff = (now or _utcnow()) - timedelta(days=days)
+    deleted = storage.delete_before(cutoff)
+    logger.info("Deleted %d rows older than %s", deleted, cutoff.isoformat())
+    return deleted
+
+
+def cmd_prune(args):
+    days = args.days if args.days is not None else SERVICE["retention_days"]
+    if not days:
+        logger.error("Nothing to prune: pass --days or set RETENTION_DAYS")
+        return EXIT_CONFIG
+    prune(get_storage(), days)
+    return EXIT_OK
 
 
 # demo
@@ -238,10 +285,19 @@ def cmd_evaluate(args):
 COMMANDS = {
     "detect": cmd_detect,
     "train": cmd_train,
+    "migrate": cmd_migrate,
+    "prune": cmd_prune,
     "demo": cmd_demo,
     "evaluate": cmd_evaluate,
 }
 NEEDS_SIGNING_KEY = {"detect", "train", "demo"}
+
+
+def _positive_float(value):
+    number = float(value)
+    if not number > 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
 
 
 def _positive_int(value):
@@ -266,6 +322,13 @@ def parse_args(argv=None):
         help="only detect on stored records; another process consumes Kafka",
     )
     commands.add_parser("train", help="train all layer models on recent stored records")
+    commands.add_parser("migrate", help="apply pending database schema migrations")
+    prune_parser = commands.add_parser(
+        "prune", help="delete records and findings older than a number of days"
+    )
+    prune_parser.add_argument(
+        "--days", type=_positive_float, default=None, help="defaults to RETENTION_DAYS"
+    )
     demo = commands.add_parser(
         "demo", help="self-contained demonstration on synthetic data (DB_MOCK=true)"
     )

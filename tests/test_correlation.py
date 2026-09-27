@@ -182,7 +182,7 @@ def test_explicit_totals_override_frame_counts():
     large = correlate(
         {"sensor": anomalies_only},
         calibration={"sensor": CAL},
-        totals={"sensor": {pd.Timestamp(T0): 500}},
+        totals={"sensor": {("unknown", pd.Timestamp(T0)): 500}},
     )
     assert len(small) == 1 and large == []
 
@@ -191,3 +191,52 @@ def test_alpha_controls_sensitivity():
     layers = {"sensor": busy_window(3)}
     assert correlate(layers, calibration={"sensor": CAL}, alpha=0.05)
     assert correlate(layers, calibration={"sensor": CAL}, alpha=0.001) == []
+
+
+# Per-source correlation
+
+
+def with_source(frame, source):
+    frame = frame.copy()
+    frame["source_id"] = source
+    return frame
+
+
+def test_findings_carry_source_id_and_default_to_unknown():
+    findings = correlate({"sensor": scored((1, True, -0.1))})
+    assert findings[0]["source_id"] == "unknown"
+
+
+def test_same_source_correlates_across_layers():
+    findings = correlate(
+        {
+            "sensor": with_source(scored((1, True, -0.1)), "plc-7"),
+            "network": with_source(scored((2, True, -0.1)), "plc-7"),
+        }
+    )
+    assert [(f["source_id"], f["layers"]) for f in findings] == [("plc-7", ["sensor", "network"])]
+    assert findings[0]["correlated"] is True
+
+
+def test_different_sources_do_not_correlate():
+    findings = correlate(
+        {
+            "sensor": with_source(scored((1, True, -0.1)), "plc-7"),
+            "network": with_source(scored((2, True, -0.1)), "plc-9"),
+        }
+    )
+    assert sorted((f["source_id"], f["layers"]) for f in findings) == [
+        ("plc-7", ["sensor"]),
+        ("plc-9", ["network"]),
+    ]
+    assert not any(f["correlated"] for f in findings)
+
+
+def test_record_counts_are_per_source():
+    # Two anomalies among plc-7's 3 records are significant even though the
+    # window holds 60 records in total across sources.
+    busy = with_source(busy_window(0, total=57), "plc-9")
+    quiet = with_source(busy_window(2, total=3), "plc-7")
+    frame = pd.concat([busy, quiet], ignore_index=True)
+    findings = correlate({"sensor": frame}, calibration={"sensor": CAL})
+    assert [f["source_id"] for f in findings] == ["plc-7"]

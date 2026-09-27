@@ -369,3 +369,133 @@ def test_run_detect_exit_codes(storage, monkeypatch):
 
     monkeypatch.setattr(main, "detect_forever", cancelled)
     assert asyncio.run(main._run_detect(ingest=False)) == 0
+
+
+# migrate and prune
+
+
+class RecordingStorage:
+    def __init__(self, inner):
+        self.inner = inner
+        self.migrations = 0
+        self.deleted_before = []
+
+    def migrate(self):
+        self.migrations += 1
+        return []
+
+    def delete_before(self, cutoff):
+        self.deleted_before.append(cutoff)
+        return self.inner.delete_before(cutoff)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+@pytest.fixture
+def recording_storage(storage, monkeypatch):
+    from protego_cps import storage as storage_module
+
+    recording = RecordingStorage(storage)
+    storage_module.set_storage(recording)
+    return recording
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_train_applies_migrations_when_enabled(runtime_dirs, recording_storage, monkeypatch):
+    monkeypatch.setitem(main.DATABASE, "auto_migrate", True)
+    main.main(["train"])
+    assert recording_storage.migrations == 1
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_train_skips_migrations_when_disabled(runtime_dirs, recording_storage, monkeypatch):
+    monkeypatch.setitem(main.DATABASE, "auto_migrate", False)
+    main.main(["train"])
+    assert recording_storage.migrations == 0
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_migrate_command(recording_storage, monkeypatch):
+    monkeypatch.setitem(main.DATABASE, "mock", False)
+    assert main.main(["migrate"]) == 0
+    assert recording_storage.migrations == 1
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_prune_command(recording_storage):
+    old = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=10)
+    recording_storage.insert_records("application", [{"timestamp": old, "log_1": 1, "log_2": 2}])
+    recording_storage.insert_records("application", [{"log_1": 1, "log_2": 2}])
+    assert main.main(["prune", "--days", "7"]) == 0
+    assert recording_storage.count("application") == 1
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_prune_requires_days(recording_storage, monkeypatch):
+    monkeypatch.setitem(main.SERVICE, "retention_days", 0.0)
+    assert main.main(["prune"]) == 2
+    monkeypatch.setitem(main.SERVICE, "retention_days", 30.0)
+    assert main.main(["prune"]) == 0
+    assert len(recording_storage.deleted_before) == 1
+
+
+def test_prune_argument_must_be_positive():
+    with pytest.raises(SystemExit):
+        main.parse_args(["prune", "--days", "0"])
+
+
+def test_detection_loop_prunes_when_retention_is_set(recording_storage, monkeypatch):
+    monkeypatch.setitem(main.SERVICE, "detect_interval_seconds", 0.01)
+    monkeypatch.setitem(main.SERVICE, "retention_days", 30.0)
+
+    class IdleService:
+        def run_cycle(self):
+            return [], False
+
+    async def run_briefly():
+        task = asyncio.create_task(
+            main.detect_forever(recording_storage, ingest=False, service=IdleService())
+        )
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_briefly())
+    # Pruning runs at most once an hour.
+    assert len(recording_storage.deleted_before) == 1
+
+
+def test_generator_tags_sources():
+    import numpy as np
+
+    messages = generate_test_data.build_round(np.random.default_rng(0), 0.0, "device-2")
+    assert {m["source_id"] for m in messages.values()} == {"device-2"}
+    untagged = generate_test_data.build_round(np.random.default_rng(0), 0.0)
+    assert not any("source_id" in m for m in untagged.values())
+
+
+def test_generator_sends_every_layer_per_source(monkeypatch):
+    sent = []
+
+    class FakeProducer:
+        async def start(self):
+            pass
+
+        async def send(self, topic, value):
+            sent.append((topic, value["source_id"]))
+
+        async def flush(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(generate_test_data, "create_producer", FakeProducer)
+    asyncio.run(generate_test_data.send_test_data(interval=0.001, seed=0, rounds=1, sources=2))
+    assert sorted(sent) == sorted(
+        (topic, f"device-{i}")
+        for i in (1, 2)
+        for topic in ("sensor_data", "network_data", "app_data")
+    )

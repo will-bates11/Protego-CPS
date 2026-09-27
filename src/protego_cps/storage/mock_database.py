@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
-from protego_cps.layers import FIELDS, check_layer
+from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, check_layer
 
 
 def _utcnow():
@@ -32,7 +32,8 @@ class MockStorage:
     def insert_records(self, layer, records):
         """
         Store validated records for a layer.
-        :param records: Dicts with the layer's fields and an optional naive UTC "timestamp".
+        :param records: Dicts with the layer's fields and optional naive UTC
+            "timestamp" and "source_id".
         """
         check_layer(layer)
         with self._lock:
@@ -40,6 +41,7 @@ class MockStorage:
                 row = {
                     "id": next(self._ids[layer]),
                     "timestamp": record.get("timestamp") or _utcnow(),
+                    "source_id": record.get("source_id") or DEFAULT_SOURCE_ID,
                 }
                 for name in FIELDS[layer]:
                     row[name] = float(record[name])
@@ -64,7 +66,7 @@ class MockStorage:
             ]
         if limit is not None:
             rows = rows[:limit]
-        return pd.DataFrame(rows, columns=["id", "timestamp", *FIELDS[layer]])
+        return pd.DataFrame(rows, columns=["id", "timestamp", "source_id", *FIELDS[layer]])
 
     def insert_anomalies(self, anomalies):
         """
@@ -81,6 +83,26 @@ class MockStorage:
                         "anomaly_details": anomaly["details"],
                     }
                 )
+
+    def delete_before(self, cutoff):
+        """
+        Delete records and anomalies older than cutoff (naive UTC).
+        :return: Number of rows deleted.
+        """
+        deleted = 0
+        with self._lock:
+            for layer, rows in self._rows.items():
+                kept = [r for r in rows if r["timestamp"] >= cutoff]
+                deleted += len(rows) - len(kept)
+                self._rows[layer] = deque(kept, maxlen=self.max_rows)
+            kept = [a for a in self.anomalies if a["timestamp"] >= cutoff]
+            deleted += len(self.anomalies) - len(kept)
+            self.anomalies = deque(kept, maxlen=self.max_rows)
+        return deleted
+
+    def migrate(self):
+        """Nothing to migrate in memory. :return: Empty list of applied migrations."""
+        return []
 
     def count(self, layer):
         check_layer(layer)
