@@ -175,7 +175,12 @@ async def _run_detect(ingest):
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, task.cancel)
+        try:
+            loop.add_signal_handler(sig, task.cancel)
+        except NotImplementedError:
+            # Windows event loops have no signal handlers; Ctrl+C raises
+            # KeyboardInterrupt instead, handled in cmd_detect.
+            break
     logger.info("Starting detection service (ingest=%s)", ingest)
     server = None
     publisher = None
@@ -210,7 +215,11 @@ async def _run_detect(ingest):
 
 
 def cmd_detect(args):
-    return asyncio.run(_run_detect(ingest=not args.no_ingest))
+    try:
+        return asyncio.run(_run_detect(ingest=not args.no_ingest))
+    except KeyboardInterrupt:
+        logger.info("Detection service stopped")
+        return EXIT_OK
 
 
 # migrate and prune

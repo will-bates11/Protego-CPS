@@ -79,7 +79,7 @@ src/protego_cps/
     storage/              # PostgreSQL and in-memory storage, schema migrations
     cli/                  # Command-line entry points
     logging_setup.py      # Logging configuration used by the entry points
-scripts/                  # Windows helper scripts for Kafka and PostgreSQL
+scripts/                  # Windows setup scripts and development TLS certificates
 tests/                    # Test suite
 Dockerfile                # Container image definition
 docker-compose.yml        # Multi-service orchestration

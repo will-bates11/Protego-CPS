@@ -1,14 +1,20 @@
 @echo off
-echo Starting CPS Detection System...
+REM Starts the detection service and the test data generator in new windows.
+REM Prerequisites: Kafka running (scripts\start_kafka.bat), the package
+REM installed (pip install .), and the DB_* and MODEL_SIGNING_KEY variables
+REM set for a PostgreSQL database (see DEPLOYMENT.md). The in-memory store
+REM (DB_MOCK=true) does not work across processes; use "protego-cps demo".
+setlocal
 
-REM Create necessary directories
-if not exist "logs" mkdir logs
-if not exist "models" mkdir models
+if "%MODEL_SIGNING_KEY%"=="" (
+    echo MODEL_SIGNING_KEY is not set; see DEPLOYMENT.md.
+    exit /b 1
+)
 
-REM Start the main application
-start "CPS Detection" protego-cps
+protego-cps migrate || exit /b 1
+start "Protego CPS detection" protego-cps detect
+start "Test data generator" protego-cps-generate --anomaly-rate 0.01 --sources 3
 
-REM Start the test data generator
-start "Test Data Generator" protego-cps-generate
-
-echo System started! Check the logs directory for output. 
+echo Started. Once some data has been ingested, train the models with:
+echo   protego-cps train
+echo The detection service loads them automatically.
