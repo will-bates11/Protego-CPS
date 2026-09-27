@@ -177,7 +177,6 @@ def test_consume_layer_accepts_custom_store(fake_consumer):
         (b"x" * 101, "too_large"),
         (b"\xff\xfe\xfd", "invalid_encoding"),
         (b"{not json", "invalid_json"),
-        pytest.param(b'{"a":' * 50000 + b"1" + b"}" * 50000, "invalid_json", id="deep_nesting"),
         (b"[1, 2]", "not_an_object"),
         (b'"text"', "not_an_object"),
         (b"null", "not_an_object"),
@@ -196,6 +195,23 @@ def test_parse_message_rejects(raw, reason):
     with pytest.raises(consumer.MessageRejected) as info:
         consumer.parse_message("sensor", raw, max_bytes)
     assert str(info.value) == reason
+
+
+@pytest.mark.parametrize("with_fields", [False, True])
+def test_parse_message_survives_deep_nesting(with_fields):
+    # Whether the decoder hits its recursion limit depends on the Python
+    # version (3.14 parses far deeper than 3.13). Either way the result must
+    # be a normal accept or reject, never an escaping RecursionError.
+    nested = b'{"a":' * 50000 + b"1" + b"}" * 50000
+    prefix = b'{"sensor_1": 1, "sensor_2": 2, "sensor_3": 3, "x": ' if with_fields else b'{"x": '
+    raw = prefix + nested + b"}"
+    try:
+        values = consumer.parse_message("sensor", raw, 10_000_000)
+    except consumer.MessageRejected as e:
+        assert str(e) in {"invalid_json", "missing_field"}
+    else:
+        assert with_fields
+        assert values == SENSOR
 
 
 def test_parse_message_accepts_integers_and_converts_to_float():
