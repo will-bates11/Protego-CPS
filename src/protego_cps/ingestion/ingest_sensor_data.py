@@ -3,42 +3,13 @@ Sensor data ingestion module.
 """
 
 import asyncio
-import json
-import logging
 
-from aiokafka import AIOKafkaConsumer
-
-from protego_cps.config.settings import KAFKA
-from protego_cps.storage.mock_database import mock_db
-
-logger = logging.getLogger(__name__)
+from protego_cps.ingestion.consumer import consume_layer
 
 
 async def ingest_sensor_data():
-    try:
-        consumer = AIOKafkaConsumer(
-            KAFKA["topics"]["sensor"],
-            bootstrap_servers=KAFKA["bootstrap_servers"][0],
-            auto_offset_reset="earliest",
-            value_deserializer=lambda x: json.loads(x.decode("utf-8")),
-        )
-
-        await consumer.start()
-        logger.info("Starting sensor data ingestion...")
-
-        try:
-            async for message in consumer:
-                data = message.value
-                logger.debug(f"Received sensor data: {data}")
-
-                # Store in mock database
-                mock_db.insert_sensor_data(data)
-        finally:
-            await consumer.stop()
-
-    except Exception as e:
-        logger.error(f"Error in sensor data ingestion: {e}")
-        raise
+    """Consume sensor data from Kafka until cancelled."""
+    await consume_layer("sensor")
 
 
 if __name__ == "__main__":

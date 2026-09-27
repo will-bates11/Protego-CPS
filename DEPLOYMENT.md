@@ -111,6 +111,14 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `KAFKA_TOPIC_SENSOR` | Sensor data topic | sensor_data |
 | `KAFKA_TOPIC_NETWORK` | Network data topic | network_data |
 | `KAFKA_TOPIC_APP` | Application data topic | app_data |
+| `KAFKA_GROUP_ID` | Consumer group; committed offsets let a restart resume where it stopped | protego-cps |
+| `KAFKA_MAX_MESSAGE_BYTES` | Largest accepted message; larger messages are rejected | 65536 |
+| `KAFKA_SECURITY_PROTOCOL` | PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL | PLAINTEXT |
+| `KAFKA_SSL_CAFILE` | CA bundle for verifying brokers (system trust store if unset) | none |
+| `KAFKA_SSL_CERTFILE` / `KAFKA_SSL_KEYFILE` | Client certificate and key for mutual TLS; set both or neither | none |
+| `KAFKA_SASL_MECHANISM` | PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512; required for SASL protocols. PLAIN is only accepted with SASL_SSL. | none |
+| `KAFKA_SASL_USERNAME` | SASL user name | none |
+| `KAFKA_SASL_PASSWORD` / `KAFKA_SASL_PASSWORD_FILE` | SASL password, directly or from a file | none |
 | `LOG_FILE` | Log file path; empty disables file logging (logs always go to stderr) | logs/cps_detection.log |
 | `LOG_LEVEL` | DEBUG, INFO, WARNING, ERROR or CRITICAL | INFO |
 | `MODEL_DIR` | Directory for trained models | models |
@@ -121,7 +129,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 
 1. **Change default passwords**: Update all default credentials in `.env` file
 2. **Use secrets management**: Consider using tools like HashiCorp Vault or AWS Secrets Manager
-3. **Enable TLS**: Configure Kafka and PostgreSQL to use TLS/SSL
+3. **Enable TLS**: Set `KAFKA_SECURITY_PROTOCOL=SASL_SSL` (or `SSL`) with the matching `KAFKA_SSL_*` and `KAFKA_SASL_*` settings. PostgreSQL TLS is not yet configurable from the application.
 4. **Network isolation**: Use firewalls and VPCs to isolate services
 5. **Least privilege**: Ensure database user has minimal required permissions
 

@@ -3,15 +3,14 @@ Script to generate and send test data to Kafka topics.
 """
 
 import asyncio
-import json
 import logging
 import random
 import sys
 
-from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
 
 from protego_cps.config.settings import KAFKA, LOGGING
+from protego_cps.kafka_client import create_producer
 from protego_cps.logging_setup import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -38,10 +37,7 @@ async def generate_application_data():
 
 
 async def send_test_data():
-    producer = AIOKafkaProducer(
-        bootstrap_servers=KAFKA["bootstrap_servers"][0],
-        value_serializer=lambda x: json.dumps(x).encode("utf-8"),
-    )
+    producer = create_producer()
 
     try:
         await producer.start()

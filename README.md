@@ -136,6 +136,18 @@ protego-cps-health
 protego-cps-generate   # requires Kafka
 ```
 
+## Message Format
+
+Each Kafka message value must be a UTF-8 JSON object with numeric fields for its layer. Extra fields are ignored.
+
+| Topic (default) | Required fields |
+|-----------------|-----------------|
+| `sensor_data` | `sensor_1`, `sensor_2`, `sensor_3` |
+| `network_data` | `traffic_1`, `traffic_2`, `traffic_3` |
+| `app_data` | `log_1`, `log_2` |
+
+Messages that are too large (`KAFKA_MAX_MESSAGE_BYTES`), not valid UTF-8 JSON objects, missing a field, or carrying a non-numeric, boolean, NaN or infinite value are rejected. A rejected message is logged with its topic, partition, offset and reason (never its content) and skipped; the consumer keeps running.
+
 ## Configuration
 
 The application supports configuration via environment variables. Copy `.env.example` to `.env` and customize:
