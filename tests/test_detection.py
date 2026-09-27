@@ -9,50 +9,108 @@ import pytest
 from protego_cps.detection import anomaly_detection
 from protego_cps.detection.anomaly_detection import (
     ModelIntegrityError,
-    detect_anomalies,
+    ModelMismatchError,
+    load_layer_model,
     load_model,
     manifest_path,
+    model_path,
     save_model,
-    train_isolation_forest,
-    train_one_class_svm,
+    train_layer,
 )
 from protego_cps.detection.correlation import correlate_anomalies
+from protego_cps.processing.features import FEATURE_NAMES, score_records
 
 KEY = b"k" * 32
 
 
+DETECTION = {
+    "detector": "isolation_forest",
+    "contamination": 0.01,
+    "n_estimators": 50,
+    "nu": 0.01,
+    "random_state": 0,
+}
+
+
 @pytest.fixture
-def features():
+def records():
     rng = np.random.default_rng(0)
-    normal = rng.normal(0.0, 1.0, size=(200, 3))
-    outliers = np.array([[25.0, 25.0, 25.0], [-30.0, 30.0, -30.0]])
-    return pd.DataFrame(np.vstack([normal, outliers]), columns=["f1", "f2", "f3"])
-
-
-def test_isolation_forest_round_trip(tmp_path, features):
-    model_path = tmp_path / "nested" / "model.pkl"
-    model = train_isolation_forest(features, model_path=str(model_path), signing_key=KEY)
-    assert model_path.exists()
-    assert os.path.exists(manifest_path(str(model_path)))
-
-    loaded = load_model(str(model_path), signing_key=KEY)
-    np.testing.assert_array_equal(
-        detect_anomalies(model, features), detect_anomalies(loaded, features)
+    values = rng.normal(50, 2, size=(200, 3))
+    return pd.DataFrame(
+        {
+            "id": np.arange(101, 301),
+            "timestamp": pd.date_range("2026-01-01", periods=200, freq="min"),
+            "sensor_1": values[:, 0],
+            "sensor_2": values[:, 1],
+            "sensor_3": values[:, 2],
+        }
     )
 
 
-def test_isolation_forest_flags_obvious_outliers(tmp_path, features):
-    model = train_isolation_forest(features, model_path=str(tmp_path / "m.pkl"), signing_key=KEY)
-    predictions = detect_anomalies(model, features)
-    assert set(np.unique(predictions)) <= {-1, 1}
-    assert (predictions[-2:] == -1).all()
+def test_model_path():
+    assert model_path("/m", "network") == os.path.join("/m", "network_model.pkl")
 
 
-def test_one_class_svm_trains_and_saves(tmp_path, features):
-    model_path = tmp_path / "svm.pkl"
-    model = train_one_class_svm(features, model_path=str(model_path), signing_key=KEY)
-    assert model_path.exists()
-    assert set(np.unique(detect_anomalies(model, features))) <= {-1, 1}
+def test_train_and_load_layer_bundle(tmp_path, records):
+    path = model_path(str(tmp_path / "nested"), "sensor")
+    bundle = train_layer("sensor", records, DETECTION, model_path=path, signing_key=KEY)
+    assert os.path.exists(path) and os.path.exists(manifest_path(path))
+
+    loaded = load_layer_model("sensor", path, signing_key=KEY)
+    assert loaded["layer"] == "sensor"
+    assert loaded["feature_names"] == list(FEATURE_NAMES["sensor"])
+    assert loaded["detection"] == DETECTION
+    assert loaded["train_rows"] == 200
+    assert (loaded["train_first_id"], loaded["train_last_id"]) == (101, 300)
+    assert loaded["train_start"] == "2026-01-01T00:00:00"
+    assert loaded["train_end"] == "2026-01-01T03:19:00"
+    pd.testing.assert_frame_equal(
+        score_records(bundle["pipeline"], records), score_records(loaded["pipeline"], records)
+    )
+
+
+def test_train_layer_requires_records(tmp_path, records):
+    with pytest.raises(ValueError, match="No sensor records"):
+        train_layer(
+            "sensor",
+            records.iloc[0:0],
+            DETECTION,
+            model_path=str(tmp_path / "m.pkl"),
+            signing_key=KEY,
+        )
+
+
+def test_load_rejects_bundle_for_other_layer(tmp_path, records):
+    path = str(tmp_path / "sensor_model.pkl")
+    train_layer("sensor", records, DETECTION, model_path=path, signing_key=KEY)
+    with pytest.raises(ModelMismatchError, match="holds a sensor model, not network"):
+        load_layer_model("network", path, signing_key=KEY)
+
+
+@pytest.mark.parametrize(
+    "bundle",
+    [
+        "not a dict",
+        {"format": 0, "layer": "sensor"},
+        {"format": 1, "layer": "sensor", "feature_names": ["sensor_1"]},
+    ],
+)
+def test_load_rejects_outdated_bundles(tmp_path, bundle):
+    path = str(tmp_path / "sensor_model.pkl")
+    save_model(bundle, path, signing_key=KEY)
+    with pytest.raises(ModelMismatchError, match="retrain"):
+        load_layer_model("sensor", path, signing_key=KEY)
+
+
+def test_one_class_svm_bundle(tmp_path, records):
+    path = str(tmp_path / "sensor_model.pkl")
+    detection = DETECTION | {"detector": "one_class_svm"}
+    bundle = train_layer("sensor", records, detection, model_path=path, signing_key=KEY)
+    assert type(bundle["pipeline"][-1]).__name__ == "OneClassSVM"
+    assert (
+        load_layer_model("sensor", path, signing_key=KEY)["detection"]["detector"]
+        == "one_class_svm"
+    )
 
 
 def test_load_model_missing_file(tmp_path):

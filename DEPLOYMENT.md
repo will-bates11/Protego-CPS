@@ -135,6 +135,11 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `LOG_FILE` | Log file path; empty disables file logging (logs always go to stderr) | logs/cps_detection.log |
 | `LOG_LEVEL` | DEBUG, INFO, WARNING, ERROR or CRITICAL | INFO |
 | `MODEL_DIR` | Directory for trained models | models |
+| `DETECTOR` | `isolation_forest` or `one_class_svm` | isolation_forest |
+| `DETECTOR_CONTAMINATION` | Isolation Forest: share of training records treated as anomalous when setting the threshold, i.e. the target false positive rate (0.0001-0.5), or `auto` | 0.01 |
+| `DETECTOR_N_ESTIMATORS` | Isolation Forest: number of trees | 200 |
+| `DETECTOR_NU` | One-Class SVM: upper bound on the share of training records treated as outliers | 0.01 |
+| `DETECTOR_RANDOM_STATE` | Seed for reproducible training | 42 |
 | `MODEL_SIGNING_KEY` | Secret of at least 32 characters used to sign and verify model files. Required by `protego-cps`. | none |
 | `MODEL_SIGNING_KEY_FILE` | Path to a file containing the signing key, as an alternative to `MODEL_SIGNING_KEY` | none |
 
@@ -145,6 +150,17 @@ Each layer's consumer reads messages in batches of up to `INGEST_BATCH_SIZE`, st
 Records keep the Kafka message timestamp as their event time. Timestamps are set by producers, so one more than five minutes in the future is replaced with the ingest time.
 
 With `DB_MOCK=true` records live in memory in the current process only and are lost on exit.
+
+## Detection models
+
+Each layer has one model file holding a fitted scikit-learn pipeline:
+
+1. Feature derivation by column name (for example the mean and spread of the three sensor readings).
+2. Median imputation of missing values.
+3. Robust scaling, fitted on the training data. A constant column scales to zero rather than producing NaN.
+4. The detector (`DETECTOR`).
+
+The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did, and a record's score does not depend on which other records are scored with it. The file also records the layer, feature names, detector settings, and the id and time range of the training records. Loading a model for the wrong layer, or one trained on a different feature set, is refused with a request to retrain.
 
 ## Model integrity
 

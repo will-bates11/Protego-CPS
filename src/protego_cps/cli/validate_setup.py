@@ -79,8 +79,8 @@ def validate_python_files():
         "protego_cps.detection.anomaly_detection",
         "protego_cps.detection.correlation",
         "protego_cps.ingestion.ingest_sensor_data",
-        "protego_cps.processing.preprocessing",
-        "protego_cps.processing.feature_extraction",
+        "protego_cps.processing.features",
+        "protego_cps.storage",
     ]
 
     failed = []

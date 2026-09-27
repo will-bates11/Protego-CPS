@@ -202,7 +202,7 @@ def test_pipeline_runs_in_mock_mode(runtime_dirs, monkeypatch):
     monkeypatch.setattr(main.asyncio, "sleep", no_wait)
 
     assert main.run() == 0
-    for name in ("sensor_model.pkl", "network_model.pkl", "app_model.pkl"):
+    for name in ("sensor_model.pkl", "network_model.pkl", "application_model.pkl"):
         assert (model_dir / name).exists()
         assert (model_dir / f"{name}.manifest.json").exists()
     assert "CPS Detection Pipeline Completed Successfully" in log_file.read_text()

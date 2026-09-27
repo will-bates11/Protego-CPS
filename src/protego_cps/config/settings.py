@@ -36,6 +36,7 @@ class Settings:
     logging: dict
     model_dir: str
     ingestion: dict = field(default_factory=dict)
+    detection: dict = field(default_factory=dict)
     # Excluded from repr so the key never appears in logs or tracebacks.
     model_signing_key: bytes | None = field(default=None, repr=False)
 
@@ -217,6 +218,30 @@ def _ingestion(env):
     }
 
 
+_DETECTORS = {"isolation_forest", "one_class_svm"}
+
+
+def _detection(env):
+    detector = _get(env, "DETECTOR", "isolation_forest").lower()
+    if detector not in _DETECTORS:
+        raise ConfigError(f"DETECTOR must be one of {', '.join(sorted(_DETECTORS))}")
+    contamination = _get(env, "DETECTOR_CONTAMINATION", "0.01").lower()
+    if contamination != "auto":
+        contamination = _float(env, "DETECTOR_CONTAMINATION", 0.01, 0.0001, 0.5)
+    return {
+        "detector": detector,
+        # IsolationForest: the threshold is set so this share of the (assumed
+        # normal) training data scores as anomalous, i.e. the target false
+        # positive rate. "auto" uses the paper's fixed offset instead, which
+        # flags far more records on typical data.
+        "contamination": contamination,
+        "n_estimators": _int(env, "DETECTOR_N_ESTIMATORS", 200, 10, 5000),
+        # OneClassSVM: upper bound on the share of training rows treated as outliers.
+        "nu": _float(env, "DETECTOR_NU", 0.01, 0.0001, 0.5),
+        "random_state": _int(env, "DETECTOR_RANDOM_STATE", 42, 0, 2**32 - 1),
+    }
+
+
 def _signing_key(env):
     key = _secret(env, "MODEL_SIGNING_KEY")
     if not key:
@@ -240,6 +265,7 @@ def load_settings(env=None):
         logging=_logging(env),
         model_dir=_required(env, "MODEL_DIR", "models"),
         ingestion=_ingestion(env),
+        detection=_detection(env),
         model_signing_key=_signing_key(env),
     )
 
@@ -255,3 +281,4 @@ LOGGING = SETTINGS.logging
 MODEL_DIR = SETTINGS.model_dir
 MODEL_SIGNING_KEY = SETTINGS.model_signing_key
 INGESTION = SETTINGS.ingestion
+DETECTION = SETTINGS.detection
