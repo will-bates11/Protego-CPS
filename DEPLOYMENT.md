@@ -46,9 +46,26 @@ This starts:
 Notes:
 - Compose refuses to start if `DB_PASSWORD` or `MODEL_SIGNING_KEY` is missing from `.env`.
 - Images are pinned by version and digest. Services wait for Kafka and PostgreSQL health checks before starting.
-- Kafka (`9094`) and PostgreSQL (`5432`) are published on `127.0.0.1` only, for local tools. Inside the compose network Kafka uses plaintext without authentication; do not expose this stack beyond a single trusted host without enabling TLS/SASL on the broker and in the application.
+- Kafka (`9094`) and PostgreSQL (`5432`) are published on `127.0.0.1` only, for local tools. By default Kafka uses plaintext without authentication inside the compose network; use the TLS override below before running this stack anywhere but a single trusted host.
 - Application logs go to stderr (`docker compose logs`); trained models are kept in the `models` volume, which only the trainer can write (the detection service mounts it read-only).
 - Retrain periodically (for example from a scheduler) with the same `run --rm trainer` command; the detection service loads the new models on its next cycle.
+
+#### Kafka with TLS and SCRAM authentication
+
+`docker-compose.tls.yml` switches the broker's client listeners to SASL_SSL with SCRAM-SHA-512 and configures the application containers to match:
+
+```bash
+# Generate a development CA, broker keystore and passwords into ./certs (git-ignored)
+scripts/gen-dev-certs.sh
+
+docker compose --env-file .env --env-file certs/tls.env \
+  -f docker-compose.yml -f docker-compose.tls.yml up -d
+```
+
+- Clients verify the broker certificate against `certs/ca.pem` and authenticate as user `protego`. Wrong CA, wrong password and plaintext connections are refused.
+- A one-shot `kafka-init` service creates or updates the SCRAM user on every start. It shares the broker's network namespace, so it can use a plaintext listener bound to `127.0.0.1:9095` inside the broker container. That listener is not reachable from other containers or the host.
+- Host tools can connect to `localhost:9094` with SASL_SSL, the same CA and the same credentials.
+- The generated material is for development. In production, use certificates from your PKI and supply passwords through a secrets store (`KAFKA_SASL_PASSWORD_FILE`).
 
 PostgreSQL data lives in the `postgres18_data` volume; the name carries the major version so a volume from another major is never mounted by accident. A `postgres_data` volume left from an earlier version of this stack (PostgreSQL 15) is no longer used and can be removed with `docker volume rm protego-cps_postgres_data`.
 

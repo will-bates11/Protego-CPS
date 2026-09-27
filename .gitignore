@@ -58,3 +58,6 @@ kafka-logs/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Development TLS material from scripts/gen-dev-certs.sh
+certs/
