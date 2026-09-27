@@ -1,7 +1,8 @@
-# The Dockerfile copies only pyproject.toml, README.md and src/. This file
+# The Dockerfile copies only requirements.txt, pyproject.toml, README.md and src/. This file
 # keeps everything else, including secrets, out of the build context.
 **
 !pyproject.toml
+!requirements.txt
 !README.md
 !src/
 **/__pycache__

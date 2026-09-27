@@ -3,12 +3,12 @@
 
 PYTHON ?= python
 
-.PHONY: check ci format-check lint test integration audit docker format
+.PHONY: check ci format-check lint test integration audit docker lock lock-upgrade lock-check format
 
 check: format-check lint test audit
 
 # Everything CI runs for the current interpreter, including the image build.
-ci: check integration docker
+ci: check integration lock-check docker
 
 format-check:
 	$(PYTHON) -m ruff format --check .
@@ -41,6 +41,33 @@ integration:
 
 audit:
 	$(PYTHON) -m pip_audit --skip-editable
+	$(PYTHON) -m pip_audit --strict --disable-pip --require-hashes -r requirements.txt
+
+# requirements.txt pins every runtime and build dependency with hashes for the
+# image (Linux, Python 3.14). It is generated inside that image so the pins
+# match it on any development platform. DOCKER_LOCK_ARGS passes extra
+# `docker run` options, for example a proxy.
+LOCK_IMAGE ?= python:3.14.7-slim@sha256:51dafde81dbdb6ebde285137a295cf18a47ca95234fe388a343719cb97305b3d
+PIP_TOOLS_VERSION ?= 7.6.1
+DOCKER_LOCK_ARGS ?=
+LOCK_COMPILE = pip-compile --quiet --generate-hashes --allow-unsafe --all-build-deps --strip-extras --output-file requirements.txt pyproject.toml
+define run_lock
+docker run --rm $(DOCKER_LOCK_ARGS) -v "$(CURDIR)":/src:ro $(LOCK_IMAGE) sh -c \
+	'pip install --quiet --root-user-action=ignore --disable-pip-version-check pip-tools==$(PIP_TOOLS_VERSION) >/dev/null \
+	 && cp -r /src /work && cd /work && rm -rf src/*.egg-info && $(LOCK_COMPILE) $(1) >&2 && cat requirements.txt'
+endef
+
+# Regenerate after changing dependencies in pyproject.toml; existing pins are kept.
+lock:
+	$(call run_lock,) > requirements.txt.new && mv requirements.txt.new requirements.txt
+
+# Move every pin to the newest version pyproject.toml allows.
+lock-upgrade:
+	$(call run_lock,--upgrade) > requirements.txt.new && mv requirements.txt.new requirements.txt
+
+# Fails when requirements.txt no longer matches pyproject.toml.
+lock-check:
+	$(call run_lock,) | diff -u requirements.txt - && echo "requirements.txt is in sync"
 
 # Builds the image and checks that it runs as a non-root user, contains only
 # the runtime directories in /app, and passes the validate, health and a

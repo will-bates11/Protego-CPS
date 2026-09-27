@@ -106,7 +106,7 @@ Each command can also be run as a module, for example `python -m protego_cps.cli
 
 ## Dependencies
 
-Runtime and development dependencies are declared in `pyproject.toml`. Python 3.11 or newer is required.
+Runtime and development dependencies are declared in `pyproject.toml`. Python 3.11 or newer is required. `requirements.txt` is generated from it (`make lock`) and pins every runtime and build dependency with hashes for the container image; `make lock-check` fails when the two drift apart.
 
 ## Production Features
 
@@ -132,6 +132,11 @@ make integration
 
 # Everything CI runs, including integration tests and the Docker image checks
 make ci
+
+# After changing dependencies in pyproject.toml, regenerate the hash-pinned
+# lock used by the image (needs Docker); `make lock-upgrade` moves every pin
+# to the newest allowed version
+make lock
 
 # Or run the steps individually
 ruff format --check .
