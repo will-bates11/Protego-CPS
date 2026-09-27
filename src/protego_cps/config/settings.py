@@ -37,6 +37,7 @@ class Settings:
     model_dir: str
     ingestion: dict = field(default_factory=dict)
     detection: dict = field(default_factory=dict)
+    correlation: dict = field(default_factory=dict)
     # Excluded from repr so the key never appears in logs or tracebacks.
     model_signing_key: bytes | None = field(default=None, repr=False)
 
@@ -242,6 +243,13 @@ def _detection(env):
     }
 
 
+def _correlation(env):
+    return {
+        "window_seconds": _int(env, "CORRELATION_WINDOW_SECONDS", 60, 1, 86400),
+        "min_layers": _int(env, "CORRELATION_MIN_LAYERS", 2, 1, 3),
+    }
+
+
 def _signing_key(env):
     key = _secret(env, "MODEL_SIGNING_KEY")
     if not key:
@@ -266,6 +274,7 @@ def load_settings(env=None):
         model_dir=_required(env, "MODEL_DIR", "models"),
         ingestion=_ingestion(env),
         detection=_detection(env),
+        correlation=_correlation(env),
         model_signing_key=_signing_key(env),
     )
 
@@ -282,3 +291,4 @@ MODEL_DIR = SETTINGS.model_dir
 MODEL_SIGNING_KEY = SETTINGS.model_signing_key
 INGESTION = SETTINGS.ingestion
 DETECTION = SETTINGS.detection
+CORRELATION = SETTINGS.correlation

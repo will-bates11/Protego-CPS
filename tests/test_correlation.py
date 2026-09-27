@@ -1,0 +1,122 @@
+from datetime import datetime, timedelta
+
+import pandas as pd
+import pytest
+
+from protego_cps.detection.correlation import MAX_RECORD_IDS, correlate
+
+T0 = datetime(2026, 1, 1, 12, 0, 0)
+
+
+def scored(*rows):
+    """rows: (seconds after T0, is_anomaly, score[, id])"""
+    records = []
+    for i, row in enumerate(rows, start=1):
+        offset, flag, score = row[:3]
+        records.append(
+            {
+                "id": row[3] if len(row) > 3 else i,
+                "timestamp": T0 + timedelta(seconds=offset),
+                "score": score,
+                "is_anomaly": flag,
+            }
+        )
+    return pd.DataFrame(records, columns=["id", "timestamp", "score", "is_anomaly"])
+
+
+def test_all_three_layers_in_one_window_is_high_severity():
+    findings = correlate(
+        {
+            "sensor": scored((5, True, -0.2, 11)),
+            "network": scored((20, True, -0.4, 21), (25, True, -0.1, 22)),
+            "application": scored((59, True, -0.3, 31)),
+        }
+    )
+    assert len(findings) == 1
+    f = findings[0]
+    assert f["window_start"] == "2026-01-01T12:00:00"
+    assert f["window_end"] == "2026-01-01T12:01:00"
+    assert f["layers"] == ["sensor", "network", "application"]
+    assert f["correlated"] is True
+    assert f["severity"] == "high"
+    assert f["per_layer"]["network"] == {"count": 2, "min_score": -0.4, "record_ids": [21, 22]}
+
+
+def test_layers_in_different_windows_do_not_correlate():
+    findings = correlate(
+        {
+            "sensor": scored((10, True, -0.2)),
+            "network": scored((70, True, -0.2)),
+        }
+    )
+    assert [f["layers"] for f in findings] == [["sensor"], ["network"]]
+    assert all(not f["correlated"] and f["severity"] == "low" for f in findings)
+
+
+def test_two_layers_is_medium_and_correlated():
+    findings = correlate(
+        {"sensor": scored((1, True, -0.1)), "application": scored((2, True, -0.1))}
+    )
+    assert findings[0]["severity"] == "medium"
+    assert findings[0]["correlated"] is True
+
+
+def test_unequal_layer_lengths_and_normal_records():
+    findings = correlate(
+        {
+            "sensor": scored((1, False, 0.1), (2, False, 0.2), (3, True, -0.1)),
+            "network": scored((4, True, -0.1)),
+            "application": scored(*[(s, False, 0.3) for s in range(50)]),
+        }
+    )
+    assert len(findings) == 1
+    assert findings[0]["layers"] == ["sensor", "network"]
+
+
+def test_no_anomalies_and_empty_layers():
+    assert correlate({"sensor": scored((1, False, 0.1)), "network": scored()}) == []
+    assert correlate({}) == []
+
+
+def test_window_length_and_min_layers_are_configurable():
+    layers = {"sensor": scored((10, True, -0.1)), "network": scored((100, True, -0.1))}
+    assert len(correlate(layers, window_seconds=300)) == 1
+    assert correlate(layers, window_seconds=300)[0]["correlated"] is True
+    assert correlate(layers, window_seconds=300, min_layers=3)[0]["correlated"] is False
+    assert all(f["correlated"] for f in correlate(layers, min_layers=1))
+
+
+def test_window_boundaries_are_epoch_aligned():
+    findings = correlate({"sensor": scored((59.999, True, -0.1), (60, True, -0.1))})
+    assert [f["window_start"] for f in findings] == ["2026-01-01T12:00:00", "2026-01-01T12:01:00"]
+
+
+def test_record_ids_are_capped_but_count_is_exact():
+    rows = [(0, True, -0.1, i) for i in range(MAX_RECORD_IDS + 50)]
+    f = correlate({"sensor": scored(*rows)})[0]
+    assert f["per_layer"]["sensor"]["count"] == MAX_RECORD_IDS + 50
+    assert len(f["per_layer"]["sensor"]["record_ids"]) == MAX_RECORD_IDS
+
+
+def test_findings_are_json_serializable():
+    import json
+
+    json.dumps(correlate({"sensor": scored((1, True, -0.1)), "network": scored((1, True, -0.2))}))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"window_seconds": 0}, "window_seconds"),
+        ({"min_layers": 0}, "min_layers"),
+        ({"min_layers": 4}, "min_layers"),
+    ],
+)
+def test_invalid_arguments(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        correlate({}, **kwargs)
+
+
+def test_unknown_layer_rejected():
+    with pytest.raises(ValueError, match="Unknown layer"):
+        correlate({"physical": scored((1, True, -0.1))})

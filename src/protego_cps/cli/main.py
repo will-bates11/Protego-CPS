@@ -8,9 +8,8 @@ import os
 import random
 import sys
 
-import numpy as np
-
 from protego_cps.config.settings import (
+    CORRELATION,
     DATABASE,
     DETECTION,
     LOGGING,
@@ -18,7 +17,7 @@ from protego_cps.config.settings import (
     MODEL_SIGNING_KEY,
 )
 from protego_cps.detection.anomaly_detection import load_layer_model, model_path, train_layer
-from protego_cps.detection.correlation import correlate_anomalies
+from protego_cps.detection.correlation import correlate
 from protego_cps.ingestion.ingest_application_data import ingest_application_data
 from protego_cps.ingestion.ingest_network_data import ingest_network_data
 from protego_cps.ingestion.ingest_sensor_data import ingest_sensor_data
@@ -77,11 +76,12 @@ async def main():
             results[layer] = score_records(bundle["pipeline"], records)
 
         # Correlate anomalies
-        logger.info("Correlating anomalies across layers...")
-        correlated_anomalies = correlate_anomalies(
-            *(np.where(results[layer]["is_anomaly"], -1, 1) for layer in LAYERS)
+        findings = correlate(
+            results,
+            window_seconds=CORRELATION["window_seconds"],
+            min_layers=CORRELATION["min_layers"],
         )
-        logger.info("Correlated Anomalies Detected: %d", sum(correlated_anomalies))
+        logger.info("Correlated Anomalies Detected: %d", sum(f["correlated"] for f in findings))
 
         # Cancel ingestion tasks
         sensor_task.cancel()
