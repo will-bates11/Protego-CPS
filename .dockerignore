@@ -1,0 +1,8 @@
+# The Dockerfile copies only pyproject.toml, README.md and src/. This file
+# keeps everything else, including secrets, out of the build context.
+**
+!pyproject.toml
+!README.md
+!src/
+**/__pycache__
+**/*.egg-info
