@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tomllib
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import entry_points
 from pathlib import Path
 
@@ -219,44 +220,152 @@ def test_generator_exits_cleanly_on_interrupt(monkeypatch):
     assert generate_test_data.main([]) == 0
 
 
-# pipeline
+# protego-cps commands
+
+
+def _normal_history(storage, end, rows=200, seed=0):
+    import numpy as np
+
+    from protego_cps import synthetic
+    from protego_cps.layers import LAYERS
+
+    rng = np.random.default_rng(seed)
+    for layer in LAYERS:
+        records = synthetic.normal_records(layer, rows, rng)
+        for i, record in enumerate(records):
+            record["timestamp"] = end - timedelta(minutes=rows - i)
+        storage.insert_records(layer, records)
+
+
+def test_parse_args_requires_command():
+    with pytest.raises(SystemExit) as info:
+        main.parse_args([])
+    assert info.value.code == 2
 
 
 @pytest.mark.usefixtures("restore_root_logging")
-def test_run_rejects_invalid_log_level(monkeypatch, capsys):
+def test_invalid_log_level_is_a_configuration_error(monkeypatch, capsys):
     monkeypatch.setitem(main.LOGGING, "log_level", "loud")
-    assert main.run() == 1
+    assert main.main(["evaluate", "--windows", "5"]) == 2
     assert "Invalid LOG_LEVEL" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("restore_root_logging")
-def test_run_requires_signing_key(monkeypatch, capsys):
+@pytest.mark.parametrize("command", [["train"], ["detect"], ["demo"]])
+def test_model_commands_require_signing_key(monkeypatch, capsys, command):
     monkeypatch.setattr(main, "MODEL_SIGNING_KEY", None)
-    assert main.run() == 2
+    assert main.main(command) == 2
     assert "MODEL_SIGNING_KEY" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("restore_root_logging")
-def test_pipeline_runs_in_mock_mode(runtime_dirs, monkeypatch):
-    model_dir, log_file = runtime_dirs
-    monkeypatch.setitem(main.DATABASE, "mock", True)
-    monkeypatch.setitem(main.LOGGING, "log_file", str(log_file))
+def test_evaluate_prints_report_without_signing_key(monkeypatch, capsys):
+    import json
 
-    async def idle():
-        await asyncio.Event().wait()
+    monkeypatch.setattr(main, "MODEL_SIGNING_KEY", None)
+    assert main.main(["evaluate", "--windows", "20"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert set(report["layers"]) == {"sensor", "network", "application"}
 
-    for name in ("ingest_sensor_data", "ingest_network_data", "ingest_application_data"):
-        monkeypatch.setattr(main, name, idle)
 
-    real_sleep = asyncio.sleep
+def test_train_models_writes_signed_models(runtime_dirs, storage):
+    model_dir, _ = runtime_dirs
+    now = datetime(2026, 1, 2)
+    _normal_history(storage, now)
+    bundles = main.train_models(storage, now=now)
+    assert set(bundles) == {"sensor", "network", "application"}
+    for layer in bundles:
+        assert (model_dir / f"{layer}_model.pkl").exists()
+        assert (model_dir / f"{layer}_model.pkl.manifest.json").exists()
+        assert bundles[layer]["train_rows"] == 200
 
-    async def no_wait(_delay):
-        await real_sleep(0)
 
-    monkeypatch.setattr(main.asyncio, "sleep", no_wait)
+def test_train_models_uses_only_the_training_window(runtime_dirs, storage, monkeypatch):
+    now = datetime(2026, 1, 2)
+    monkeypatch.setitem(main.SERVICE, "train_window_hours", 1.0)
+    _normal_history(storage, now, rows=200)
+    bundles = main.train_models(storage, now=now)
+    # Records are one minute apart, so a one-hour window holds 60 of them.
+    assert bundles["sensor"]["train_rows"] == 60
 
-    assert main.run() == 0
-    for name in ("sensor_model.pkl", "network_model.pkl", "application_model.pkl"):
-        assert (model_dir / name).exists()
-        assert (model_dir / f"{name}.manifest.json").exists()
-    assert "CPS Detection Pipeline Completed Successfully" in log_file.read_text()
+
+def test_train_refuses_when_a_layer_lacks_data(runtime_dirs, storage):
+    model_dir, _ = runtime_dirs
+    now = datetime(2026, 1, 2)
+    _normal_history(storage, now, rows=200)
+    storage.clear()
+    _normal_history(storage, now, rows=10)
+    with pytest.raises(main.TrainingDataError, match="need 50"):
+        main.train_models(storage, now=now)
+    # Nothing is written when any layer is short.
+    assert not model_dir.exists() or not list(model_dir.iterdir())
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_train_command_exit_codes(runtime_dirs, storage):
+    assert main.main(["train"]) == 1
+    _normal_history(storage, datetime.now(UTC).replace(tzinfo=None))
+    assert main.main(["train"]) == 0
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_demo_detects_injected_coordinated_attacks(runtime_dirs, capsys):
+    import json
+
+    assert main.main(["demo", "--seed", "0"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["coordinated_injected"] > 0
+    assert summary["coordinated_detected"] == summary["coordinated_injected"]
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_demo_refuses_outside_mock_mode(runtime_dirs, monkeypatch):
+    monkeypatch.setitem(main.DATABASE, "mock", False)
+    assert main.main(["demo"]) == 2
+
+
+def test_detect_forever_stops_when_a_task_fails(storage):
+    class FailingService:
+        def run_cycle(self):
+            raise RuntimeError("database down")
+
+    with pytest.raises(ExceptionGroup) as info:
+        asyncio.run(main.detect_forever(storage, ingest=False, service=FailingService()))
+    assert isinstance(info.value.exceptions[0], RuntimeError)
+
+
+def test_detect_forever_runs_cycles_until_cancelled(storage, monkeypatch):
+    monkeypatch.setitem(main.SERVICE, "detect_interval_seconds", 0.01)
+    calls = []
+
+    class CountingService:
+        def run_cycle(self):
+            calls.append(1)
+            return [], False
+
+    async def run_briefly():
+        task = asyncio.create_task(
+            main.detect_forever(storage, ingest=False, service=CountingService())
+        )
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_briefly())
+    assert len(calls) >= 3
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_run_detect_exit_codes(storage, monkeypatch):
+    async def fail(*_args, **_kwargs):
+        raise ExceptionGroup("tasks failed", [RuntimeError("boom")])
+
+    monkeypatch.setattr(main, "detect_forever", fail)
+    assert asyncio.run(main._run_detect(ingest=False)) == 1
+
+    async def cancelled(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(main, "detect_forever", cancelled)
+    assert asyncio.run(main._run_detect(ingest=False)) == 0

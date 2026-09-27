@@ -43,13 +43,15 @@ audit:
 	$(PYTHON) -m pip_audit --skip-editable
 
 # Builds the image and checks that it runs as a non-root user, contains only
-# the runtime directories in /app, and passes the validate and health commands.
+# the runtime directories in /app, and passes the validate, health and a
+# short evaluate run.
 docker:
 	docker build -t protego-cps:ci .
 	test "$$(docker run --rm protego-cps:ci id -u)" != "0"
 	test "$$(docker run --rm protego-cps:ci ls -A /app | tr '\n' ' ')" = "logs models "
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-validate
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-health
+	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps evaluate --windows 20 > /dev/null
 
 format:
 	$(PYTHON) -m ruff format .

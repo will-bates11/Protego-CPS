@@ -1,0 +1,197 @@
+import os
+from datetime import datetime, timedelta
+
+import numpy as np
+import pytest
+
+from protego_cps import synthetic
+from protego_cps.detection.anomaly_detection import model_path, train_layer
+from protego_cps.detection.service import DetectionService
+from protego_cps.layers import LAYERS
+
+KEY = b"k" * 32
+DETECTION = {
+    "detector": "isolation_forest",
+    "contamination": 0.01,
+    "n_estimators": 100,
+    "nu": 0.01,
+    "random_state": 0,
+}
+CORRELATION = {"window_seconds": 60, "min_layers": 2}
+T0 = datetime(2026, 1, 1, 12, 0, 0)
+
+
+class Clock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock():
+    return Clock(T0 + timedelta(hours=2))
+
+
+@pytest.fixture
+def service(storage, tmp_path, clock):
+    return DetectionService(storage, str(tmp_path), KEY, CORRELATION, max_records=1000, clock=clock)
+
+
+def seed_and_train(storage, model_dir, rows=300):
+    rng = np.random.default_rng(0)
+    for layer in LAYERS:
+        records = synthetic.normal_records(layer, rows, rng)
+        for i, record in enumerate(records):
+            record["timestamp"] = T0 - timedelta(seconds=rows - i)
+        storage.insert_records(layer, records)
+    for layer in LAYERS:
+        train_layer(
+            layer,
+            storage.fetch_records(layer),
+            DETECTION,
+            model_path=model_path(model_dir, layer),
+            signing_key=KEY,
+        )
+
+
+def insert(storage, layer, when, anomalous=False, scenario=None, seed=1):
+    rng = np.random.default_rng(seed)
+    if anomalous:
+        record = synthetic.anomalous_record(layer, scenario or synthetic.COORDINATED, rng)
+    else:
+        record = synthetic.normal_record(layer, rng)
+    record["timestamp"] = when
+    storage.insert_records(layer, [record])
+
+
+def test_waits_for_models_and_logs_once(service, caplog):
+    with caplog.at_level("WARNING"):
+        assert service.run_cycle() == ([], False)
+        assert service.run_cycle() == ([], False)
+    assert caplog.text.count("Waiting for models") == 1
+
+
+def test_training_records_are_never_scored(service, storage, tmp_path):
+    seed_and_train(storage, str(tmp_path))
+    service.load_models()
+    assert service.watermarks == {layer: 300 for layer in LAYERS}
+    findings, _ = service.run_cycle()
+    assert findings == []
+
+
+def test_findings_wait_until_the_window_closes(service, storage, tmp_path, clock):
+    seed_and_train(storage, str(tmp_path))
+    when = T0 + timedelta(minutes=10, seconds=5)
+    for layer in LAYERS:
+        insert(storage, layer, when, anomalous=True)
+
+    clock.now = when + timedelta(seconds=30)
+    assert service.run_cycle()[0] == []
+
+    # Closed once the window end plus one window of grace has passed.
+    clock.now = T0 + timedelta(minutes=12, seconds=1)
+    findings, _ = service.run_cycle()
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "high"
+    assert findings[0]["window_start"] == "2026-01-01T12:10:00"
+    stored = list(storage.anomalies)
+    assert stored[0]["anomaly_layer"] == "sensor,network,application"
+    assert stored[0]["anomaly_details"]["correlated"] is True
+
+
+def test_window_spanning_cycles_is_correlated(service, storage, tmp_path, clock):
+    seed_and_train(storage, str(tmp_path))
+    clock.now = T0 + timedelta(minutes=10, seconds=20)
+    insert(storage, "sensor", T0 + timedelta(minutes=10, seconds=10), anomalous=True)
+    service.run_cycle()
+    insert(storage, "network", T0 + timedelta(minutes=10, seconds=40), anomalous=True)
+    clock.now = T0 + timedelta(minutes=13)
+    findings, _ = service.run_cycle()
+    assert [f["layers"] for f in findings] == [["sensor", "network"]]
+
+
+def test_late_anomaly_forms_its_own_finding(service, storage, tmp_path, clock):
+    seed_and_train(storage, str(tmp_path))
+    insert(storage, "sensor", T0 + timedelta(minutes=10, seconds=10), anomalous=True)
+    clock.now = T0 + timedelta(minutes=13)
+    assert len(service.run_cycle()[0]) == 1
+    insert(storage, "network", T0 + timedelta(minutes=10, seconds=50), anomalous=True)
+    findings, _ = service.run_cycle()
+    assert [f["layers"] for f in findings] == [["network"]]
+
+
+def test_normal_records_rarely_correlate(service, storage, tmp_path, clock):
+    # One record per layer per window; false positives in two layers of the
+    # same window should be rare. Dense windows raise that rate (issue #31).
+    seed_and_train(storage, str(tmp_path))
+    for i in range(30):
+        for j, layer in enumerate(LAYERS):
+            # Independent draws per layer; a shared seed would make the layers'
+            # noise identical and their false positives coincide.
+            when = T0 + timedelta(minutes=10 + i, seconds=5)
+            insert(storage, layer, when, seed=1000 + 3 * i + j)
+    clock.now = T0 + timedelta(hours=1)
+    findings, _ = service.run_cycle()
+    assert sum(f["correlated"] for f in findings) <= 1
+
+
+def test_batches_until_caught_up(storage, tmp_path, clock):
+    seed_and_train(storage, str(tmp_path))
+    small = DetectionService(storage, str(tmp_path), KEY, CORRELATION, max_records=7, clock=clock)
+    for i in range(20):
+        insert(storage, "sensor", T0 + timedelta(minutes=10, seconds=i), seed=i)
+    _, more = small.run_cycle()
+    assert more is True
+    small.run_until_caught_up()
+    assert small.watermarks["sensor"] == 320
+
+
+def test_flush_emits_open_windows(service, storage, tmp_path, clock):
+    seed_and_train(storage, str(tmp_path))
+    insert(storage, "sensor", clock.now, anomalous=True)
+    assert service.run_until_caught_up() == []
+    assert len(service.run_until_caught_up(flush=True)) == 1
+
+
+def test_retrained_model_is_reloaded_and_advances_watermark(service, storage, tmp_path):
+    seed_and_train(storage, str(tmp_path))
+    service.load_models()
+    first = service.bundles["sensor"]["trained_at"]
+    for i in range(100):
+        insert(storage, "sensor", T0 + timedelta(minutes=5, seconds=i), seed=i)
+    train_layer(
+        "sensor",
+        storage.fetch_records("sensor"),
+        DETECTION,
+        model_path=model_path(str(tmp_path), "sensor"),
+        signing_key=KEY,
+    )
+    path = model_path(str(tmp_path), "sensor") + ".manifest.json"
+    os.utime(path, ns=(1, os.stat(path).st_mtime_ns + 1_000_000))
+    service.load_models()
+    assert service.bundles["sensor"]["trained_at"] >= first
+    assert service.watermarks["sensor"] == 400
+
+
+def test_tampered_replacement_keeps_verified_model(service, storage, tmp_path, caplog):
+    seed_and_train(storage, str(tmp_path))
+    service.load_models()
+    good = service.bundles["sensor"]
+    path = model_path(str(tmp_path), "sensor")
+    with open(path, "ab") as f:
+        f.write(b"tampered")
+    manifest = path + ".manifest.json"
+    os.utime(manifest, ns=(1, os.stat(manifest).st_mtime_ns + 1_000_000))
+    with caplog.at_level("ERROR"):
+        assert service.load_models() is True
+    assert service.bundles["sensor"] is good
+    assert "Not using sensor model" in caplog.text
+
+
+def test_model_with_wrong_key_is_not_used(storage, tmp_path, clock):
+    seed_and_train(storage, str(tmp_path))
+    other = DetectionService(storage, str(tmp_path), b"x" * 32, CORRELATION, clock=clock)
+    assert other.load_models() is False
+    assert other.bundles == {}

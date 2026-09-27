@@ -58,14 +58,17 @@ services:
       retries: 12
     restart: unless-stopped
 
+  # Continuous ingestion and detection. Models are read-only here; only the
+  # trainer can write them. Until a model exists the service ingests and waits.
   protego-cps:
     build: .
+    command: ["protego-cps", "detect"]
     depends_on:
       kafka:
         condition: service_healthy
       postgres:
         condition: service_healthy
-    environment:
+    environment: &app-environment
       DB_MOCK: "false"
       DB_HOST: postgres
       DB_PORT: 5432
@@ -78,17 +81,42 @@ services:
       KAFKA_TOPIC_APP: ${KAFKA_TOPIC_APP:-app_data}
       KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-protego-cps}
       MODEL_SIGNING_KEY: ${MODEL_SIGNING_KEY:?Set MODEL_SIGNING_KEY in .env}
+      DETECTOR: ${DETECTOR:-isolation_forest}
+      DETECTOR_CONTAMINATION: ${DETECTOR_CONTAMINATION:-0.01}
+      DETECT_INTERVAL_SECONDS: ${DETECT_INTERVAL_SECONDS:-30}
+      CORRELATION_WINDOW_SECONDS: ${CORRELATION_WINDOW_SECONDS:-60}
+      CORRELATION_MIN_LAYERS: ${CORRELATION_MIN_LAYERS:-2}
+      TRAIN_WINDOW_HOURS: ${TRAIN_WINDOW_HOURS:-24}
+      TRAIN_MIN_RECORDS: ${TRAIN_MIN_RECORDS:-50}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       # Logs go to stderr; read them with docker compose logs.
       LOG_FILE: ""
     volumes:
-      - models:/app/models
-    # The pipeline currently runs once and exits (see issue #6); retry only on failure.
-    restart: on-failure:3
+      - models:/app/models:ro
+    restart: unless-stopped
     deploy:
       resources:
         limits:
           memory: 2g
+
+  # Trains all layer models on recent stored records:
+  #   docker compose --profile train run --rm trainer
+  # The detection service picks up new models automatically.
+  trainer:
+    build: .
+    command: ["protego-cps", "train"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *app-environment
+    volumes:
+      - models:/app/models
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+    profiles: ["train"]
 
   test-data-generator:
     build: .

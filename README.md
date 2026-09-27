@@ -12,11 +12,11 @@ This project implements a real-time, cross-layer threat detection framework for 
 
 ## Architecture
 
-1. **Data Ingestion**: Pulls real-time data from Kafka topics
-2. **Data Preprocessing**: Cleans, normalizes, and prepares data
-3. **Feature Extraction**: Tailors features for each layer (sensor, network, application)
-4. **Anomaly Detection**: Uses Isolation Forest for detecting anomalies
-5. **Correlation**: Combines anomalies from all layers to identify coordinated attacks
+1. **Ingestion**: one Kafka consumer per layer validates each message and stores records in batches (PostgreSQL, or memory with `DB_MOCK=true`).
+2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) on recent records and saves it as a signed model.
+3. **Detection** (`protego-cps detect`): continuously scores newly stored records with the current models.
+4. **Correlation**: groups anomalies into time windows and reports findings by how many layers are involved; findings are stored in `cps_data.anomalies`.
+5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios.
 
 ## Quick Start
 
@@ -39,9 +39,9 @@ pip install .
 export DB_MOCK=true
 export MODEL_SIGNING_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 
-# 4. Run health check, then the pipeline
-protego-cps-health
-protego-cps
+# 4. Run the self-contained demo: seeds synthetic history, trains,
+#    injects labelled attacks, detects and prints a summary
+protego-cps demo
 ```
 
 ### Production Deployment
@@ -64,7 +64,7 @@ docker compose up -d
 docker compose logs -f protego-cps
 ```
 
-The pipeline currently runs one training and detection pass and then exits; continuous detection is tracked in issue #6.
+Then train once enough data has been ingested: `docker compose --profile train run --rm trainer`. The detection service picks up the models automatically.
 
 **See [DEPLOYMENT.md](DEPLOYMENT.md) for comprehensive production deployment instructions.**
 
@@ -93,12 +93,15 @@ Installing the package provides these commands:
 
 | Command | Purpose |
 |---------|---------|
-| `protego-cps` | Run the detection pipeline |
+| `protego-cps detect` | Ingest from Kafka and detect continuously until stopped |
+| `protego-cps train` | Train all layer models on recently stored records |
+| `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
+| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report |
 | `protego-cps-health` | Check database, directories and Kafka client availability |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--interval`, `--seed` and `--rounds` control pacing |
 
-Each command can also be run as a module, for example `python -m protego_cps.cli.main`.
+Each command can also be run as a module, for example `python -m protego_cps.cli.main detect`.
 
 ## Dependencies
 
