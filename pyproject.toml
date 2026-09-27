@@ -12,6 +12,7 @@ dependencies = [
     "pandas>=2.2",
     "numpy>=1.26",
     "scikit-learn>=1.4",
+    "scipy>=1.11",
     "aiokafka>=0.11",
     "psycopg2-binary>=2.9.9",
     "joblib>=1.3",

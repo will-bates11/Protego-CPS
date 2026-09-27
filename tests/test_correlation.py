@@ -39,7 +39,14 @@ def test_all_three_layers_in_one_window_is_high_severity():
     assert f["layers"] == ["sensor", "network", "application"]
     assert f["correlated"] is True
     assert f["severity"] == "high"
-    assert f["per_layer"]["network"] == {"count": 2, "min_score": -0.4, "record_ids": [21, 22]}
+    assert f["per_layer"]["network"] == {
+        "count": 2,
+        "records": 2,
+        "min_score": -0.4,
+        "p_value": None,
+        "strong": False,
+        "record_ids": [21, 22],
+    }
 
 
 def test_layers_in_different_windows_do_not_correlate():
@@ -120,3 +127,67 @@ def test_invalid_arguments(kwargs, message):
 def test_unknown_layer_rejected():
     with pytest.raises(ValueError, match="Unknown layer"):
         correlate({"physical": scored((1, True, -0.1))})
+
+
+# Calibrated, volume-aware correlation
+
+CAL = {"fp_rate": 0.01, "strong_threshold": -0.5}
+
+
+def busy_window(anomalies, total=60, anomaly_score=-0.05):
+    """`total` records in one window, the first `anomalies` of them anomalous."""
+    rows = [(i * 0.5, i < anomalies, anomaly_score if i < anomalies else 0.2) for i in range(total)]
+    return scored(*rows)
+
+
+def test_one_weak_anomaly_in_a_busy_window_is_not_significant():
+    findings = correlate(
+        {"sensor": busy_window(1), "network": busy_window(1)},
+        calibration={"sensor": CAL, "network": CAL},
+    )
+    assert findings == []
+
+
+def test_many_anomalies_in_a_window_are_significant():
+    findings = correlate(
+        {"sensor": busy_window(6), "network": busy_window(6)},
+        calibration={"sensor": CAL, "network": CAL},
+    )
+    assert findings[0]["correlated"] is True
+    stats = findings[0]["per_layer"]["sensor"]
+    assert stats["count"] == 6 and stats["records"] == 60
+    assert stats["p_value"] < 0.001
+    assert stats["strong"] is False
+
+
+def test_single_strong_anomaly_is_significant():
+    findings = correlate(
+        {"sensor": busy_window(1, anomaly_score=-0.9), "network": busy_window(0)},
+        calibration={"sensor": CAL, "network": CAL},
+    )
+    assert findings[0]["layers"] == ["sensor"]
+    assert findings[0]["per_layer"]["sensor"]["strong"] is True
+
+
+def test_same_anomaly_count_is_significant_in_a_quiet_window():
+    # Two anomalies among 3 records is unusual; among 60 it is not.
+    quiet = correlate({"sensor": busy_window(2, total=3)}, calibration={"sensor": CAL})
+    busy = correlate({"sensor": busy_window(2, total=60)}, calibration={"sensor": CAL})
+    assert len(quiet) == 1 and busy == []
+
+
+def test_explicit_totals_override_frame_counts():
+    anomalies_only = scored((1, True, -0.05), (2, True, -0.05))
+    small = correlate({"sensor": anomalies_only}, calibration={"sensor": CAL})
+    large = correlate(
+        {"sensor": anomalies_only},
+        calibration={"sensor": CAL},
+        totals={"sensor": {pd.Timestamp(T0): 500}},
+    )
+    assert len(small) == 1 and large == []
+
+
+def test_alpha_controls_sensitivity():
+    layers = {"sensor": busy_window(3)}
+    assert correlate(layers, calibration={"sensor": CAL}, alpha=0.05)
+    assert correlate(layers, calibration={"sensor": CAL}, alpha=0.001) == []

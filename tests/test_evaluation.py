@@ -13,8 +13,9 @@ DETECTION = {
     "n_estimators": 200,
     "nu": 0.01,
     "random_state": 42,
+    "strong_quantile": 0.0002,
 }
-CORRELATION = {"window_seconds": 60, "min_layers": 2}
+CORRELATION = {"window_seconds": 60, "min_layers": 2, "alpha": "auto"}
 START = datetime(2026, 1, 1)
 
 
@@ -112,3 +113,10 @@ def test_one_class_svm_baseline():
         assert metrics["recall"] >= 0.95
         assert metrics["false_positive_rate"] <= 0.06
     assert report["correlation"]["recall"] >= 0.95
+
+
+def test_correlated_false_alarms_stay_low_at_high_record_volume():
+    # 60 records per layer per 60 second window, as with one reading per second.
+    report = evaluate(DETECTION, CORRELATION, seed=0, windows=300, records_per_window=60)
+    assert report["correlation"]["recall"] >= 0.95
+    assert report["correlation"]["false_positive_rate"] <= 0.02

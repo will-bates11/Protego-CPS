@@ -145,8 +145,10 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `DETECTOR_CONTAMINATION` | Isolation Forest: share of training records treated as anomalous when setting the threshold, i.e. the target false positive rate (0.0001-0.5), or `auto` | 0.01 |
 | `DETECTOR_N_ESTIMATORS` | Isolation Forest: number of trees | 200 |
 | `DETECTOR_NU` | One-Class SVM: upper bound on the share of training records treated as outliers | 0.01 |
+| `DETECTOR_STRONG_QUANTILE` | Training score quantile at or below which a single record counts as a strong anomaly in correlation | 0.0002 |
 | `DETECTOR_RANDOM_STATE` | Seed for reproducible training | 42 |
 | `CORRELATION_WINDOW_SECONDS` | Length of the time windows used to correlate anomalies across layers | 60 |
+| `CORRELATION_ALPHA` | Significance level for a layer's anomaly count in a window, or `auto` to use the layer's measured false positive rate | auto |
 | `CORRELATION_MIN_LAYERS` | Anomalous layers needed in one window to mark it correlated (1-3) | 2 |
 | `DETECT_INTERVAL_SECONDS` | Seconds between detection cycles | 30 |
 | `DETECT_MAX_RECORDS` | Records scored per layer per cycle | 10000 |
@@ -191,9 +193,16 @@ The whole pipeline is fitted at training time and saved together, so detection t
 
 ## Cross-layer correlation
 
-Anomalous records are grouped into fixed windows of `CORRELATION_WINDOW_SECONDS`, aligned to the Unix epoch, using each record's event time. Every window with at least one anomaly becomes a finding with the layers involved, a per-layer count, the lowest score and up to 100 record ids. Severity is `high` when all three layers are anomalous, `medium` for two, and `low` for one; a finding is `correlated` when at least `CORRELATION_MIN_LAYERS` layers are anomalous. Single-layer findings are kept, not dropped.
+Records are grouped into fixed windows of `CORRELATION_WINDOW_SECONDS`, aligned to the Unix epoch, by event time. Within a window, a layer is significant when either:
 
-Windows are fixed, so related anomalies on either side of a window boundary fall into different windows. Choose a window comfortably larger than the expected delay between layers.
+- **Its anomaly count is unlikely for its record count.** The binomial probability of seeing that many false positives among the window's records is at most `CORRELATION_ALPHA`. The layer's false positive rate is measured when the model is trained, on 20% of the training data held out from fitting. With the default `auto`, the count must be at least as surprising as a single false positive. One anomalous record in a sparse window is enough; a window holding 60 records needs about four.
+- **One record is a strong anomaly.** Its score is at or below the `DETECTOR_STRONG_QUANTILE` quantile of the training scores, so a single severe anomaly is not lost in a busy window.
+
+Each window with a significant layer becomes a finding with the layers involved and, per layer, the anomaly count, record count, lowest score, tail probability, strong flag and up to 100 record ids. Severity is `high` when all three layers are significant, `medium` for two, and `low` for one. A finding is `correlated` when at least `CORRELATION_MIN_LAYERS` layers are significant. Windows whose anomalies are consistent with ordinary false positives produce no finding.
+
+On the synthetic evaluation, correlated false alarms stay under about 1% of normal windows up to about 60 records per layer per window, with every coordinated attack detected. Above that they rise, reaching about 8% at 300 records per window, because each record gets its own chance to look like a strong anomaly. Size the window so each layer has roughly 60 records or fewer in it (for example 12 seconds at 5 readings per second). The detection service logs a warning when a window holds more than 120 records for a layer.
+
+Windows are fixed, so related anomalies on either side of a window boundary fall into different windows. Keep the window comfortably larger than the expected delay between layers.
 
 ## Model integrity
 

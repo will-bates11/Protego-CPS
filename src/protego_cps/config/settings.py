@@ -241,13 +241,26 @@ def _detection(env):
         # OneClassSVM: upper bound on the share of training rows treated as outliers.
         "nu": _float(env, "DETECTOR_NU", 0.01, 0.0001, 0.5),
         "random_state": _int(env, "DETECTOR_RANDOM_STATE", 42, 0, 2**32 - 1),
+        # Training score quantile at or below which one record is a strong anomaly.
+        "strong_quantile": _float(env, "DETECTOR_STRONG_QUANTILE", 0.0002, 0.0, 0.1),
     }
+
+
+def _alpha(env):
+    raw = _get(env, "CORRELATION_ALPHA", "auto").lower()
+    if raw == "auto":
+        return "auto"
+    return _float(env, "CORRELATION_ALPHA", None, 1e-9, 0.5)
 
 
 def _correlation(env):
     return {
         "window_seconds": _int(env, "CORRELATION_WINDOW_SECONDS", 60, 1, 86400),
         "min_layers": _int(env, "CORRELATION_MIN_LAYERS", 2, 1, 3),
+        # Significance level for "this layer has more anomalies in the window
+        # than its false positive rate explains". "auto" uses each layer's
+        # calibrated false positive rate.
+        "alpha": _alpha(env),
     }
 
 

@@ -16,8 +16,9 @@ DETECTION = {
     "n_estimators": 100,
     "nu": 0.01,
     "random_state": 0,
+    "strong_quantile": 0.0002,
 }
-CORRELATION = {"window_seconds": 60, "min_layers": 2}
+CORRELATION = {"window_seconds": 60, "min_layers": 2, "alpha": "auto"}
 T0 = datetime(2026, 1, 1, 12, 0, 0)
 
 
@@ -195,3 +196,13 @@ def test_model_with_wrong_key_is_not_used(storage, tmp_path, clock):
     other = DetectionService(storage, str(tmp_path), b"x" * 32, CORRELATION, clock=clock)
     assert other.load_models() is False
     assert other.bundles == {}
+
+
+def test_busy_windows_log_a_warning_once(service, storage, tmp_path, clock, caplog):
+    seed_and_train(storage, str(tmp_path))
+    for i in range(130):
+        insert(storage, "sensor", T0 + timedelta(minutes=10, seconds=i * 0.4), seed=5000 + i)
+    with caplog.at_level("WARNING"):
+        service.run_cycle()
+        service.run_cycle()
+    assert caplog.text.count("Consider a shorter CORRELATION_WINDOW_SECONDS") == 1

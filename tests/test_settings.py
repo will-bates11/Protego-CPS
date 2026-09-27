@@ -32,13 +32,14 @@ def test_mock_mode_defaults():
     assert s.model_dir == "models"
     assert s.model_signing_key is None
     assert s.ingestion == {"batch_size": 500, "flush_seconds": 1.0, "mock_max_rows": 100_000}
-    assert s.correlation == {"window_seconds": 60, "min_layers": 2}
+    assert s.correlation == {"window_seconds": 60, "min_layers": 2, "alpha": "auto"}
     assert s.detection == {
         "detector": "isolation_forest",
         "contamination": 0.01,
         "n_estimators": 200,
         "nu": 0.01,
         "random_state": 42,
+        "strong_quantile": 0.0002,
     }
 
 
@@ -271,8 +272,18 @@ def test_ingestion_overrides():
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("CORRELATION_WINDOW_SECONDS", "0"), ("CORRELATION_MIN_LAYERS", "4")],
+    [
+        ("CORRELATION_WINDOW_SECONDS", "0"),
+        ("CORRELATION_MIN_LAYERS", "4"),
+        ("CORRELATION_ALPHA", "0.9"),
+        ("CORRELATION_ALPHA", "sometimes"),
+        ("DETECTOR_STRONG_QUANTILE", "0.5"),
+    ],
 )
 def test_invalid_correlation_settings_rejected(name, value):
     with pytest.raises(ConfigError, match=name):
         load(DB_MOCK="true", **{name: value})
+
+
+def test_numeric_correlation_alpha():
+    assert load(DB_MOCK="true", CORRELATION_ALPHA="0.005").correlation["alpha"] == 0.005

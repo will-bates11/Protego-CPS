@@ -12,7 +12,7 @@ import pandas as pd
 import sklearn
 
 from protego_cps.layers import check_layer
-from protego_cps.processing.features import FEATURE_NAMES, build_pipeline
+from protego_cps.processing.features import FEATURE_NAMES, build_pipeline, calibrate
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +153,8 @@ class ModelMismatchError(Exception):
     """A verified model does not match the current layer or feature definition."""
 
 
-BUNDLE_FORMAT = 1
+# Format 2 added the calibration used by volume-aware correlation.
+BUNDLE_FORMAT = 2
 
 
 def model_path(model_dir, layer):
@@ -178,12 +179,14 @@ def train_layer(layer, records, detection, *, model_path, signing_key):
     logger.info("Training %s model on %d records", layer, len(records))
     pipeline = build_pipeline(layer, detection)
     pipeline.fit(records)
+    calibration = calibrate(layer, detection, records, pipeline)
     bundle = {
         "format": BUNDLE_FORMAT,
         "layer": layer,
         "feature_names": list(FEATURE_NAMES[layer]),
         "detection": dict(detection),
         "pipeline": pipeline,
+        "calibration": calibration,
         "trained_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
         "train_rows": int(len(records)),
         "train_first_id": int(records["id"].min()) if "id" in records else None,

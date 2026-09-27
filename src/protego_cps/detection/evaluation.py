@@ -14,7 +14,7 @@ import pandas as pd
 from protego_cps import synthetic
 from protego_cps.detection.correlation import correlate
 from protego_cps.layers import LAYERS
-from protego_cps.processing.features import build_pipeline, score_records
+from protego_cps.processing.features import build_pipeline, calibrate, score_records
 
 
 def _metrics(truth, predicted):
@@ -61,10 +61,11 @@ def evaluate(
     window_seconds = correlation["window_seconds"]
     start = datetime(2026, 1, 1)
 
-    pipelines = {}
+    pipelines, calibration = {}, {}
     for layer in LAYERS:
         train = pd.DataFrame(synthetic.normal_records(layer, train_rows, rng))
         pipelines[layer] = build_pipeline(layer, detection).fit(train)
+        calibration[layer] = calibrate(layer, detection, train, pipelines[layer])
 
     records, incidents = synthetic.labelled_timeline(
         windows, records_per_window, window_seconds, single_rate, coordinated_rate, rng, start
@@ -79,7 +80,13 @@ def evaluate(
         scored[layer] = result
         report["layers"][layer] = _metrics(frame["label"], result["is_anomaly"])
 
-    findings = correlate(scored, window_seconds, correlation["min_layers"])
+    findings = correlate(
+        scored,
+        window_seconds,
+        correlation["min_layers"],
+        calibration=calibration,
+        alpha=correlation["alpha"],
+    )
     window_starts = [start + pd.Timedelta(seconds=w * window_seconds) for w in range(windows)]
     coordinated = {
         pd.Timestamp(i["window_start"]) for i in incidents if i["kind"] == synthetic.COORDINATED

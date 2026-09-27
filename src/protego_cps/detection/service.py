@@ -6,14 +6,16 @@ anomalies across layers and stores the findings. Detection never scores the
 records a model was trained on: the per-layer watermark starts after the
 model's last training record id.
 
-Correlation windows can span cycles, so anomalous records wait in a buffer
-until their window has closed (window end plus a grace period of one window,
-by wall-clock time) and are only then turned into findings. Anomalies that
-arrive after their window was emitted form a separate finding for that window.
+Correlation windows can span cycles, so anomalous records and per-window
+record counts wait in a buffer until their window has closed (window end plus
+a grace period of one window, by wall-clock time) and are only then
+correlated. Records that arrive after their window was closed are correlated
+on their own as a separate finding for that window.
 """
 
 import logging
 import os
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
@@ -25,11 +27,15 @@ from protego_cps.detection.anomaly_detection import (
     manifest_path,
     model_path,
 )
-from protego_cps.detection.correlation import correlate
+from protego_cps.detection.correlation import correlate, window_starts, window_totals
 from protego_cps.layers import LAYERS
 from protego_cps.processing.features import score_records
 
 logger = logging.getLogger(__name__)
+
+# Above this many records per layer in one window, the strong-anomaly rule
+# adds noticeable correlated false alarms; see DEPLOYMENT.md.
+BUSY_WINDOW_RECORDS = 120
 
 
 def _utcnow():
@@ -51,13 +57,16 @@ class DetectionService:
         self.signing_key = signing_key
         self.window_seconds = correlation["window_seconds"]
         self.min_layers = correlation["min_layers"]
+        self.alpha = correlation.get("alpha", "auto")
         self.max_records = max_records
         self.clock = clock
         self.bundles = {}
         self._model_mtimes = {}
         self.watermarks = {layer: 0 for layer in LAYERS}
         self._pending = {layer: [] for layer in LAYERS}
+        self._totals = {layer: Counter() for layer in LAYERS}
         self._waiting_logged = False
+        self._busy_warned = False
 
     # Models
 
@@ -120,32 +129,60 @@ class DetectionService:
             self.watermarks[layer] = int(records["id"].max())
             more = more or len(records) >= self.max_records
             scored = score_records(self.bundles[layer]["pipeline"], records)
+            # Correlation needs every window's record count, not only its anomalies.
+            self._totals[layer].update(window_totals(scored, self.window_seconds))
+            busiest = max(self._totals[layer].values(), default=0)
+            if busiest > BUSY_WINDOW_RECORDS and not self._busy_warned:
+                logger.warning(
+                    "%s has %d records in one %ss correlation window; above about %d, "
+                    "correlated false alarms rise. Consider a shorter "
+                    "CORRELATION_WINDOW_SECONDS.",
+                    layer,
+                    busiest,
+                    self.window_seconds,
+                    BUSY_WINDOW_RECORDS,
+                )
+                self._busy_warned = True
             anomalies = scored[scored["is_anomaly"]]
             if not anomalies.empty:
                 self._pending[layer].append(anomalies)
         return more
 
     def _closed_findings(self, flush):
-        pending = {
-            layer: pd.concat(frames, ignore_index=True)
-            for layer, frames in self._pending.items()
-            if frames
-        }
-        if not pending:
-            return []
-        findings = correlate(pending, self.window_seconds, self.min_layers)
-        if flush:
-            closed = findings
-        else:
-            cutoff = self.clock() - timedelta(seconds=self.window_seconds)
-            closed = [f for f in findings if pd.Timestamp(f["window_end"]) <= cutoff]
-        closed_starts = {pd.Timestamp(f["window_start"]) for f in closed}
+        """Correlate and drop every buffered window that has closed (all of them if flush)."""
+        cutoff = None if flush else self.clock() - timedelta(seconds=self.window_seconds)
         window = pd.Timedelta(seconds=self.window_seconds)
-        for layer, frame in pending.items():
-            starts = pd.to_datetime(frame["timestamp"]).dt.floor(window)
-            remaining = frame[~starts.isin(closed_starts)]
+
+        def closed(start):
+            return cutoff is None or start + window <= cutoff
+
+        ready, totals = {}, {}
+        for layer in LAYERS:
+            closed_starts = [start for start in self._totals[layer] if closed(start)]
+            totals[layer] = {start: self._totals[layer].pop(start) for start in closed_starts}
+            frames = self._pending[layer]
+            if not frames:
+                continue
+            frame = pd.concat(frames, ignore_index=True)
+            is_closed = window_starts(frame["timestamp"], self.window_seconds).map(closed)
+            ready[layer] = frame[is_closed.values]
+            remaining = frame[~is_closed.values]
             self._pending[layer] = [remaining] if not remaining.empty else []
-        return closed
+        if not any(not frame.empty for frame in ready.values()):
+            return []
+        calibration = {
+            layer: bundle.get("calibration")
+            for layer, bundle in self.bundles.items()
+            if bundle.get("calibration")
+        }
+        return correlate(
+            ready,
+            self.window_seconds,
+            self.min_layers,
+            calibration=calibration,
+            alpha=self.alpha,
+            totals=totals,
+        )
 
     def _emit(self, findings):
         if not findings:

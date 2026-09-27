@@ -1,22 +1,38 @@
 """
 Cross-layer correlation of anomalies by event time.
 
-Anomalous records from each layer are grouped into fixed (tumbling) time
-windows of CORRELATION_WINDOW_SECONDS, aligned to the Unix epoch. Every
-window containing at least one anomaly becomes a finding; windows where at
-least CORRELATION_MIN_LAYERS layers are anomalous are marked correlated.
+Records from each layer are grouped into fixed (tumbling) time windows of
+CORRELATION_WINDOW_SECONDS, aligned to the Unix epoch. Within a window a
+layer is significant when either:
 
-Single-layer findings are kept at low severity rather than dropped, since a
-spoofed sensor or a quiet network intrusion may only show in one layer.
+- its number of anomalous records is unlikely under the layer's false
+  positive rate p (measured on held-out training data) given how many
+  records the window holds: the binomial probability of that many or more
+  false positives is at most alpha. With the default alpha of "auto"
+  (alpha = p) the count must be at least as surprising as a single false
+  positive, so one anomalous record in a sparse window is significant while
+  a busy window of 60 records needs about four; or
+- one of its records scores at or below the layer's strong-anomaly
+  threshold, so a single severe anomaly is not lost in a busy window.
+
+Every window with a significant layer becomes a finding; windows where at
+least CORRELATION_MIN_LAYERS layers are significant are marked correlated.
+Testing against the window's record count keeps the correlated false alarm
+rate low when readings are frequent, where a plain "any anomaly in the
+window" rule would fire on ordinary false positives.
+
+Single-layer findings are kept at low severity, since a spoofed sensor or a
+quiet network intrusion may only show in one layer.
 
 Because windows are fixed, related anomalies either side of a window
-boundary land in different windows. Choose a window comfortably larger
-than the expected spread between layers.
+boundary land in different windows. Choose a window comfortably larger than
+the expected spread between layers.
 """
 
 import logging
 
 import pandas as pd
+from scipy.stats import binom
 
 from protego_cps.layers import LAYERS
 
@@ -34,16 +50,71 @@ def _severity(layer_count):
     return "low"
 
 
-def correlate(scored, window_seconds=60, min_layers=2):
+def window_starts(timestamps, window_seconds):
+    """Floor timestamps to their window start."""
+    return pd.to_datetime(timestamps).dt.floor(pd.Timedelta(seconds=window_seconds))
+
+
+def window_totals(frame, window_seconds):
+    """Count a layer's records per window start."""
+    if frame is None or frame.empty:
+        return {}
+    counts = window_starts(frame["timestamp"], window_seconds).value_counts()
+    return {pd.Timestamp(k): int(v) for k, v in counts.items()}
+
+
+def _layer_window(group, total, calibration, alpha):
+    count = int(len(group))
+    min_score = float(group["score"].min())
+    total = max(int(total), count)
+    if calibration is None:
+        # Without calibration every anomaly is significant.
+        p_value, strong, significant = None, False, True
+    else:
+        fp_rate = calibration["fp_rate"]
+        level = fp_rate if alpha == "auto" else alpha
+        # Probability of at least `count` false positives among `total` records.
+        p_value = float(binom.sf(count - 1, total, fp_rate))
+        strong = min_score <= calibration["strong_threshold"]
+        # Small tolerance: with one record the tail probability equals fp_rate exactly.
+        significant = strong or p_value <= level * (1 + 1e-9)
+    ids = group["id"].astype(int).tolist() if "id" in group else []
+    return significant, {
+        "count": count,
+        "records": total,
+        "min_score": min_score,
+        "p_value": p_value,
+        "strong": bool(strong),
+        "record_ids": ids[:MAX_RECORD_IDS],
+    }
+
+
+def correlate(
+    scored,
+    window_seconds=60,
+    min_layers=2,
+    calibration=None,
+    alpha="auto",
+    totals=None,
+):
     """
     Correlate anomalies across layers by time window.
     :param scored: Mapping of layer to a DataFrame with "timestamp", "score" and
         "is_anomaly" (and optionally "id"), as returned by score_records.
     :param window_seconds: Window length in seconds.
-    :param min_layers: Layers that must be anomalous in a window to mark it correlated.
+    :param min_layers: Significant layers needed to mark a window correlated.
+    :param calibration: Optional mapping of layer to {"fp_rate", "strong_threshold"}
+        from the layer's model. A layer without calibration treats any anomaly
+        as significant.
+    :param alpha: Significance level for the per-layer window test, or "auto"
+        to use each layer's false positive rate.
+    :param totals: Optional mapping of layer to {window start: record count}.
+        When omitted the counts are taken from `scored`, which must then hold
+        every record, not only anomalies.
     :return: List of findings ordered by window start. Each finding has
         window_start and window_end (ISO strings), layers, layer_count,
-        correlated, severity, and per_layer {layer: {count, min_score, record_ids}}.
+        correlated, severity, and per_layer {layer: {count, records, min_score,
+        p_value, strong, record_ids}} for the significant layers.
     """
     if window_seconds <= 0:
         raise ValueError("window_seconds must be positive")
@@ -52,23 +123,27 @@ def correlate(scored, window_seconds=60, min_layers=2):
     unknown = set(scored) - set(LAYERS)
     if unknown:
         raise ValueError(f"Unknown layer: {', '.join(sorted(unknown))}")
+    calibration = calibration or {}
 
     window = pd.Timedelta(seconds=window_seconds)
     windows = {}
     for layer, frame in scored.items():
         if frame is None or frame.empty:
             continue
+        layer_totals = (
+            totals.get(layer, {}) if totals is not None else window_totals(frame, window_seconds)
+        )
         anomalies = frame[frame["is_anomaly"].astype(bool)]
         if anomalies.empty:
             continue
-        starts = pd.to_datetime(anomalies["timestamp"]).dt.floor(window)
+        starts = window_starts(anomalies["timestamp"], window_seconds)
         for start, group in anomalies.groupby(starts.values):
-            ids = group["id"].astype(int).tolist() if "id" in group else []
-            windows.setdefault(pd.Timestamp(start), {})[layer] = {
-                "count": int(len(group)),
-                "min_score": float(group["score"].min()),
-                "record_ids": ids[:MAX_RECORD_IDS],
-            }
+            start = pd.Timestamp(start)
+            significant, stats = _layer_window(
+                group, layer_totals.get(start, 0), calibration.get(layer), alpha
+            )
+            if significant:
+                windows.setdefault(start, {})[layer] = stats
 
     findings = []
     for start in sorted(windows):
@@ -86,5 +161,5 @@ def correlate(scored, window_seconds=60, min_layers=2):
             }
         )
     correlated = sum(f["correlated"] for f in findings)
-    logger.info("Correlation: %d windows with anomalies, %d correlated", len(findings), correlated)
+    logger.info("Correlation: %d windows with findings, %d correlated", len(findings), correlated)
     return findings
