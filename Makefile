@@ -3,9 +3,9 @@
 
 PYTHON ?= python
 
-.PHONY: check ci format-check lint test integration audit docker lock lock-upgrade lock-check format
+.PHONY: check ci format-check lint typecheck test integration audit docker lock lock-upgrade lock-check format
 
-check: format-check lint test audit
+check: format-check lint typecheck test audit
 
 # Everything CI runs for the current interpreter, including the image build.
 ci: check integration lock-check docker
@@ -15,6 +15,9 @@ format-check:
 
 lint:
 	$(PYTHON) -m ruff check .
+
+typecheck:
+	$(PYTHON) -m mypy
 
 test:
 	$(PYTHON) -m pytest --cov --cov-report=term

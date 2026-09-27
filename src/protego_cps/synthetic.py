@@ -7,6 +7,8 @@ sensors track one process value; application metrics move together), and
 each scenario breaks that structure in a recognisable way.
 """
 
+from typing import Any
+
 import numpy as np
 
 from protego_cps.layers import LAYERS
@@ -21,7 +23,7 @@ SCENARIOS = {
 COORDINATED = "coordinated_attack"
 
 
-def normal_record(layer, rng):
+def normal_record(layer: str, rng: np.random.Generator) -> dict[str, float]:
     """One record of normal behaviour for a layer."""
     if layer == "sensor":
         process = rng.normal(50.0, 1.5)
@@ -35,7 +37,7 @@ def normal_record(layer, rng):
     raise ValueError(f"Unknown layer: {layer}")
 
 
-def anomalous_record(layer, scenario, rng):
+def anomalous_record(layer: str, scenario: str, rng: np.random.Generator) -> dict[str, float]:
     """One record for a layer under an anomaly scenario."""
     if scenario != COORDINATED and scenario not in SCENARIOS.get(layer, ()):
         raise ValueError(f"Unknown scenario for {layer}: {scenario}")
@@ -65,7 +67,7 @@ def _coordinated_part(layer):
     ]
 
 
-def normal_records(layer, n, rng):
+def normal_records(layer: str, n: int, rng: np.random.Generator) -> list[dict[str, float]]:
     return [normal_record(layer, rng) for _ in range(n)]
 
 
@@ -93,8 +95,8 @@ def labelled_timeline(
     """
     import datetime as dt
 
-    records = {layer: [] for layer in LAYERS}
-    incidents = []
+    records: dict[str, list[dict]] = {layer: [] for layer in LAYERS}
+    incidents: list[dict] = []
     step = dt.timedelta(seconds=window_seconds / (records_per_window + 1))
     for w in range(windows):
         window_start = start + dt.timedelta(seconds=w * window_seconds)
@@ -115,11 +117,12 @@ def labelled_timeline(
         for layer in LAYERS:
             anomalous_slot = rng.integers(0, records_per_window) if layer in affected else None
             for slot in range(records_per_window):
+                record: dict[str, Any]
                 if slot == anomalous_slot:
-                    record = anomalous_record(layer, affected[layer], rng)
+                    record = dict(anomalous_record(layer, affected[layer], rng))
                     record.update(label=1, scenario=affected[layer])
                 else:
-                    record = normal_record(layer, rng)
+                    record = dict(normal_record(layer, rng))
                     record.update(label=0, scenario="normal")
                 record["timestamp"] = window_start + step * (slot + 1)
                 records[layer].append(record)

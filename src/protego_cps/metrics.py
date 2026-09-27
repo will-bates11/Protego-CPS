@@ -10,7 +10,7 @@ number of series stays small.
 import threading
 
 _lock = threading.Lock()
-_metrics = {}
+_metrics: dict[str, "_Metric"] = {}
 
 
 def _escape(value):
@@ -19,7 +19,7 @@ def _escape(value):
 
 
 class _Metric:
-    kind = None
+    kind = ""
 
     def __init__(self, name, help_text, labels=()):
         self.name = name

@@ -17,6 +17,7 @@ import logging
 import os
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pandas as pd
 
@@ -64,14 +65,17 @@ class DetectionService:
         self.bundles = {}
         self._model_mtimes = {}
         self.watermarks = {layer: 0 for layer in LAYERS}
-        self._pending = {layer: [] for layer in LAYERS}
-        self._totals = {layer: Counter() for layer in LAYERS}
+        self._pending: dict[str, list[pd.DataFrame]] = {layer: [] for layer in LAYERS}
+        # Record counts per (source_id, window start), for windows not yet closed.
+        self._totals: dict[str, Counter[tuple[str, pd.Timestamp]]] = {
+            layer: Counter() for layer in LAYERS
+        }
         self._waiting_logged = False
         self._busy_warned = False
 
     # Models
 
-    def load_models(self):
+    def load_models(self) -> bool:
         """
         Load any model whose manifest changed since it was last loaded.
 
@@ -175,9 +179,10 @@ class DetectionService:
             if not frames:
                 continue
             frame = pd.concat(frames, ignore_index=True)
-            is_closed = window_starts(frame["timestamp"], self.window_seconds).map(closed)
-            ready[layer] = frame[is_closed.values]
-            remaining = frame[~is_closed.values]
+            starts = window_starts(frame["timestamp"], self.window_seconds)
+            is_closed = starts.map(closed).to_numpy(dtype=bool)
+            ready[layer] = frame[is_closed]
+            remaining = frame[~is_closed]
             self._pending[layer] = [remaining] if not remaining.empty else []
         if not any(not frame.empty for frame in ready.values()):
             return []
@@ -220,7 +225,7 @@ class DetectionService:
             )
         return findings
 
-    def run_cycle(self):
+    def run_cycle(self) -> tuple[list[dict[str, Any]], bool]:
         """
         Run one detection cycle: score new records and emit findings for closed windows.
         :return: (findings stored this cycle, whether more records are waiting).
@@ -230,7 +235,7 @@ class DetectionService:
         more = self._score_new_records()
         return self._emit(self._closed_findings(flush=False)), more
 
-    def run_until_caught_up(self, flush=False):
+    def run_until_caught_up(self, flush: bool = False) -> list[dict[str, Any]]:
         """
         Run cycles until no layer has more waiting records.
         :param flush: Afterwards, also emit findings for windows that are still open

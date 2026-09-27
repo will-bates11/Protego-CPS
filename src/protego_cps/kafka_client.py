@@ -3,6 +3,7 @@ Kafka client construction shared by the consumers and the test data producer.
 """
 
 import json
+from typing import Any
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.helpers import create_ssl_context
@@ -10,7 +11,7 @@ from aiokafka.helpers import create_ssl_context
 from protego_cps.config.settings import KAFKA
 
 
-def connection_options(kafka=None):
+def connection_options(kafka: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     Build the connection and security arguments common to consumers and producers.
     :param kafka: Kafka settings dict; defaults to the process configuration.
@@ -36,7 +37,7 @@ def connection_options(kafka=None):
     return options
 
 
-def create_consumer(topic, kafka=None):
+def create_consumer(topic: str, kafka: dict[str, Any] | None = None) -> AIOKafkaConsumer:
     """
     Create a consumer for one topic in the configured consumer group.
 
@@ -53,7 +54,7 @@ def create_consumer(topic, kafka=None):
     )
 
 
-def create_producer(kafka=None):
+def create_producer(kafka: dict[str, Any] | None = None) -> AIOKafkaProducer:
     """Create a producer that serializes values as JSON."""
     return AIOKafkaProducer(
         value_serializer=lambda value: json.dumps(value).encode("utf-8"),

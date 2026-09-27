@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from typing import Any
 
 import numpy as np
 from aiokafka.errors import KafkaError
@@ -39,13 +40,14 @@ def build_round(rng, anomaly_rate, source_id=None):
             options = synthetic.SCENARIOS[layer]
             affected = {layer: options[rng.integers(0, len(options))]}
 
-    messages = {}
+    messages: dict[str, dict[str, Any]] = {}
     for layer in LAYERS:
+        payload: dict[str, Any]
         if layer in affected:
-            payload = synthetic.anomalous_record(layer, affected[layer], rng)
+            payload = dict(synthetic.anomalous_record(layer, affected[layer], rng))
             payload["scenario"] = affected[layer]
         else:
-            payload = synthetic.normal_record(layer, rng)
+            payload = dict(synthetic.normal_record(layer, rng))
             payload["scenario"] = "normal"
         messages[layer] = {k: float(v) if k != "scenario" else v for k, v in payload.items()}
         if source_id is not None:
@@ -62,7 +64,7 @@ async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None,
         layer for each of the sources "device-1" to "device-N".
     """
     rng = np.random.default_rng(seed)
-    source_ids = [f"device-{i}" for i in range(1, sources + 1)] or [None]
+    source_ids: list[str | None] = [f"device-{i}" for i in range(1, sources + 1)] or [None]
     producer = create_producer()
     try:
         await producer.start()

@@ -18,6 +18,7 @@ import math
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from protego_cps import metrics
 from protego_cps.config.settings import INGESTION, KAFKA
@@ -50,7 +51,7 @@ def _reject_constant(name):
     raise MessageRejected("non_finite_value")
 
 
-def parse_message(layer, raw, max_bytes):
+def parse_message(layer: str, raw: bytes | None, max_bytes: int) -> dict[str, float | str]:
     """
     Decode and validate one Kafka message value.
     :param layer: "sensor", "network" or "application".
@@ -75,7 +76,7 @@ def parse_message(layer, raw, max_bytes):
     if not isinstance(payload, dict):
         raise MessageRejected("not_an_object")
 
-    values = {}
+    values: dict[str, float | str] = {}
     for name in FIELDS[layer]:
         if name not in payload:
             raise MessageRejected("missing_field")
@@ -99,7 +100,7 @@ def parse_message(layer, raw, max_bytes):
     return values
 
 
-def event_time(message, now=None):
+def event_time(message: Any, now: datetime | None = None) -> datetime:
     """
     Return the message's event time as a naive UTC datetime.
 
@@ -119,7 +120,7 @@ def event_time(message, now=None):
     return stamp
 
 
-def handle_message(layer, message, max_bytes):
+def handle_message(layer: str, message: Any, max_bytes: int) -> dict[str, Any] | None:
     """
     Validate one consumed message.
     :return: Record dict (fields plus "timestamp") to store, or None if rejected.
@@ -138,8 +139,9 @@ def handle_message(layer, message, max_bytes):
             reason,
         )
         return None
-    values["timestamp"] = event_time(message)
-    return values
+    record: dict[str, Any] = dict(values)
+    record["timestamp"] = event_time(message)
+    return record
 
 
 async def consume_layer(layer, consumer_factory=None, storage=None):

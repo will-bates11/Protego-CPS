@@ -6,6 +6,7 @@ import logging
 import os
 import tempfile
 from datetime import UTC, datetime
+from typing import Any
 
 import joblib
 import pandas as pd
@@ -33,7 +34,7 @@ class ModelIntegrityError(Exception):
     """A model file failed integrity verification or cannot be verified."""
 
 
-def manifest_path(model_path):
+def manifest_path(model_path: str) -> str:
     return model_path + MANIFEST_SUFFIX
 
 
@@ -64,7 +65,7 @@ def _atomic_write(path, data):
         raise
 
 
-def save_model(model, model_path, *, signing_key):
+def save_model(model: Any, model_path: str, *, signing_key: bytes | None) -> None:
     """
     Serialize a model and write it with a signed manifest.
     :param model: Fitted estimator.
@@ -95,7 +96,7 @@ def save_model(model, model_path, *, signing_key):
     logger.info("Model saved to %s", model_path)
 
 
-def load_model(model_path, *, signing_key):
+def load_model(model_path: str, *, signing_key: bytes | None) -> Any:
     """
     Load a model after verifying its manifest HMAC.
     :param model_path: Path to the saved model.
@@ -157,7 +158,7 @@ class ModelMismatchError(Exception):
 BUNDLE_FORMAT = 2
 
 
-def model_path(model_dir, layer):
+def model_path(model_dir: str, layer: str) -> str:
     return os.path.join(model_dir, f"{layer}_model.pkl")
 
 
@@ -165,7 +166,14 @@ def _iso(value):
     return None if value is None or pd.isna(value) else pd.Timestamp(value).isoformat()
 
 
-def train_layer(layer, records, detection, *, model_path, signing_key):
+def train_layer(
+    layer: str,
+    records: pd.DataFrame,
+    detection: dict[str, Any],
+    *,
+    model_path: str,
+    signing_key: bytes | None,
+) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
     :param records: Stored records for the layer (id, timestamp and fields).
@@ -199,7 +207,7 @@ def train_layer(layer, records, detection, *, model_path, signing_key):
     return bundle
 
 
-def load_layer_model(layer, model_path, *, signing_key):
+def load_layer_model(layer: str, model_path: str, *, signing_key: bytes | None) -> dict[str, Any]:
     """
     Load and check a layer's bundle.
     :raises ModelIntegrityError: If verification fails (see load_model).

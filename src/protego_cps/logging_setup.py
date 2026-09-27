@@ -14,7 +14,7 @@ MAX_LOG_BYTES = 10 * 1024 * 1024
 LOG_BACKUP_COUNT = 5
 
 
-def configure_logging(level="INFO", log_file=None):
+def configure_logging(level: str = "INFO", log_file: str | None = None) -> None:
     """
     Configure the root logger with a stderr handler and, when log_file is set,
     a rotating file handler. The log file's parent directory is created if needed.
@@ -30,7 +30,7 @@ def configure_logging(level="INFO", log_file=None):
         )
 
     formatter = logging.Formatter(LOG_FORMAT)
-    handlers = []
+    handlers: list[logging.Handler] = []
 
     stream_handler = logging.StreamHandler(sys.stderr)
     stream_handler.setFormatter(formatter)

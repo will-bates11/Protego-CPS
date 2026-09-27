@@ -34,6 +34,8 @@ the expected spread between layers.
 """
 
 import logging
+from collections.abc import Mapping
+from typing import Any
 
 import pandas as pd
 from scipy.stats import binom
@@ -54,7 +56,7 @@ def _severity(layer_count):
     return "low"
 
 
-def window_starts(timestamps, window_seconds):
+def window_starts(timestamps: pd.Series, window_seconds: float) -> pd.Series:
     """Floor timestamps to their window start."""
     return pd.to_datetime(timestamps).dt.floor(pd.Timedelta(seconds=window_seconds))
 
@@ -65,15 +67,20 @@ def _sources(frame):
     return pd.Series(DEFAULT_SOURCE_ID, index=frame.index)
 
 
-def window_totals(frame, window_seconds):
+def window_totals(
+    frame: pd.DataFrame | None, window_seconds: float
+) -> dict[tuple[str, pd.Timestamp], int]:
     """Count a layer's records per (source_id, window start)."""
     if frame is None or frame.empty:
         return {}
     keys = pd.DataFrame(
         {"source": _sources(frame), "start": window_starts(frame["timestamp"], window_seconds)}
     )
-    counts = keys.groupby(["source", "start"]).size()
-    return {(source, pd.Timestamp(start)): int(n) for (source, start), n in counts.items()}
+    counts = keys.groupby(["source", "start"]).size().reset_index(name="n")
+    return {
+        (str(source), pd.Timestamp(start)): int(n)
+        for source, start, n in zip(counts["source"], counts["start"], counts["n"], strict=True)
+    }
 
 
 def _layer_window(group, total, calibration, alpha):
@@ -103,13 +110,13 @@ def _layer_window(group, total, calibration, alpha):
 
 
 def correlate(
-    scored,
-    window_seconds=60,
-    min_layers=2,
-    calibration=None,
-    alpha="auto",
-    totals=None,
-):
+    scored: Mapping[str, pd.DataFrame | None],
+    window_seconds: float = 60,
+    min_layers: int = 2,
+    calibration: Mapping[str, Mapping[str, float]] | None = None,
+    alpha: float | str = "auto",
+    totals: Mapping[str, Mapping[tuple[str, pd.Timestamp], int]] | None = None,
+) -> list[dict[str, Any]]:
     """
     Correlate anomalies across layers by time window.
     :param scored: Mapping of layer to a DataFrame with "timestamp", "score" and
@@ -139,7 +146,7 @@ def correlate(
     calibration = calibration or {}
 
     window = pd.Timedelta(seconds=window_seconds)
-    windows = {}
+    windows: dict[tuple[pd.Timestamp, str], dict[str, dict]] = {}
     for layer, frame in scored.items():
         if frame is None or frame.empty:
             continue
@@ -153,8 +160,9 @@ def correlate(
             _sources(anomalies).values,
             window_starts(anomalies["timestamp"], window_seconds).values,
         ]
-        for (source, start), group in anomalies.groupby(keys):
-            start = pd.Timestamp(start)
+        for key, group in anomalies.groupby(keys):
+            raw_source, raw_start = key
+            source, start = str(raw_source), pd.Timestamp(str(raw_start))
             significant, stats = _layer_window(
                 group, layer_totals.get((source, start), 0), calibration.get(layer), alpha
             )

@@ -9,7 +9,9 @@ long-running process cannot grow without bound.
 import itertools
 import threading
 from collections import deque
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
+from typing import Any
 
 import pandas as pd
 
@@ -25,11 +27,13 @@ class MockStorage:
         self.max_rows = max_rows
         self._lock = threading.Lock()
         self._ids = {layer: itertools.count(1) for layer in FIELDS}
-        self._rows = {layer: deque(maxlen=max_rows) for layer in FIELDS}
+        self._rows: dict[str, deque[dict[str, Any]]] = {
+            layer: deque(maxlen=max_rows) for layer in FIELDS
+        }
         self._anomaly_ids = itertools.count(1)
-        self.anomalies = deque(maxlen=max_rows)
+        self.anomalies: deque[dict[str, Any]] = deque(maxlen=max_rows)
 
-    def insert_records(self, layer, records):
+    def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> None:
         """
         Store validated records for a layer.
         :param records: Dicts with the layer's fields and optional naive UTC
@@ -47,7 +51,14 @@ class MockStorage:
                     row[name] = float(record[name])
                 self._rows[layer].append(row)
 
-    def fetch_records(self, layer, since=None, until=None, after_id=None, limit=None):
+    def fetch_records(
+        self,
+        layer: str,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        after_id: int | None = None,
+        limit: int | None = None,
+    ) -> pd.DataFrame:
         """
         Return a layer's records ordered by id.
         :param since: Include records with timestamp >= since.
@@ -68,7 +79,7 @@ class MockStorage:
             rows = rows[:limit]
         return pd.DataFrame(rows, columns=["id", "timestamp", "source_id", *FIELDS[layer]])
 
-    def insert_anomalies(self, anomalies):
+    def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None:
         """
         Store detection results.
         :param anomalies: Dicts with "layer" and "details" (JSON-serializable).
@@ -84,7 +95,7 @@ class MockStorage:
                     }
                 )
 
-    def delete_before(self, cutoff):
+    def delete_before(self, cutoff: datetime) -> int:
         """
         Delete records and anomalies older than cutoff (naive UTC).
         :return: Number of rows deleted.
@@ -100,20 +111,20 @@ class MockStorage:
             self.anomalies = deque(kept, maxlen=self.max_rows)
         return deleted
 
-    def migrate(self):
+    def migrate(self) -> list[str]:
         """Nothing to migrate in memory. :return: Empty list of applied migrations."""
         return []
 
-    def count(self, layer):
+    def count(self, layer: str) -> int:
         check_layer(layer)
         with self._lock:
             return len(self._rows[layer])
 
-    def clear(self):
+    def clear(self) -> None:
         with self._lock:
             for rows in self._rows.values():
                 rows.clear()
             self.anomalies.clear()
 
-    def close(self):
+    def close(self) -> None:
         pass
