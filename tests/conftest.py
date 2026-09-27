@@ -10,8 +10,16 @@ os.environ["DB_MOCK"] = "true"
 os.environ["MODEL_SIGNING_KEY"] = "test-signing-key-0123456789abcdef"
 os.environ["LOG_FILE"] = ""
 
+from protego_cps import metrics  # noqa: E402
 from protego_cps.storage import set_storage  # noqa: E402
 from protego_cps.storage.mock_database import MockStorage  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def reset_metrics():
+    metrics.reset()
+    yield
+    metrics.reset()
 
 
 @pytest.fixture(autouse=True)

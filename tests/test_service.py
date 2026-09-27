@@ -224,3 +224,29 @@ def test_findings_are_per_source(service, storage, tmp_path, clock):
     assert by_source["plc-2"]["layers"] == ["network"]
     assert by_source["plc-2"]["correlated"] is False
     assert {a["anomaly_details"]["source_id"] for a in storage.anomalies} == {"plc-1", "plc-2"}
+
+
+def test_findings_record_model_versions_and_metrics(service, storage, tmp_path, clock):
+    from protego_cps import metrics
+
+    seed_and_train(storage, str(tmp_path))
+    for layer in LAYERS:
+        insert(storage, layer, T0 + timedelta(minutes=10, seconds=5), anomalous=True)
+    clock.now = T0 + timedelta(minutes=13)
+    findings, _ = service.run_cycle()
+    finding = findings[0]
+    assert finding["detected_at"] == clock.now.isoformat()
+    assert set(finding["model_versions"]) == set(finding["layers"])
+    assert metrics.MODEL_LOADED.value(layer="sensor") == 1
+    assert metrics.MODEL_TRAINED.value(layer="sensor") > 0
+    assert metrics.RECORDS_SCORED.value(layer="sensor") == 1
+    assert metrics.FINDINGS.value(severity="high", correlated="true") == 1
+
+
+def test_rejected_model_is_counted(storage, tmp_path, clock):
+    from protego_cps import metrics
+
+    seed_and_train(storage, str(tmp_path))
+    other = DetectionService(storage, str(tmp_path), b"x" * 32, CORRELATION, clock=clock)
+    other.load_models()
+    assert metrics.MODEL_REJECTED.value(layer="sensor") == 1

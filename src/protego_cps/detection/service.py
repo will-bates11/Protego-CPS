@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 
+from protego_cps import metrics
 from protego_cps.detection.anomaly_detection import (
     ModelIntegrityError,
     ModelMismatchError,
@@ -92,8 +93,15 @@ class DetectionService:
                 bundle = load_layer_model(layer, path, signing_key=self.signing_key)
             except (FileNotFoundError, ModelIntegrityError, ModelMismatchError) as e:
                 logger.error("Not using %s model: %s", layer, e)
+                metrics.MODEL_REJECTED.inc(layer=layer)
                 continue
             self.bundles[layer] = bundle
+            metrics.MODEL_LOADED.set(1, layer=layer)
+            trained_at = bundle.get("trained_at")
+            if trained_at:
+                metrics.MODEL_TRAINED.set(
+                    pd.Timestamp(trained_at).tz_localize("UTC").timestamp(), layer=layer
+                )
             # Never score records the model was trained on.
             trained_until = bundle.get("train_last_id") or 0
             self.watermarks[layer] = max(self.watermarks[layer], trained_until)
@@ -129,6 +137,8 @@ class DetectionService:
             self.watermarks[layer] = int(records["id"].max())
             more = more or len(records) >= self.max_records
             scored = score_records(self.bundles[layer]["pipeline"], records)
+            metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
+            metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
             # Correlation needs every window's record count, not only its anomalies.
             self._totals[layer].update(window_totals(scored, self.window_seconds))
             busiest = max(self._totals[layer].values(), default=0)
@@ -188,10 +198,19 @@ class DetectionService:
     def _emit(self, findings):
         if not findings:
             return findings
+        detected_at = self.clock().isoformat()
+        for f in findings:
+            f["detected_at"] = detected_at
+            f["model_versions"] = {
+                layer: self.bundles[layer].get("trained_at")
+                for layer in f["layers"]
+                if layer in self.bundles
+            }
         self.storage.insert_anomalies(
             [{"layer": ",".join(f["layers"]), "details": f} for f in findings]
         )
         for f in findings:
+            metrics.FINDINGS.inc(severity=f["severity"], correlated=str(f["correlated"]).lower())
             log = logger.warning if f["correlated"] else logger.info
             log(
                 "%s finding in window %s: layers=%s",

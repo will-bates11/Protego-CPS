@@ -15,8 +15,9 @@ from datetime import UTC, datetime, timedelta
 
 import numpy as np
 
-from protego_cps import synthetic
+from protego_cps import metrics, synthetic
 from protego_cps.config.settings import (
+    ALERTS,
     CORRELATION,
     DATABASE,
     DETECTION,
@@ -24,13 +25,16 @@ from protego_cps.config.settings import (
     MODEL_DIR,
     MODEL_SIGNING_KEY,
     SERVICE,
+    STATUS,
 )
+from protego_cps.detection.alerts import AlertPublisher
 from protego_cps.detection.anomaly_detection import model_path, train_layer
 from protego_cps.detection.evaluation import evaluate
 from protego_cps.detection.service import DetectionService
 from protego_cps.ingestion.consumer import consume_layer
 from protego_cps.layers import LAYERS
 from protego_cps.logging_setup import configure_logging
+from protego_cps.status_server import ServiceStatus, start_status_server
 from protego_cps.storage import get_storage
 
 logger = logging.getLogger(__name__)
@@ -136,8 +140,11 @@ def _service(storage):
     )
 
 
-async def detect_forever(storage, ingest=True, service=None):
-    """Run ingestion (optional) and periodic detection until cancelled or a task fails."""
+async def detect_forever(storage, ingest=True, service=None, publisher=None):
+    """
+    Run ingestion (optional) and periodic detection until cancelled or a task fails.
+    :param publisher: Optional started AlertPublisher for findings.
+    """
     service = service or _service(storage)
     interval = SERVICE["detect_interval_seconds"]
     retention_days = SERVICE["retention_days"]
@@ -146,7 +153,11 @@ async def detect_forever(storage, ingest=True, service=None):
     async def detection_loop():
         nonlocal last_prune
         while True:
-            _, more = await asyncio.to_thread(service.run_cycle)
+            findings, more = await asyncio.to_thread(service.run_cycle)
+            metrics.DETECTION_CYCLES.inc()
+            metrics.LAST_CYCLE.set(time.time())
+            if publisher is not None and findings:
+                await publisher.publish(findings)
             if retention_days and (last_prune is None or time.monotonic() - last_prune >= 3600):
                 await asyncio.to_thread(prune, storage, retention_days)
                 last_prune = time.monotonic()
@@ -166,9 +177,17 @@ async def _run_detect(ingest):
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, task.cancel)
     logger.info("Starting detection service (ingest=%s)", ingest)
+    server = None
+    publisher = None
     try:
+        if STATUS["port"]:
+            status = ServiceStatus(SERVICE["detect_interval_seconds"], ingest)
+            server = start_status_server(status, STATUS["bind"], STATUS["port"])
         storage = await asyncio.to_thread(_prepare_storage)
-        await detect_forever(storage, ingest=ingest)
+        if ALERTS["topic"]:
+            publisher = AlertPublisher(ALERTS["topic"], ALERTS["min_severity"])
+            await publisher.start()
+        await detect_forever(storage, ingest=ingest, publisher=publisher)
     except asyncio.CancelledError:
         logger.info("Detection service stopped")
         return EXIT_OK
@@ -178,6 +197,15 @@ async def _run_detect(ingest):
         for error in group.exceptions:
             logger.error("Detection service failed: %s: %s", type(error).__name__, error)
         return EXIT_FAILURE
+    except OSError as e:
+        logger.error("Detection service could not start: %s", e)
+        return EXIT_FAILURE
+    finally:
+        if publisher is not None:
+            await publisher.stop()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
     return EXIT_OK
 
 

@@ -59,8 +59,9 @@ select = ["E", "F", "W", "I", "B", "UP", "S"]
 # Synthetic data generation does not need cryptographic randomness.
 "src/protego_cps/cli/generate_test_data.py" = ["S311"]
 "src/protego_cps/cli/main.py" = ["S311"]
-# Tests use asserts, fake credentials, and run the CLI with sys.executable.
-"tests/**" = ["S101", "S105", "S106", "S603"]
+# Tests use asserts, fake credentials, run the CLI with sys.executable, and
+# call the local status server with urllib, including a wildcard bind setting.
+"tests/**" = ["S101", "S104", "S105", "S106", "S310", "S603"]
 
 [tool.coverage.run]
 source = ["protego_cps"]

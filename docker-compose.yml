@@ -92,8 +92,22 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       # Logs go to stderr; read them with docker compose logs.
       LOG_FILE: ""
+      ALERT_TOPIC: ${ALERT_TOPIC:-cps_alerts}
+      ALERT_MIN_SEVERITY: ${ALERT_MIN_SEVERITY:-medium}
+      RETENTION_DAYS: ${RETENTION_DAYS:-0}
+      # Status endpoints stay inside the container unless published.
+      STATUS_BIND: 127.0.0.1
+      STATUS_PORT: 8000
     volumes:
       - models:/app/models:ro
+    # Ready means: detection loop running, all models loaded, consumers up.
+    # Until the trainer has run this reports unhealthy, which is expected.
+    healthcheck:
+      test: ["CMD", "protego-cps-health", "--service"]
+      interval: 30s
+      timeout: 15s
+      start_period: 30s
+      retries: 3
     restart: unless-stopped
     deploy:
       resources:
@@ -112,6 +126,9 @@ services:
     environment: *app-environment
     volumes:
       - models:/app/models
+    # One-shot job; the image's service health check does not apply.
+    healthcheck:
+      disable: true
     restart: "no"
     deploy:
       resources:
@@ -124,6 +141,11 @@ services:
     # Three simulated devices; about one round in a hundred per device carries
     # a labelled anomaly.
     command: ["protego-cps-generate", "--anomaly-rate", "0.01", "--sources", "3"]
+    healthcheck:
+      test: ["CMD", "protego-cps-health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
     depends_on:
       kafka:
         condition: service_healthy

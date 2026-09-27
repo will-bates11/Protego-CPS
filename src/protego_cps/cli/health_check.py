@@ -1,98 +1,151 @@
 """
-Health check script for monitoring system status.
-Can be used by orchestration tools like Kubernetes or Docker Compose.
+Health checks for monitoring and container orchestration.
+
+By default checks the database, Kafka broker connectivity and the runtime
+directories. With --service it instead asks the running detection service
+(`protego-cps detect`) for its readiness through the status endpoint.
+Exit status 0 means healthy.
 """
 
+import argparse
+import asyncio
+import json
 import os
 import sys
+import urllib.error
+import urllib.request
 
-from protego_cps.config.settings import DATABASE, LOGGING, MODEL_DIR
+from protego_cps.config.settings import DATABASE, KAFKA, LOGGING, MODEL_DIR, STATUS
+
+TIMEOUT_SECONDS = 5
 
 
 def check_database():
-    """Check if database is accessible."""
+    """Check that the database accepts a connection. :return: (ok, detail)"""
+    if DATABASE["mock"]:
+        return True, "mock (in-memory; development only)"
     try:
-        if DATABASE.get("mock", False):
-            # Mock database is always available
-            return True
-        else:
-            import psycopg2
+        import psycopg2
 
-            conn = psycopg2.connect(
-                host=DATABASE["host"],
-                port=DATABASE["port"],
-                user=DATABASE["user"],
-                password=DATABASE["password"],
-                dbname=DATABASE["db_name"],
-                connect_timeout=5,
-            )
-            conn.close()
-            return True
+        conn = psycopg2.connect(
+            host=DATABASE["host"],
+            port=DATABASE["port"],
+            user=DATABASE["user"],
+            password=DATABASE["password"],
+            dbname=DATABASE["db_name"],
+            connect_timeout=TIMEOUT_SECONDS,
+        )
+        conn.close()
     except Exception as e:
-        print(f"Database check failed: {e}")
-        return False
+        return False, f"{type(e).__name__}: {str(e).strip().splitlines()[0]}"
+    return True, f"{DATABASE['host']}:{DATABASE['port']}"
 
 
-def check_models():
-    """Check if the configured model directory exists."""
-    return os.path.isdir(MODEL_DIR)
+async def _kafka_topics():
+    from aiokafka import AIOKafkaConsumer
 
+    from protego_cps.kafka_client import connection_options
 
-def check_logs():
-    """Check that the configured log file's directory exists and is writable."""
-    if not LOGGING["log_file"]:
-        # File logging is disabled; logs go to stderr only.
-        return True
-    logs_dir = os.path.dirname(LOGGING["log_file"]) or "."
-    if not os.path.isdir(logs_dir):
-        return False
-
-    # Try to create a test file
+    consumer = AIOKafkaConsumer(request_timeout_ms=TIMEOUT_SECONDS * 1000, **connection_options())
     try:
-        test_file = os.path.join(logs_dir, ".health_check")
-        with open(test_file, "w") as f:
-            f.write("test")
-        os.remove(test_file)
-        return True
-    except Exception as e:
-        print(f"Logs directory not writable: {e}")
-        return False
+        await consumer.start()
+        return await consumer.topics()
+    finally:
+        await consumer.stop()
 
 
 def check_kafka():
-    """Check that the Kafka client library is available.
-
-    This does not contact the broker yet; a real connectivity check is tracked in #18.
-    """
+    """Check that a broker answers a metadata request. :return: (ok, detail)"""
     try:
-        import aiokafka  # noqa: F401
-    except ImportError:
-        return False
-    return True
+        topics = asyncio.run(asyncio.wait_for(_kafka_topics(), TIMEOUT_SECONDS * 2))
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    missing = sorted(set(KAFKA["topics"].values()) - set(topics))
+    if missing:
+        # Topics may be created on first write; report without failing.
+        return True, f"connected; topics not created yet: {', '.join(missing)}"
+    return True, "connected"
 
 
-def health_check():
-    """Run all health checks."""
-    checks = {
-        "database": check_database(),
-        "models_dir": check_models(),
-        "logs_dir": check_logs(),
-        "kafka": check_kafka(),
-    }
+def check_models():
+    """Check that the model directory exists. :return: (ok, detail)"""
+    return os.path.isdir(MODEL_DIR), MODEL_DIR
 
-    all_passed = all(checks.values())
+
+def check_logs():
+    """Check that the log file's directory exists and is writable. :return: (ok, detail)"""
+    if not LOGGING["log_file"]:
+        return True, "file logging disabled (stderr only)"
+    logs_dir = os.path.dirname(LOGGING["log_file"]) or "."
+    if not os.path.isdir(logs_dir):
+        return False, f"{logs_dir} does not exist"
+    test_file = os.path.join(logs_dir, ".health_check")
+    try:
+        with open(test_file, "w") as f:
+            f.write("test")
+        os.remove(test_file)
+    except OSError as e:
+        return False, f"{logs_dir} not writable: {e.strerror}"
+    return True, logs_dir
+
+
+def check_service():
+    """Ask the running detection service for readiness. :return: (ok, detail)"""
+    if not STATUS["port"]:
+        return False, "STATUS_PORT is 0, so the service has no status endpoint"
+    # A wildcard bind address is reached through loopback from inside the container.
+    wildcard = STATUS["bind"] in ("0.0.0.0", "::", "")  # noqa: S104
+    host = "127.0.0.1" if wildcard else STATUS["bind"]
+    url = f"http://{host}:{STATUS['port']}/readyz"
+    try:
+        with urllib.request.urlopen(url, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
+            body = json.load(response)
+            return True, body.get("status", "ready")
+    except urllib.error.HTTPError as e:
+        try:
+            checks = json.load(e).get("checks", {})
+        except ValueError:
+            checks = {}
+        failing = [name for name, ok in checks.items() if not ok]
+        return False, f"not ready: {', '.join(failing) or e.code}"
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return False, f"unreachable: {e}"
+
+
+def health_check(skip_kafka=False, service=False):
+    """Run the checks and print the results. :return: True if all passed."""
+    if service:
+        checks = {"service": check_service()}
+    else:
+        checks = {
+            "database": check_database(),
+            "models_dir": check_models(),
+            "logs_dir": check_logs(),
+        }
+        if not skip_kafka:
+            checks["kafka"] = check_kafka()
 
     print("Health Check Results:")
-    for check_name, result in checks.items():
-        status = "✓ PASS" if result else "✗ FAIL"
-        print(f"  {check_name}: {status}")
-
-    return all_passed
+    for name, (ok, detail) in checks.items():
+        print(f"  {name}: {'PASS' if ok else 'FAIL'} ({detail})")
+    return all(ok for ok, _ in checks.values())
 
 
-def main():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(prog="protego-cps-health", description=__doc__.strip())
+    parser.add_argument("--skip-kafka", action="store_true", help="do not contact Kafka")
+    parser.add_argument(
+        "--service",
+        action="store_true",
+        help="check the running detection service's /readyz endpoint instead",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
     """Console entry point. Returns a process exit code."""
-    return 0 if health_check() else 1
+    args = parse_args(argv)
+    return 0 if health_check(skip_kafka=args.skip_kafka, service=args.service) else 1
 
 
 if __name__ == "__main__":

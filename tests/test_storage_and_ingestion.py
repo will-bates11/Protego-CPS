@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import pytest
 from aiokafka.errors import KafkaConnectionError
 
-from protego_cps import kafka_client
+from protego_cps import kafka_client, metrics
 from protego_cps.ingestion import (
     consumer,
     ingest_application_data,
@@ -171,9 +171,7 @@ def fake_consumer(monkeypatch):
     FakeConsumer.pending = []
     FakeConsumer.fail_start = None
     monkeypatch.setattr(kafka_client, "create_consumer", FakeConsumer)
-    consumer.rejected_messages.clear()
     yield FakeConsumer
-    consumer.rejected_messages.clear()
 
 
 def run_until_drained(coro):
@@ -256,7 +254,21 @@ def test_ingestion_survives_malformed_messages(fake_consumer, storage):
     ]
     run_until_drained(ingest_sensor_data.ingest_sensor_data())
     assert storage.count("sensor") == 1
-    assert sum(consumer.rejected_messages.values()) == 5
+    assert (
+        sum(
+            metrics.MESSAGES_REJECTED.value(layer="sensor", reason=reason)
+            for reason in (
+                "invalid_json",
+                "invalid_encoding",
+                "empty",
+                "not_an_object",
+                "missing_field",
+            )
+        )
+        == 5
+    )
+    assert metrics.MESSAGES_CONSUMED.value(layer="sensor") == 6
+    assert metrics.RECORDS_STORED.value(layer="sensor") == 1
     # Rejected messages are committed too, so they are not redelivered.
     assert fake_consumer.instances[-1].commits == 1
 
@@ -283,6 +295,24 @@ def test_consumer_stopped_when_start_fails(fake_consumer):
     with pytest.raises(KafkaConnectionError):
         asyncio.run(ingest_sensor_data.ingest_sensor_data())
     assert fake_consumer.instances[-1].stopped
+    assert metrics.CONSUMER_UP.value(layer="sensor") == 0
+
+
+def test_consumer_up_metric_while_running(fake_consumer):
+    seen = []
+
+    class WatchingConsumer(FakeConsumer):
+        async def getmany(self, timeout_ms, max_records):
+            seen.append(metrics.CONSUMER_UP.value(layer="sensor"))
+            return await super().getmany(timeout_ms, max_records)
+
+    kafka_client.create_consumer = WatchingConsumer
+    try:
+        run_until_drained(ingest_sensor_data.ingest_sensor_data())
+    finally:
+        kafka_client.create_consumer = FakeConsumer
+    assert seen == [1]
+    assert metrics.CONSUMER_UP.value(layer="sensor") == 0
 
 
 def test_consume_layer_rejects_unknown_layer():

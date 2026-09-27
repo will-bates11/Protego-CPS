@@ -1,0 +1,145 @@
+"""
+Minimal thread-safe metrics with Prometheus text exposition.
+
+Implemented here rather than with a client library to avoid a dependency for
+a handful of counters and gauges. Label values come only from fixed sets
+(layers, rejection reasons, severities), never from message content, so the
+number of series stays small.
+"""
+
+import threading
+
+_lock = threading.Lock()
+_metrics = {}
+
+
+def _escape(value):
+    # Prometheus label values escape backslash, newline and double quote.
+    return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+class _Metric:
+    kind = None
+
+    def __init__(self, name, help_text, labels=()):
+        self.name = name
+        self.help = help_text
+        self.labels = tuple(labels)
+        self._values = {}
+
+    def _key(self, labels):
+        if set(labels) != set(self.labels):
+            raise ValueError(f"{self.name} expects labels {self.labels}, got {sorted(labels)}")
+        return tuple(str(labels[name]) for name in self.labels)
+
+    def value(self, **labels):
+        with _lock:
+            return self._values.get(self._key(labels), 0)
+
+    def render(self):
+        lines = [f"# HELP {self.name} {self.help}", f"# TYPE {self.name} {self.kind}"]
+        with _lock:
+            items = sorted(self._values.items())
+        for key, value in items:
+            if self.labels:
+                pairs = ",".join(
+                    f'{name}="{_escape(v)}"' for name, v in zip(self.labels, key, strict=True)
+                )
+                lines.append(f"{self.name}{{{pairs}}} {value}")
+            else:
+                lines.append(f"{self.name} {value}")
+        return lines
+
+
+class Counter(_Metric):
+    kind = "counter"
+
+    def inc(self, amount=1, **labels):
+        if amount < 0:
+            raise ValueError("counters only increase")
+        key = self._key(labels)
+        with _lock:
+            self._values[key] = self._values.get(key, 0) + amount
+
+
+class Gauge(_Metric):
+    kind = "gauge"
+
+    def set(self, value, **labels):
+        key = self._key(labels)
+        with _lock:
+            self._values[key] = value
+
+
+def _register(metric):
+    with _lock:
+        _metrics[metric.name] = metric
+    return metric
+
+
+def counter(name, help_text, labels=()):
+    return _register(Counter(name, help_text, labels))
+
+
+def gauge(name, help_text, labels=()):
+    return _register(Gauge(name, help_text, labels))
+
+
+def render():
+    """Return all metrics in Prometheus text format."""
+    with _lock:
+        metrics = [_metrics[name] for name in sorted(_metrics)]
+    lines = []
+    for metric in metrics:
+        lines.extend(metric.render())
+    return "\n".join(lines) + "\n"
+
+
+def reset():
+    """Clear all recorded values (tests only)."""
+    with _lock:
+        for metric in _metrics.values():
+            metric._values.clear()
+
+
+# Ingestion
+MESSAGES_CONSUMED = counter(
+    "protego_messages_consumed_total", "Kafka messages consumed.", ["layer"]
+)
+MESSAGES_REJECTED = counter(
+    "protego_messages_rejected_total", "Messages rejected by validation.", ["layer", "reason"]
+)
+RECORDS_STORED = counter("protego_records_stored_total", "Records written to storage.", ["layer"])
+LAST_BATCH_STORED = gauge(
+    "protego_last_batch_stored_timestamp_seconds",
+    "Unix time of the last stored batch.",
+    ["layer"],
+)
+CONSUMER_UP = gauge(
+    "protego_consumer_up", "1 while the layer's Kafka consumer is running.", ["layer"]
+)
+
+# Detection
+MODEL_LOADED = gauge("protego_model_loaded", "1 when a verified model is in use.", ["layer"])
+MODEL_TRAINED = gauge(
+    "protego_model_trained_timestamp_seconds",
+    "Unix time the model in use was trained.",
+    ["layer"],
+)
+MODEL_REJECTED = counter(
+    "protego_model_rejected_total", "Model files that failed verification or checks.", ["layer"]
+)
+RECORDS_SCORED = counter("protego_records_scored_total", "Records scored.", ["layer"])
+RECORD_ANOMALIES = counter(
+    "protego_record_anomalies_total", "Records scored as anomalous.", ["layer"]
+)
+FINDINGS = counter("protego_findings_total", "Findings stored.", ["severity", "correlated"])
+DETECTION_CYCLES = counter("protego_detection_cycles_total", "Detection cycles completed.")
+LAST_CYCLE = gauge(
+    "protego_last_detection_cycle_timestamp_seconds",
+    "Unix time of the last completed detection cycle.",
+)
+
+# Alerts
+ALERTS_PUBLISHED = counter("protego_alerts_published_total", "Alerts published to Kafka.")
+ALERT_ERRORS = counter("protego_alert_errors_total", "Alerts that failed to publish.")

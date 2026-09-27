@@ -157,6 +157,10 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `TRAIN_MIN_RECORDS` | Minimum records per layer to train | 50 |
 | `TRAIN_MAX_RECORDS` | Maximum records per layer to train on | 200000 |
 | `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service); 0 keeps everything | 0 |
+| `STATUS_BIND` | Address for the status endpoints | 127.0.0.1 |
+| `STATUS_PORT` | Port for the status endpoints; 0 disables them | 8000 |
+| `ALERT_TOPIC` | Kafka topic for alerts; empty disables publishing | none (compose: cps_alerts) |
+| `ALERT_MIN_SEVERITY` | Lowest severity published: low, medium or high | medium |
 | `MODEL_SIGNING_KEY` | Secret of at least 32 characters used to sign and verify model files. Required by `protego-cps detect`, `train` and `demo`. | none |
 | `MODEL_SIGNING_KEY_FILE` | Path to a file containing the signing key, as an alternative to `MODEL_SIGNING_KEY` | none |
 
@@ -173,6 +177,56 @@ Until all three models exist the service keeps ingesting and logs that it is wai
 `protego-cps train` trains every layer on the records stored in the last `TRAIN_WINDOW_HOURS` and fails without writing anything if any layer has fewer than `TRAIN_MIN_RECORDS`. Train on a period believed to be free of attacks: the threshold assumes the training data is normal.
 
 Each stored finding has `anomaly_layer` set to the layers involved (for example `sensor,network`) and `anomaly_details` holding the finding as JSON (window, severity, correlated flag, and per-layer counts, lowest scores and record ids).
+
+## Monitoring
+
+`protego-cps detect` serves status endpoints on `STATUS_BIND:STATUS_PORT` (default `127.0.0.1:8000`; `STATUS_PORT=0` disables them). They have no authentication and expose no record content. Keep them on loopback, or bind to a private interface reachable only by your monitoring system.
+
+| Endpoint | Meaning |
+|----------|---------|
+| `/healthz` | 200 while the detection loop has completed a cycle within the last `max(3 x DETECT_INTERVAL_SECONDS, 60s)`; otherwise 503 |
+| `/readyz` | 200 when live, every layer has a verified model and every consumer is running; otherwise 503 with a JSON list of the failing checks |
+| `/metrics` | Prometheus text format |
+
+`protego-cps-health --service` checks `/readyz` and is the image's `HEALTHCHECK`, so the detection container reports unhealthy until models are trained. Without `--service`, `protego-cps-health` checks database connectivity, a Kafka metadata request (skip with `--skip-kafka`) and the runtime directories, and reports mock mode explicitly.
+
+Metrics (all prefixed `protego_`):
+
+| Metric | Labels | Use |
+|--------|--------|-----|
+| `messages_consumed_total`, `records_stored_total` | layer | Ingestion throughput |
+| `messages_rejected_total` | layer, reason | Malformed or hostile input |
+| `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
+| `consumer_up` | layer | Consumer state |
+| `model_loaded`, `model_trained_timestamp_seconds` | layer | Model presence and age |
+| `model_rejected_total` | layer | Model files failing verification: investigate immediately |
+| `records_scored_total`, `record_anomalies_total` | layer | Per-record anomaly rate |
+| `findings_total` | severity, correlated | Findings stored |
+| `detection_cycles_total`, `last_detection_cycle_timestamp_seconds` | | Detection loop progress |
+| `alerts_published_total`, `alert_errors_total` | | Alert delivery |
+
+## Alerts
+
+With `ALERT_TOPIC` set (the compose stack uses `cps_alerts`), findings of at least `ALERT_MIN_SEVERITY` are published to that Kafka topic after they are stored. Messages are keyed by `source_id`, so one source's alerts stay in order. A failed publish is logged and counted in `protego_alert_errors_total`; the finding is still in `cps_data.anomalies`, which remains the record of truth.
+
+Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1, and any change to existing fields gets a new schema name):
+
+```json
+{
+  "schema": "protego-cps.alert.v1",
+  "detected_at": "2026-01-01T12:02:00",
+  "source_id": "plc-7",
+  "severity": "high",
+  "correlated": true,
+  "window_start": "2026-01-01T12:00:00",
+  "window_end": "2026-01-01T12:01:00",
+  "layers": ["sensor", "network", "application"],
+  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "record_ids": [1042]}},
+  "model_versions": {"sensor": "2026-01-01T00:00:05"}
+}
+```
+
+Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY`, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; there is no separate incidents table.
 
 ## Schema migrations
 
@@ -247,13 +301,9 @@ Trained models are stored with joblib, which uses Python pickle; loading a pickl
 
 ### Monitoring and Logging
 
-1. **Centralized logging**: Forward logs to ELK stack or similar
-2. **Metrics collection**: Use Prometheus to collect application metrics
-3. **Alerting**: Set up alerts for:
-   - High anomaly detection rates
-   - Service failures
-   - Database connectivity issues
-   - Kafka lag
+1. **Centralized logging**: forward container stderr to your log platform. Correlated findings are logged at WARNING.
+2. **Metrics**: scrape `/metrics` (see "Monitoring" below).
+3. **Alerting**: consume the alert topic (`ALERT_TOPIC`), and alert on the metrics for service failures, stalled ingestion, rejected messages and rejected models.
 
 ### Scaling
 

@@ -52,7 +52,12 @@ def runtime_dirs(tmp_path, monkeypatch):
 def _run_command(function_name, **env):
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "KAFKA_", "MODEL_"))}
     clean.update(env)
-    code = f"import sys; from protego_cps.cli import launcher; sys.exit(launcher.{function_name}())"
+    code = (
+        "import sys; sys.argv = ['x', '--skip-kafka'] if '"
+        + function_name
+        + "' == 'health' else ['x']; from protego_cps.cli import launcher; "
+        + f"sys.exit(launcher.{function_name}())"
+    )
     return subprocess.run(
         [sys.executable, "-c", code], env=clean, capture_output=True, text=True, timeout=60
     )
@@ -74,7 +79,8 @@ def test_launcher_runs_command_with_valid_configuration(tmp_path):
         [
             sys.executable,
             "-c",
-            "import sys; from protego_cps.cli import launcher; sys.exit(launcher.health())",
+            "import sys; sys.argv = ['x', '--skip-kafka']; "
+            "from protego_cps.cli import launcher; sys.exit(launcher.health())",
         ],
         env={**os.environ, "DB_MOCK": "true", "LOG_FILE": ""},
         cwd=tmp_path,
@@ -92,26 +98,26 @@ def test_health_check_passes_with_directories(runtime_dirs):
     model_dir, log_file = runtime_dirs
     model_dir.mkdir()
     log_file.parent.mkdir()
-    assert health_check.main() == 0
+    assert health_check.main(["--skip-kafka"]) == 0
 
 
 def test_health_check_fails_without_model_dir(runtime_dirs):
     _, log_file = runtime_dirs
     log_file.parent.mkdir()
-    assert health_check.main() == 1
+    assert health_check.main(["--skip-kafka"]) == 1
 
 
 def test_health_check_fails_without_log_dir(runtime_dirs):
     model_dir, _ = runtime_dirs
     model_dir.mkdir()
-    assert health_check.main() == 1
+    assert health_check.main(["--skip-kafka"]) == 1
 
 
 def test_health_check_log_dir_not_required_when_file_logging_disabled(runtime_dirs, monkeypatch):
     model_dir, _ = runtime_dirs
     model_dir.mkdir()
     monkeypatch.setitem(health_check.LOGGING, "log_file", "")
-    assert health_check.main() == 0
+    assert health_check.main(["--skip-kafka"]) == 0
 
 
 # validate setup
