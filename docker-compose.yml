@@ -34,7 +34,7 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./storage/database_setup.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./sql/database_setup.sql:/docker-entrypoint-initdb.d/init.sql
 
   protego-cps:
     build: .
@@ -66,7 +66,7 @@ services:
       KAFKA_TOPIC_SENSOR: sensor_data
       KAFKA_TOPIC_NETWORK: network_data
       KAFKA_TOPIC_APP: app_data
-    command: python scripts/generate_test_data.py
+    command: protego-cps-generate
 
 volumes:
   postgres_data:

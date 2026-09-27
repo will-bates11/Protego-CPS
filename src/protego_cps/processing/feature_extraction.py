@@ -31,17 +31,3 @@ def extract_features(df, layer_type):
         X['log_diff'] = df['log_2'] - df['log_1']        # Difference between log metrics
 
     return X, y
-
-if __name__ == "__main__":
-    # Example usage with a dummy DataFrame
-    data = {
-        'id': [1, 2, 3],
-        'timestamp': ['2025-01-20', '2025-01-20', '2025-01-20'],
-        'sensor_1': [0.5, 0.7, 0.3],
-        'sensor_2': [0.6, 0.8, 0.4],
-        'sensor_3': [0.9, 0.5, 0.2],
-        'label': [0, 1, 0]
-    }
-    df = pd.DataFrame(data)
-    X, y = extract_features(df, 'sensor')
-    print(X.head())

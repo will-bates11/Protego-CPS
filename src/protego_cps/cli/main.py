@@ -1,37 +1,28 @@
-import os
-import sys
+"""
+Runs the detection pipeline: ingest, preprocess, train, detect, correlate.
+"""
 import asyncio
 import logging
+import os
 import random
+import sys
 
-# Add the project root to the Python path
-project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, project_root)
+from protego_cps.config.settings import DATABASE, LOGGING, MODEL_DIR
+from protego_cps.detection.anomaly_detection import (
+    detect_anomalies,
+    load_model,
+    train_isolation_forest,
+)
+from protego_cps.detection.correlation import correlate_anomalies
+from protego_cps.ingestion.ingest_application_data import ingest_application_data
+from protego_cps.ingestion.ingest_network_data import ingest_network_data
+from protego_cps.ingestion.ingest_sensor_data import ingest_sensor_data
+from protego_cps.logging_setup import configure_logging
+from protego_cps.processing.feature_extraction import extract_features
+from protego_cps.processing.preprocessing import preprocess_data
+from protego_cps.storage.mock_database import mock_db
 
-from config.settings import LOGGING, DATABASE
-from ingestion.ingest_sensor_data import ingest_sensor_data
-from ingestion.ingest_network_data import ingest_network_data
-from ingestion.ingest_application_data import ingest_application_data
-from processing.preprocessing import preprocess_data
-from processing.feature_extraction import extract_features
-from detection.anomaly_detection import train_isolation_forest, detect_anomalies, load_model
-from detection.correlation import correlate_anomalies
-from storage.mock_database import mock_db
-
-# Configure logging
-logging.basicConfig(filename=LOGGING['log_file'], level=LOGGING['log_level'])
 logger = logging.getLogger(__name__)
-
-def ensure_setup():
-    """Ensure required directories and dependencies."""
-    required_dirs = ['logs', 'models']
-    for d in required_dirs:
-        os.makedirs(d, exist_ok=True)
-    try:
-        import pandas, sklearn, aiokafka  # Quick check
-    except ImportError as e:
-        print(f"Missing dependency: {e}. Run 'pip install -r requirements.txt'")
-        sys.exit(1)
 
 async def main():
     try:
@@ -68,14 +59,13 @@ async def main():
 
         # Train models
         logger.info("Training models...")
-        models_dir = os.path.join(project_root, 'models')
+        models_dir = MODEL_DIR
         train_isolation_forest(X_sensor, model_path=os.path.join(models_dir, "sensor_model.pkl"))
         train_isolation_forest(X_network, model_path=os.path.join(models_dir, "network_model.pkl"))
         train_isolation_forest(X_app, model_path=os.path.join(models_dir, "app_model.pkl"))
 
         # Load models and detect anomalies
         logger.info("Detecting anomalies...")
-        models_dir = os.path.join(project_root, 'models')
         sensor_model = load_model(os.path.join(models_dir, "sensor_model.pkl"))
         network_model = load_model(os.path.join(models_dir, "network_model.pkl"))
         app_model = load_model(os.path.join(models_dir, "app_model.pkl"))
@@ -102,6 +92,17 @@ async def main():
         logger.error(f"Error in CPS Detection Pipeline: {e}")
         raise
 
-if __name__ == "__main__":
-    ensure_setup()
+def run():
+    """Console entry point."""
+    try:
+        configure_logging(LOGGING["log_level"], LOGGING["log_file"])
+    except (OSError, ValueError) as e:
+        print(f"Logging configuration error: {e}", file=sys.stderr)
+        return 1
+    os.makedirs(MODEL_DIR, exist_ok=True)
     asyncio.run(main())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run())

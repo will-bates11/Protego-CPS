@@ -29,14 +29,16 @@ For quick testing without external dependencies:
 git clone https://github.com/will-bates11/Protego-CPS
 cd Protego-CPS
 
-# 2. Install dependencies
-pip install -r requirements.txt
+# 2. Install the package (Python 3.11 or newer)
+python -m venv .venv
+source .venv/bin/activate
+pip install .
 
 # 3. Run health check
-python scripts/health_check.py
+protego-cps-health
 
 # 4. Run the pipeline (uses mock database by default)
-python scripts/main.py
+protego-cps
 ```
 
 ### Production Deployment
@@ -63,67 +65,71 @@ docker-compose logs -f protego-cps
 
 ## Directory Structure
 ```
-.github/
-    workflows/           # CI/CD pipeline configurations
-config/
-    settings.py         # Centralized configuration with environment variable support
-detection/
-    anomaly_detection.py # ML models for anomaly detection
-    correlation.py      # Correlation mechanism
-ingestion/
-    ingest_sensor_data.py # Kafka to DB ingestion for sensors
-    ingest_network_data.py
-    ingest_application_data.py
-logs/
-    cps_detection.log   # Log file for monitoring
-models/
-    *.pkl               # Trained ML models
-processing/
-    preprocessing.py    # Data cleaning and normalization
-    feature_extraction.py # Feature engineering
-scripts/
-    main.py            # Orchestration of the entire pipeline
-    health_check.py    # Health check for monitoring
-    generate_test_data.py # Test data generator
-storage/
-    database_setup.sql # SQL script for database schema
-    mock_database.py   # Mock database for testing
-Dockerfile             # Container image definition
-docker-compose.yml     # Multi-service orchestration
-DEPLOYMENT.md          # Production deployment guide
+.github/workflows/        # CI pipeline
+src/protego_cps/
+    config/settings.py    # Configuration from environment variables
+    ingestion/            # Kafka consumers for sensor, network and application data
+    processing/           # Preprocessing and feature extraction
+    detection/            # Anomaly detection models and cross-layer correlation
+    storage/              # Mock database used when DB_MOCK=True
+    cli/                  # Command-line entry points
+    logging_setup.py      # Logging configuration used by the entry points
+sql/database_setup.sql    # PostgreSQL schema
+scripts/                  # Windows helper scripts for Kafka and PostgreSQL
+tests/                    # Test suite
+Dockerfile                # Container image definition
+docker-compose.yml        # Multi-service orchestration
+DEPLOYMENT.md             # Deployment guide
 ```
 
-## Dependencies
-- pandas>=1.5.3
-- numpy>=1.24.0
-- scikit-learn>=1.3.0
-- aiokafka>=0.8.0
-- psycopg2-binary>=2.9.0
-- joblib>=1.3.0
+## Commands
 
-See `requirements.txt` for the complete list.
+Installing the package provides these commands:
+
+| Command | Purpose |
+|---------|---------|
+| `protego-cps` | Run the detection pipeline |
+| `protego-cps-health` | Check database, directories and Kafka client availability |
+| `protego-cps-validate` | Validate configuration and create runtime directories |
+| `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka) |
+
+Each command can also be run as a module, for example `python -m protego_cps.cli.main`.
+
+## Dependencies
+
+Runtime and development dependencies are declared in `pyproject.toml`. Python 3.11 or newer is required.
 
 ## Production Features
 
 - ✅ Environment variable configuration
 - ✅ Docker and Docker Compose support
-- ✅ Health check endpoint
+- ✅ Health check command (Kafka connectivity is not checked yet, see #18)
 - ✅ CI/CD pipeline with GitHub Actions
 - ✅ Mock database mode for testing
 - ✅ Comprehensive error handling
 - ✅ Production deployment guide
 
-## Testing
+## Development and Testing
 
 ```bash
-# Validate setup before running
-python scripts/validate_setup.py
+pip install -e ".[dev]"
 
-# Run health check
-python scripts/health_check.py
+# Run the full local validation gate (format, lint, tests, dependency audit)
+make check
 
-# Generate test data (requires Kafka)
-python scripts/generate_test_data.py
+# Or run the steps individually
+ruff format --check .
+ruff check .
+pytest
+pip-audit
+```
+
+Runtime checks:
+
+```bash
+protego-cps-validate
+protego-cps-health
+protego-cps-generate   # requires Kafka
 ```
 
 ## Configuration
@@ -132,6 +138,8 @@ The application supports configuration via environment variables. Copy `.env.exa
 
 - `DB_MOCK=True` - Use mock database (no PostgreSQL required)
 - `DB_MOCK=False` - Use PostgreSQL database
+- `MODEL_DIR` - Directory for trained models (default `models`, relative to the working directory)
+- `LOG_FILE` - Log file path (default `logs/cps_detection.log`); set it to an empty value to log to stderr only. Logs are always written to stderr.
 - See [DEPLOYMENT.md](DEPLOYMENT.md) for all configuration options
 
 ## Future Enhancements

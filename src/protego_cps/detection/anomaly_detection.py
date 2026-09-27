@@ -66,14 +66,3 @@ def detect_anomalies(model, X):
     """
     logger.info("Detecting anomalies...")
     return model.predict(X)
-
-if __name__ == "__main__":
-    # Example usage with a dummy dataset
-    data = pd.DataFrame({
-        "feature_1": [0.1, 0.5, 0.9, 0.2, 0.8],
-        "feature_2": [0.3, 0.7, 0.4, 0.6, 0.5]
-    })
-
-    model = train_isolation_forest(data)
-    anomalies = detect_anomalies(model, data)
-    print("Anomaly Predictions:", anomalies)

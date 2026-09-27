@@ -21,7 +21,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -r requirements.txt
+        pip install .
       timeout-minutes: 10
     
     - name: Create required directories
@@ -30,7 +30,7 @@ jobs:
     
     - name: Run health check
       run: |
-        python scripts/health_check.py
+        protego-cps-health
     
     - name: Check Python syntax
       run: |
@@ -50,4 +50,4 @@ jobs:
     
     - name: Test Docker image
       run: |
-        docker run --rm protego-cps:latest python scripts/health_check.py
+        docker run --rm protego-cps:latest protego-cps-health

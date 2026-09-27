@@ -11,14 +11,11 @@ RUN apt-get update && apt-get install -y \
     postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements file
-COPY requirements.txt .
-
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
-
 # Copy application code
 COPY . .
+
+# Install the application and its dependencies
+RUN pip install --no-cache-dir .
 
 # Create necessary directories
 RUN mkdir -p logs models
@@ -31,4 +28,4 @@ ENV DB_MOCK=True
 EXPOSE 8000
 
 # Run the application
-CMD ["python", "scripts/main.py"]
+CMD ["protego-cps"]

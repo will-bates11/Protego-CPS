@@ -20,11 +20,15 @@ KAFKA = {
     }
 }
 
-# Logging Configuration
+# Logging Configuration. An empty LOG_FILE disables the file handler; logs
+# always go to stderr so container runtimes can collect them.
 LOGGING = {
     "log_file": os.getenv("LOG_FILE", "logs/cps_detection.log"),
     "log_level": os.getenv("LOG_LEVEL", "INFO")
 }
+
+# Directory for trained models. Relative paths resolve against the working directory.
+MODEL_DIR = os.getenv("MODEL_DIR", "models")
 
 def validate_config():
     """Validate critical configuration."""

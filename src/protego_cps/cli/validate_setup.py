@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Validation script to check if the setup is correct before running the application.
 Run this before starting the application to catch configuration issues early.
@@ -6,31 +5,40 @@ Run this before starting the application to catch configuration issues early.
 import os
 import sys
 
-# Add parent directory to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+def _runtime_dirs():
+    """Directories the application writes to, taken from configuration."""
+    from protego_cps.config.settings import LOGGING, MODEL_DIR
+
+    dirs = [MODEL_DIR]
+    if LOGGING["log_file"]:
+        dirs.append(os.path.dirname(LOGGING["log_file"]) or ".")
+    return dirs
 
 
 def validate_directories():
-    """Check if required directories exist."""
-    required_dirs = ['logs', 'models', 'config', 'detection', 'ingestion', 'processing', 'scripts', 'storage']
-    missing = []
-    
-    for directory in required_dirs:
-        if not os.path.exists(directory):
-            missing.append(directory)
-    
-    if missing:
-        print(f"❌ Missing directories: {', '.join(missing)}")
+    """Ensure the configured runtime directories exist, creating them if needed."""
+    try:
+        required_dirs = _runtime_dirs()
+    except Exception as e:
+        print(f"❌ Configuration error: {e}")
         return False
-    
-    print("✅ All required directories exist")
+
+    for directory in required_dirs:
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as e:
+            print(f"❌ Cannot create directory {directory}: {e}")
+            return False
+
+    print(f"✅ Runtime directories available: {', '.join(required_dirs)}")
     return True
 
 
 def validate_configuration():
     """Check if configuration can be loaded."""
     try:
-        from config.settings import DATABASE, KAFKA, LOGGING
+        from protego_cps.config.settings import DATABASE, KAFKA, LOGGING
         
         # Check required keys
         required_db = ['host', 'port', 'user', 'password', 'db_name', 'mock']
@@ -66,12 +74,12 @@ def validate_configuration():
 def validate_python_files():
     """Check if key Python files exist and are importable."""
     key_modules = [
-        'config.settings',
-        'detection.anomaly_detection',
-        'detection.correlation',
-        'ingestion.ingest_sensor_data',
-        'processing.preprocessing',
-        'processing.feature_extraction'
+        'protego_cps.config.settings',
+        'protego_cps.detection.anomaly_detection',
+        'protego_cps.detection.correlation',
+        'protego_cps.ingestion.ingest_sensor_data',
+        'protego_cps.processing.preprocessing',
+        'protego_cps.processing.feature_extraction'
     ]
     
     failed = []
@@ -92,19 +100,24 @@ def validate_python_files():
 
 
 def validate_write_permissions():
-    """Check if we can write to logs directory."""
-    logs_dir = 'logs'
-    test_file = os.path.join(logs_dir, '.write_test')
-    
+    """Check that the configured runtime directories are writable."""
     try:
-        with open(test_file, 'w') as f:
-            f.write('test')
-        os.remove(test_file)
-        print("✅ Write permissions verified for logs directory")
-        return True
+        dirs = _runtime_dirs()
     except Exception as e:
-        print(f"❌ Cannot write to logs directory: {e}")
+        print(f"❌ Configuration error: {e}")
         return False
+
+    for directory in dirs:
+        test_file = os.path.join(directory, '.write_test')
+        try:
+            with open(test_file, 'w') as f:
+                f.write('test')
+            os.remove(test_file)
+        except OSError as e:
+            print(f"❌ Cannot write to {directory}: {e}")
+            return False
+    print("✅ Write permissions verified for runtime directories")
+    return True
 
 
 def main():
@@ -138,10 +151,10 @@ def main():
         print("="*60)
         print()
         print("To start the application:")
-        print("  python scripts/main.py")
+        print("  protego-cps")
         print()
         print("To generate test data:")
-        print("  python scripts/generate_test_data.py")
+        print("  protego-cps-generate")
         print()
         return 0
     else:
