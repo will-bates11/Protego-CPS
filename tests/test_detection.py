@@ -17,7 +17,6 @@ from protego_cps.detection.anomaly_detection import (
     save_model,
     train_layer,
 )
-from protego_cps.detection.correlation import correlate_anomalies
 from protego_cps.processing.features import FEATURE_NAMES, score_records
 
 KEY = b"k" * 32
@@ -246,26 +245,3 @@ def test_failed_save_leaves_no_temp_files(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="disk full"):
         save_model({}, str(tmp_path / "m.pkl"), signing_key=KEY)
     assert list(tmp_path.iterdir()) == []
-
-
-def test_correlation_majority_vote():
-    sensor = np.array([-1, 1, -1, 1, -1])
-    network = np.array([1, -1, -1, 1, -1])
-    application = np.array([-1, 1, -1, 1, 1])
-    result = correlate_anomalies(sensor, network, application)
-    assert result.tolist() == [1, 0, 1, 0, 1]
-
-
-def test_correlation_single_layer_anomaly_is_not_reported():
-    result = correlate_anomalies(np.array([-1]), np.array([1]), np.array([1]))
-    assert result.tolist() == [0]
-
-
-def test_correlation_empty_layers():
-    empty = np.array([], dtype=int)
-    assert correlate_anomalies(empty, empty, empty).tolist() == []
-
-
-@pytest.mark.xfail(strict=True, reason="Layers are aligned by row index, see #9")
-def test_correlation_handles_unequal_layer_lengths():
-    correlate_anomalies(np.array([1, -1]), np.array([1, -1, 1]), np.array([1]))

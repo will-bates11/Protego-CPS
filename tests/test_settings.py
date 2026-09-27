@@ -32,6 +32,7 @@ def test_mock_mode_defaults():
     assert s.model_dir == "models"
     assert s.model_signing_key is None
     assert s.ingestion == {"batch_size": 500, "flush_seconds": 1.0, "mock_max_rows": 100_000}
+    assert s.correlation == {"window_seconds": 60, "min_layers": 2}
     assert s.detection == {
         "detector": "isolation_forest",
         "contamination": 0.01,
@@ -266,3 +267,12 @@ def test_ingestion_overrides():
         DB_MOCK="true", INGEST_BATCH_SIZE="50", INGEST_FLUSH_SECONDS="0.25", MOCK_MAX_ROWS="10"
     )
     assert s.ingestion == {"batch_size": 50, "flush_seconds": 0.25, "mock_max_rows": 10}
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("CORRELATION_WINDOW_SECONDS", "0"), ("CORRELATION_MIN_LAYERS", "4")],
+)
+def test_invalid_correlation_settings_rejected(name, value):
+    with pytest.raises(ConfigError, match=name):
+        load(DB_MOCK="true", **{name: value})

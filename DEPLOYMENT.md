@@ -140,6 +140,8 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `DETECTOR_N_ESTIMATORS` | Isolation Forest: number of trees | 200 |
 | `DETECTOR_NU` | One-Class SVM: upper bound on the share of training records treated as outliers | 0.01 |
 | `DETECTOR_RANDOM_STATE` | Seed for reproducible training | 42 |
+| `CORRELATION_WINDOW_SECONDS` | Length of the time windows used to correlate anomalies across layers | 60 |
+| `CORRELATION_MIN_LAYERS` | Anomalous layers needed in one window to mark it correlated (1-3) | 2 |
 | `MODEL_SIGNING_KEY` | Secret of at least 32 characters used to sign and verify model files. Required by `protego-cps`. | none |
 | `MODEL_SIGNING_KEY_FILE` | Path to a file containing the signing key, as an alternative to `MODEL_SIGNING_KEY` | none |
 
@@ -161,6 +163,12 @@ Each layer has one model file holding a fitted scikit-learn pipeline:
 4. The detector (`DETECTOR`).
 
 The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did, and a record's score does not depend on which other records are scored with it. The file also records the layer, feature names, detector settings, and the id and time range of the training records. Loading a model for the wrong layer, or one trained on a different feature set, is refused with a request to retrain.
+
+## Cross-layer correlation
+
+Anomalous records are grouped into fixed windows of `CORRELATION_WINDOW_SECONDS`, aligned to the Unix epoch, using each record's event time. Every window with at least one anomaly becomes a finding with the layers involved, a per-layer count, the lowest score and up to 100 record ids. Severity is `high` when all three layers are anomalous, `medium` for two, and `low` for one; a finding is `correlated` when at least `CORRELATION_MIN_LAYERS` layers are anomalous. Single-layer findings are kept, not dropped.
+
+Windows are fixed, so related anomalies on either side of a window boundary fall into different windows. Choose a window comfortably larger than the expected delay between layers.
 
 ## Model integrity
 
