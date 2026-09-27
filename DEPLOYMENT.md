@@ -6,7 +6,7 @@ This guide provides instructions for deploying Protego CPS in a production envir
 
 - Docker with the Compose plugin (`docker compose`), OR
 - Python 3.11+ with pip
-- PostgreSQL 12+ (if not using Docker)
+- PostgreSQL 13+ (if not using Docker; the compose stack uses 18)
 - Apache Kafka 3.x or 4.x (if not using Docker)
 
 ## Deployment Options
@@ -35,7 +35,7 @@ docker compose logs -f protego-cps
 
 This starts:
 - Kafka 4 as a single-node KRaft broker (no ZooKeeper)
-- PostgreSQL 15, initialized from `sql/database_setup.sql`
+- PostgreSQL 18, initialized from `sql/database_setup.sql` on first start
 - The Protego CPS pipeline
 - The test data generator, only with `--profile testdata`
 
@@ -44,6 +44,8 @@ Notes:
 - Images are pinned by version and digest. Services wait for Kafka and PostgreSQL health checks before starting.
 - Kafka (`9094`) and PostgreSQL (`5432`) are published on `127.0.0.1` only, for local tools. Inside the compose network Kafka uses plaintext without authentication; do not expose this stack beyond a single trusted host without enabling TLS/SASL on the broker and in the application.
 - Application logs go to stderr (`docker compose logs`); trained models are kept in the `models` volume.
+
+PostgreSQL data lives in the `postgres18_data` volume; the name carries the major version so a volume from another major is never mounted by accident. A `postgres_data` volume left from an earlier version of this stack (PostgreSQL 15) is no longer used and can be removed with `docker volume rm protego-cps_postgres_data`.
 
 **Known limitation:** with `DB_MOCK=false`, which the compose stack uses, ingestion does not yet write to PostgreSQL, so the pipeline finds no training data and exits with an error (tracked in issue #5). Use mock mode for end-to-end runs until that is fixed.
 
@@ -239,6 +241,29 @@ tar -czf models_backup_$(date +%Y%m%d).tar.gz models/
 
 # Backup logs
 tar -czf logs_backup_$(date +%Y%m%d).tar.gz logs/
+```
+
+### Upgrading PostgreSQL to a new major version
+
+A new major version cannot start on a data directory written by an older one, and Dependabot is configured not to propose major upgrades for this reason. The schema is recreated by `sql/database_setup.sql` on a new volume, so only the data needs to move:
+
+```bash
+# 1. Dump the application data from the running database
+docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --data-only --schema=cps_data' > cps_data_backup.sql
+
+# 2. Stop the stack, then in docker-compose.yml pin the new image (version and
+#    digest) and rename the volume, for example postgres18_data -> postgres19_data
+docker compose down
+
+# 3. Start PostgreSQL alone; the new volume is initialized with the schema
+docker compose up -d postgres
+
+# 4. Once it reports healthy, load the data
+docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < cps_data_backup.sql
+
+# 5. Check row counts, then start the rest of the stack. Keep the old volume
+#    until the new one is verified.
+docker compose up -d
 ```
 
 ### Updates
