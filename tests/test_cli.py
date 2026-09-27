@@ -1,5 +1,8 @@
 import asyncio
 import importlib
+import os
+import subprocess
+import sys
 import tomllib
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -42,6 +45,45 @@ def runtime_dirs(tmp_path, monkeypatch):
     return model_dir, log_file
 
 
+# launcher
+
+
+def _run_command(function_name, **env):
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "KAFKA_", "MODEL_"))}
+    clean.update(env)
+    code = f"import sys; from protego_cps.cli import launcher; sys.exit(launcher.{function_name}())"
+    return subprocess.run(
+        [sys.executable, "-c", code], env=clean, capture_output=True, text=True, timeout=60
+    )
+
+
+@pytest.mark.parametrize("function_name", ["pipeline", "health", "generate"])
+def test_launcher_reports_configuration_errors(function_name):
+    result = _run_command(function_name, DB_PASSWORD="secure_password")
+    assert result.returncode == 2
+    assert result.stderr.strip() == (
+        "Configuration error: DB_PASSWORD is set to a placeholder value; choose a real password"
+    )
+    assert "secure_password" not in result.stderr
+
+
+def test_launcher_runs_command_with_valid_configuration(tmp_path):
+    (tmp_path / "models").mkdir()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from protego_cps.cli import launcher; sys.exit(launcher.health())",
+        ],
+        env={**os.environ, "DB_MOCK": "true", "LOG_FILE": ""},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 # health check
 
 
@@ -75,6 +117,9 @@ def test_health_check_log_dir_not_required_when_file_logging_disabled(runtime_di
 
 
 def test_validate_setup_creates_runtime_directories(tmp_path, monkeypatch, capsys):
+    from protego_cps.config import settings
+
+    monkeypatch.setitem(settings.LOGGING, "log_file", "logs/app.log")
     monkeypatch.chdir(tmp_path)
     assert validate_setup.main() == 0
     assert (tmp_path / "models").is_dir()

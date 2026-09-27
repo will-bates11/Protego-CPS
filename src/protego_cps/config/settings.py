@@ -1,42 +1,232 @@
+"""
+Application configuration, read from environment variables.
+
+load_settings() parses and validates a mapping of variables and is safe to
+call from tests. The module-level constants are built from os.environ at
+import time, so a process with invalid configuration fails at startup rather
+than part way through a run.
+
+Secrets (DB_PASSWORD, KAFKA_SASL_PASSWORD, MODEL_SIGNING_KEY) may instead be
+supplied through a file named by the matching *_FILE variable, which suits
+Docker and Kubernetes secrets. Error messages name the variable but never
+include its value.
+"""
+
 import os
+from dataclasses import dataclass, field
 
-# Database Configuration
-DATABASE = {
-    "host": os.getenv("DB_HOST", "localhost"),
-    "port": int(os.getenv("DB_PORT", "5432")),
-    "user": os.getenv("DB_USER", "cps_user"),
-    "password": os.getenv("DB_PASSWORD", "secure_password"),
-    "db_name": os.getenv("DB_NAME", "cps_data"),
-    "mock": os.getenv("DB_MOCK", "True").lower() == "true",
-}
+from protego_cps.config.errors import ConfigError
 
-# Kafka Configuration
-KAFKA = {
-    "bootstrap_servers": os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092").split(","),
-    "topics": {
-        "sensor": os.getenv("KAFKA_TOPIC_SENSOR", "sensor_data"),
-        "network": os.getenv("KAFKA_TOPIC_NETWORK", "network_data"),
-        "application": os.getenv("KAFKA_TOPIC_APP", "app_data"),
-    },
-}
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
 
-# Logging Configuration. An empty LOG_FILE disables the file handler; logs
-# always go to stderr so container runtimes can collect them.
-LOGGING = {
-    "log_file": os.getenv("LOG_FILE", "logs/cps_detection.log"),
-    "log_level": os.getenv("LOG_LEVEL", "INFO"),
-}
+# Placeholder passwords that appear in examples and must never reach a real database.
+_PLACEHOLDER_PASSWORDS = {"secure_password", "password", "changeme", "change-me", "change_me"}
 
-# Directory for trained models. Relative paths resolve against the working directory.
-MODEL_DIR = os.getenv("MODEL_DIR", "models")
+_SECURITY_PROTOCOLS = {"PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"}
+_SASL_MECHANISMS = {"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"}
+
+MIN_SIGNING_KEY_LENGTH = 32
 
 
-def validate_config():
-    """Validate critical configuration."""
-    if not DATABASE["mock"] and not all([DATABASE["host"], DATABASE["user"], DATABASE["password"]]):
-        raise ValueError("PostgreSQL config incomplete when DB_MOCK=False")
-    if not KAFKA["bootstrap_servers"]:
-        raise ValueError("Kafka bootstrap servers required")
+@dataclass(frozen=True)
+class Settings:
+    database: dict
+    kafka: dict
+    logging: dict
+    model_dir: str
+    # Excluded from repr so the key never appears in logs or tracebacks.
+    model_signing_key: bytes | None = field(default=None, repr=False)
 
 
-validate_config()
+def _get(env, name, default=None):
+    value = env.get(name)
+    if value is None:
+        return default
+    return value.strip()
+
+
+def _secret(env, name):
+    """Read a secret from NAME or from the file named by NAME_FILE."""
+    direct = env.get(name)
+    file_name = _get(env, f"{name}_FILE")
+    if direct and file_name:
+        raise ConfigError(f"Set only one of {name} and {name}_FILE")
+    if file_name:
+        try:
+            with open(file_name, encoding="utf-8") as f:
+                return f.read().rstrip("\r\n")
+        except OSError as e:
+            raise ConfigError(f"Cannot read {name}_FILE: {e.strerror}") from None
+    return direct
+
+
+def _bool(env, name, default):
+    raw = _get(env, name)
+    if raw is None or raw == "":
+        return default
+    value = raw.lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    raise ConfigError(f"{name} must be one of true/false, yes/no, on/off, 1/0")
+
+
+def _int(env, name, default, minimum, maximum):
+    raw = _get(env, name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer") from None
+    if not minimum <= value <= maximum:
+        raise ConfigError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
+def _required(env, name, default=None):
+    value = _get(env, name, default)
+    if not value:
+        raise ConfigError(f"{name} is required")
+    return value
+
+
+def _existing_file(env, name):
+    path = _get(env, name)
+    if not path:
+        return None
+    if not os.path.isfile(path):
+        raise ConfigError(f"{name} does not name a readable file")
+    return path
+
+
+def _bootstrap_servers(env):
+    raw = _get(env, "KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+    servers = [s.strip() for s in raw.split(",") if s.strip()]
+    if not servers:
+        raise ConfigError("KAFKA_BOOTSTRAP_SERVERS must list at least one host:port")
+    for server in servers:
+        host, sep, port = server.rpartition(":")
+        if not sep or not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise ConfigError("KAFKA_BOOTSTRAP_SERVERS entries must be host:port")
+    return servers
+
+
+def _database(env):
+    mock = _bool(env, "DB_MOCK", False)
+    database = {
+        "host": _get(env, "DB_HOST", "localhost"),
+        "port": _int(env, "DB_PORT", 5432, 1, 65535),
+        "user": _get(env, "DB_USER", "cps_user"),
+        "password": _secret(env, "DB_PASSWORD"),
+        "db_name": _get(env, "DB_NAME", "cps_data"),
+        "mock": mock,
+    }
+    if not mock:
+        for key, name in (("host", "DB_HOST"), ("user", "DB_USER"), ("db_name", "DB_NAME")):
+            if not database[key]:
+                raise ConfigError(f"{name} is required when DB_MOCK is false")
+        if not database["password"]:
+            raise ConfigError("DB_PASSWORD (or DB_PASSWORD_FILE) is required when DB_MOCK is false")
+        if database["password"].lower() in _PLACEHOLDER_PASSWORDS:
+            raise ConfigError("DB_PASSWORD is set to a placeholder value; choose a real password")
+    return database
+
+
+def _kafka(env):
+    protocol = _get(env, "KAFKA_SECURITY_PROTOCOL", "PLAINTEXT").upper()
+    if protocol not in _SECURITY_PROTOCOLS:
+        raise ConfigError(
+            f"KAFKA_SECURITY_PROTOCOL must be one of {', '.join(sorted(_SECURITY_PROTOCOLS))}"
+        )
+
+    kafka = {
+        "bootstrap_servers": _bootstrap_servers(env),
+        "topics": {
+            "sensor": _required(env, "KAFKA_TOPIC_SENSOR", "sensor_data"),
+            "network": _required(env, "KAFKA_TOPIC_NETWORK", "network_data"),
+            "application": _required(env, "KAFKA_TOPIC_APP", "app_data"),
+        },
+        "group_id": _required(env, "KAFKA_GROUP_ID", "protego-cps"),
+        "security_protocol": protocol,
+        "ssl_cafile": _existing_file(env, "KAFKA_SSL_CAFILE"),
+        "ssl_certfile": _existing_file(env, "KAFKA_SSL_CERTFILE"),
+        "ssl_keyfile": _existing_file(env, "KAFKA_SSL_KEYFILE"),
+        "sasl_mechanism": None,
+        "sasl_username": None,
+        "sasl_password": None,
+        "max_message_bytes": _int(env, "KAFKA_MAX_MESSAGE_BYTES", 65536, 1, 10 * 1024 * 1024),
+    }
+
+    if bool(kafka["ssl_certfile"]) != bool(kafka["ssl_keyfile"]):
+        raise ConfigError("KAFKA_SSL_CERTFILE and KAFKA_SSL_KEYFILE must be set together")
+
+    if protocol.startswith("SASL_"):
+        mechanism = _required(env, "KAFKA_SASL_MECHANISM").upper()
+        if mechanism not in _SASL_MECHANISMS:
+            raise ConfigError(
+                f"KAFKA_SASL_MECHANISM must be one of {', '.join(sorted(_SASL_MECHANISMS))}"
+            )
+        if protocol == "SASL_PLAINTEXT" and mechanism == "PLAIN":
+            # PLAIN sends the password itself; without TLS it crosses the network in clear text.
+            raise ConfigError(
+                "KAFKA_SASL_MECHANISM PLAIN requires KAFKA_SECURITY_PROTOCOL=SASL_SSL"
+            )
+        password = _secret(env, "KAFKA_SASL_PASSWORD")
+        if not password:
+            raise ConfigError("KAFKA_SASL_PASSWORD (or KAFKA_SASL_PASSWORD_FILE) is required")
+        kafka["sasl_mechanism"] = mechanism
+        kafka["sasl_username"] = _required(env, "KAFKA_SASL_USERNAME")
+        kafka["sasl_password"] = password
+
+    return kafka
+
+
+def _logging(env):
+    level = _get(env, "LOG_LEVEL", "INFO").upper()
+    if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+        raise ConfigError("LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL")
+    return {
+        "log_file": _get(env, "LOG_FILE", "logs/cps_detection.log"),
+        "log_level": level,
+    }
+
+
+def _signing_key(env):
+    key = _secret(env, "MODEL_SIGNING_KEY")
+    if not key:
+        return None
+    if len(key) < MIN_SIGNING_KEY_LENGTH:
+        raise ConfigError(f"MODEL_SIGNING_KEY must be at least {MIN_SIGNING_KEY_LENGTH} characters")
+    return key.encode("utf-8")
+
+
+def load_settings(env=None):
+    """
+    Parse and validate configuration.
+    :param env: Mapping of environment variables; defaults to os.environ.
+    :return: Settings instance.
+    :raises ConfigError: If any value is missing or invalid.
+    """
+    env = os.environ if env is None else env
+    return Settings(
+        database=_database(env),
+        kafka=_kafka(env),
+        logging=_logging(env),
+        model_dir=_required(env, "MODEL_DIR", "models"),
+        model_signing_key=_signing_key(env),
+    )
+
+
+SETTINGS = load_settings()
+
+DATABASE = SETTINGS.database
+KAFKA = SETTINGS.kafka
+# An empty LOG_FILE disables the file handler; logs always go to stderr so
+# container runtimes can collect them.
+LOGGING = SETTINGS.logging
+# Relative paths resolve against the working directory.
+MODEL_DIR = SETTINGS.model_dir
+MODEL_SIGNING_KEY = SETTINGS.model_signing_key

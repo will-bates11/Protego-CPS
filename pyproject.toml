@@ -26,10 +26,10 @@ dev = [
 ]
 
 [project.scripts]
-protego-cps = "protego_cps.cli.main:run"
-protego-cps-health = "protego_cps.cli.health_check:main"
-protego-cps-validate = "protego_cps.cli.validate_setup:main"
-protego-cps-generate = "protego_cps.cli.generate_test_data:main"
+protego-cps = "protego_cps.cli.launcher:pipeline"
+protego-cps-health = "protego_cps.cli.launcher:health"
+protego-cps-validate = "protego_cps.cli.launcher:validate"
+protego-cps-generate = "protego_cps.cli.launcher:generate"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -52,7 +52,8 @@ select = ["E", "F", "W", "I", "B", "UP", "S"]
 # Synthetic data generation does not need cryptographic randomness.
 "src/protego_cps/cli/generate_test_data.py" = ["S311"]
 "src/protego_cps/cli/main.py" = ["S311"]
-"tests/**" = ["S101"]
+# Tests use asserts, fake credentials, and run the CLI with sys.executable.
+"tests/**" = ["S101", "S105", "S106", "S603"]
 
 [tool.coverage.run]
 source = ["protego_cps"]
