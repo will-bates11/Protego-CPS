@@ -158,8 +158,9 @@ class DetectionService:
 
         ready, totals = {}, {}
         for layer in LAYERS:
-            closed_starts = [start for start in self._totals[layer] if closed(start)]
-            totals[layer] = {start: self._totals[layer].pop(start) for start in closed_starts}
+            # Totals are keyed by (source_id, window start).
+            closed_keys = [key for key in self._totals[layer] if closed(key[1])]
+            totals[layer] = {key: self._totals[layer].pop(key) for key in closed_keys}
             frames = self._pending[layer]
             if not frames:
                 continue

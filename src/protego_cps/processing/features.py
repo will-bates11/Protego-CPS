@@ -94,11 +94,11 @@ def build_pipeline(layer, detection):
 def score_records(pipeline, df):
     """
     Score records with a fitted pipeline.
-    :return: DataFrame with the input's id and timestamp (when present), "score"
+    :return: DataFrame with the input's id, timestamp and source_id (when present), "score"
         (lower is more anomalous; negative means anomalous) and "is_anomaly".
     """
     result = pd.DataFrame(index=df.index)
-    for column in ("id", "timestamp"):
+    for column in ("id", "timestamp", "source_id"):
         if column in df.columns:
             result[column] = df[column]
     if df.empty:

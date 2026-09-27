@@ -141,6 +141,10 @@ def _database(env):
         "password": _secret(env, "DB_PASSWORD"),
         "db_name": _get(env, "DB_NAME", "cps_data"),
         "mock": mock,
+        # Apply pending schema migrations when detect or train starts. Turn off
+        # when the runtime user has no DDL rights and `protego-cps migrate`
+        # runs separately as a privileged user.
+        "auto_migrate": _bool(env, "DB_AUTO_MIGRATE", True),
     }
     if not mock:
         for key, name in (("host", "DB_HOST"), ("user", "DB_USER"), ("db_name", "DB_NAME")):
@@ -271,6 +275,9 @@ def _service(env):
         "train_window_hours": _float(env, "TRAIN_WINDOW_HOURS", 24.0, 0.01, 24.0 * 366),
         "train_min_records": _int(env, "TRAIN_MIN_RECORDS", 50, 1, 10_000_000),
         "train_max_records": _int(env, "TRAIN_MAX_RECORDS", 200_000, 1, 10_000_000),
+        # 0 keeps data forever; otherwise the detection service deletes records
+        # and findings older than this many days, once an hour.
+        "retention_days": _float(env, "RETENTION_DAYS", 0.0, 0.0, 36500.0),
     }
 
 

@@ -30,8 +30,9 @@ def test_mock_storage_insert_and_fetch():
         ],
     )
     df = store.fetch_records("sensor")
-    assert list(df.columns) == ["id", "timestamp", "sensor_1", "sensor_2", "sensor_3"]
+    assert list(df.columns) == ["id", "timestamp", "source_id", "sensor_1", "sensor_2", "sensor_3"]
     assert df["id"].tolist() == [1, 2]
+    assert df["source_id"].tolist() == ["unknown", "unknown"]
     assert df["sensor_3"].tolist() == [3.0, 6.0]
     assert store.count("sensor") == 2
 
@@ -51,7 +52,14 @@ def test_mock_storage_filters():
 def test_mock_storage_empty_frame_has_columns():
     df = MockStorage().fetch_records("network")
     assert df.empty
-    assert list(df.columns) == ["id", "timestamp", "traffic_1", "traffic_2", "traffic_3"]
+    assert list(df.columns) == [
+        "id",
+        "timestamp",
+        "source_id",
+        "traffic_1",
+        "traffic_2",
+        "traffic_3",
+    ]
 
 
 def test_mock_storage_is_bounded():
@@ -74,6 +82,26 @@ def test_mock_storage_anomalies():
     store.insert_anomalies([{"layer": "sensor", "details": {"score": -0.2}}])
     assert store.anomalies[0]["anomaly_layer"] == "sensor"
     assert store.anomalies[0]["anomaly_details"] == {"score": -0.2}
+
+
+def test_mock_storage_keeps_source_id():
+    store = MockStorage()
+    store.insert_records("application", [{"log_1": 1, "log_2": 2, "source_id": "hmi-1"}])
+    assert store.fetch_records("application")["source_id"].tolist() == ["hmi-1"]
+
+
+def test_mock_storage_delete_before():
+    store = MockStorage()
+    store.insert_records(
+        "application",
+        [{"timestamp": T0 + timedelta(days=d), "log_1": d, "log_2": d} for d in range(5)],
+    )
+    store.insert_anomalies([{"layer": "application", "details": {}}])
+    deleted = store.delete_before(T0 + timedelta(days=3))
+    assert deleted == 3
+    assert store.fetch_records("application")["log_1"].tolist() == [3.0, 4.0]
+    # The anomaly was stored "now", after the cutoff.
+    assert len(store.anomalies) == 1
 
 
 def test_storage_rejects_unknown_layer():
@@ -355,20 +383,36 @@ def test_parse_message_survives_deep_nesting(with_fields):
         assert str(e) in {"invalid_json", "missing_field"}
     else:
         assert with_fields
-        assert values == SENSOR
+        assert values == SENSOR | {"source_id": "unknown"}
+
+
+@pytest.mark.parametrize(
+    "source_id",
+    [5, None, "", "has space", "x" * 129, "semi;colon", "\u00e9", ["plc"]],
+)
+def test_parse_message_rejects_invalid_source_id(source_id):
+    raw = encode(SENSOR | {"source_id": source_id})
+    with pytest.raises(consumer.MessageRejected, match="invalid_source_id"):
+        consumer.parse_message("sensor", raw, 10_000)
+
+
+@pytest.mark.parametrize("source_id", ["plc-7", "host.example.org", "svc:api_v2", "x" * 128])
+def test_parse_message_accepts_source_id(source_id):
+    values = consumer.parse_message("sensor", encode(SENSOR | {"source_id": source_id}), 10_000)
+    assert values["source_id"] == source_id
 
 
 def test_parse_message_accepts_integers_and_converts_to_float():
     values = consumer.parse_message(
         "sensor", b'{"sensor_1": 1, "sensor_2": -2.5, "sensor_3": 0}', 1000
     )
-    assert values == {"sensor_1": 1.0, "sensor_2": -2.5, "sensor_3": 0.0}
-    assert all(type(v) is float for v in values.values())
+    assert values == {"sensor_1": 1.0, "sensor_2": -2.5, "sensor_3": 0.0, "source_id": "unknown"}
+    assert all(type(values[k]) is float for k in ("sensor_1", "sensor_2", "sensor_3"))
 
 
 def test_parse_message_size_limit_is_inclusive():
     raw = encode(SENSOR)
-    assert consumer.parse_message("sensor", raw, len(raw)) == SENSOR
+    assert consumer.parse_message("sensor", raw, len(raw)) == SENSOR | {"source_id": "unknown"}
 
 
 # kafka_client

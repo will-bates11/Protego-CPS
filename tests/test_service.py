@@ -57,13 +57,15 @@ def seed_and_train(storage, model_dir, rows=300):
         )
 
 
-def insert(storage, layer, when, anomalous=False, scenario=None, seed=1):
+def insert(storage, layer, when, anomalous=False, scenario=None, seed=1, source_id=None):
     rng = np.random.default_rng(seed)
     if anomalous:
         record = synthetic.anomalous_record(layer, scenario or synthetic.COORDINATED, rng)
     else:
         record = synthetic.normal_record(layer, rng)
     record["timestamp"] = when
+    if source_id:
+        record["source_id"] = source_id
     storage.insert_records(layer, [record])
 
 
@@ -206,3 +208,19 @@ def test_busy_windows_log_a_warning_once(service, storage, tmp_path, clock, capl
         service.run_cycle()
         service.run_cycle()
     assert caplog.text.count("Consider a shorter CORRELATION_WINDOW_SECONDS") == 1
+
+
+def test_findings_are_per_source(service, storage, tmp_path, clock):
+    seed_and_train(storage, str(tmp_path))
+    when = T0 + timedelta(minutes=10, seconds=5)
+    # A coordinated attack on plc-1, and a lone network anomaly on plc-2.
+    for layer in LAYERS:
+        insert(storage, layer, when, anomalous=True, source_id="plc-1")
+    insert(storage, "network", when, anomalous=True, source_id="plc-2", seed=7)
+    clock.now = T0 + timedelta(minutes=13)
+    findings, _ = service.run_cycle()
+    by_source = {f["source_id"]: f for f in findings}
+    assert by_source["plc-1"]["severity"] == "high"
+    assert by_source["plc-2"]["layers"] == ["network"]
+    assert by_source["plc-2"]["correlated"] is False
+    assert {a["anomaly_details"]["source_id"] for a in storage.anomalies} == {"plc-1", "plc-2"}

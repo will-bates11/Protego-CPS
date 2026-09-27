@@ -22,6 +22,11 @@ TABLES = {
 
 SCHEMA = "cps_data"
 
+# Optional identity of the device, host or service that produced a record.
+DEFAULT_SOURCE_ID = "unknown"
+SOURCE_ID_MAX_LENGTH = 128
+SOURCE_ID_PATTERN = r"[A-Za-z0-9._:-]+"
+
 
 def check_layer(layer):
     """Raise ValueError unless layer is one of LAYERS."""

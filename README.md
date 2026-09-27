@@ -76,10 +76,9 @@ src/protego_cps/
     ingestion/            # Kafka consumers for sensor, network and application data
     processing/           # Preprocessing and feature extraction
     detection/            # Anomaly detection models and cross-layer correlation
-    storage/              # Mock database used when DB_MOCK=true
+    storage/              # PostgreSQL and in-memory storage, schema migrations
     cli/                  # Command-line entry points
     logging_setup.py      # Logging configuration used by the entry points
-sql/database_setup.sql    # PostgreSQL schema
 scripts/                  # Windows helper scripts for Kafka and PostgreSQL
 tests/                    # Test suite
 Dockerfile                # Container image definition
@@ -95,11 +94,13 @@ Installing the package provides these commands:
 |---------|---------|
 | `protego-cps detect` | Ingest from Kafka and detect continuously until stopped |
 | `protego-cps train` | Train all layer models on recently stored records |
+| `protego-cps migrate` | Apply pending database schema migrations |
+| `protego-cps prune --days N` | Delete records and findings older than N days |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
 | `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report |
 | `protego-cps-health` | Check database, directories and Kafka client availability |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
-| `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--interval`, `--seed` and `--rounds` control pacing |
+| `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
 
 Each command can also be run as a module, for example `python -m protego_cps.cli.main detect`.
 
@@ -148,7 +149,7 @@ protego-cps-generate   # requires Kafka
 
 ## Message Format
 
-Each Kafka message value must be a UTF-8 JSON object with numeric fields for its layer. Extra fields are ignored.
+Each Kafka message value must be a UTF-8 JSON object with numeric fields for its layer, and may name the device, host or service that produced it. Other fields are ignored.
 
 | Topic (default) | Required fields |
 |-----------------|-----------------|
@@ -156,7 +157,13 @@ Each Kafka message value must be a UTF-8 JSON object with numeric fields for its
 | `network_data` | `traffic_1`, `traffic_2`, `traffic_3` |
 | `app_data` | `log_1`, `log_2` |
 
-Messages that are too large (`KAFKA_MAX_MESSAGE_BYTES`), not valid UTF-8 JSON objects, missing a field, or carrying a non-numeric, boolean, NaN or infinite value are rejected. A rejected message is logged with its topic, partition, offset and reason (never its content) and skipped; the consumer keeps running.
+Optional in every topic: `source_id`, a string of 1 to 128 characters from `A-Z a-z 0-9 . _ : -`. Records without it belong to the source `unknown`. Anomalies are correlated across layers per source, so give the same `source_id` to the sensor, network and application messages that describe one asset.
+
+Example: `{"source_id": "plc-7", "sensor_1": 49.8, "sensor_2": 50.3, "sensor_3": 50.1}`
+
+The Kafka message timestamp is used as the record's event time.
+
+Messages that are too large (`KAFKA_MAX_MESSAGE_BYTES`), not valid UTF-8 JSON objects, missing a field, carrying a non-numeric, boolean, NaN or infinite value, or an invalid `source_id` are rejected. A rejected message is logged with its topic, partition, offset and reason (never its content) and skipped; the consumer keeps running.
 
 ## Configuration
 

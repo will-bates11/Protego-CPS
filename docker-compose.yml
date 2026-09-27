@@ -46,11 +46,12 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
+      # The schema is created and upgraded by the application's migrations
+      # (DB_AUTO_MIGRATE) rather than an init script.
       # PostgreSQL 18 images keep data under /var/lib/postgresql/<major>/docker.
       # The volume name carries the major version so a volume from another
       # major is never mounted by accident.
       - postgres18_data:/var/lib/postgresql
-      - ./sql/database_setup.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 5s
@@ -120,8 +121,9 @@ services:
 
   test-data-generator:
     build: .
-    # About one round in a hundred carries a labelled anomaly.
-    command: ["protego-cps-generate", "--anomaly-rate", "0.01"]
+    # Three simulated devices; about one round in a hundred per device carries
+    # a labelled anomaly.
+    command: ["protego-cps-generate", "--anomaly-rate", "0.01", "--sources", "3"]
     depends_on:
       kafka:
         condition: service_healthy

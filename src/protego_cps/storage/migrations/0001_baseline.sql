@@ -1,3 +1,5 @@
+-- Baseline schema. Every statement is idempotent so databases created by the
+-- earlier database_setup.sql script are adopted without changes.
 -- Create a schema for CPS data storage
 CREATE SCHEMA IF NOT EXISTS cps_data;
 

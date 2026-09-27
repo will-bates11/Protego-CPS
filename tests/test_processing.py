@@ -199,3 +199,10 @@ def test_calibration_fp_rate_has_a_floor():
     # Force a model that flags nothing.
     pipeline[-1].offset_ = -10.0
     assert calibrate("sensor", detection, train, pipeline)["fp_rate"] >= MIN_FP_RATE
+
+
+def test_score_records_keeps_source_id():
+    train = sensor_frame(50)
+    pipeline = build_pipeline("sensor", IFOREST).fit(train)
+    probe = train.head(2).assign(source_id=["plc-1", "plc-2"])
+    assert score_records(pipeline, probe)["source_id"].tolist() == ["plc-1", "plc-2"]

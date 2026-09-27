@@ -3,20 +3,19 @@ PostgresStorage tests.
 
 The integration tests need a PostgreSQL server and run only when TEST_DB_HOST
 is set; `make integration` starts a throwaway server and sets the variables.
-They create the schema from sql/database_setup.sql and truncate the tables
-before each test, so never point them at a database holding real data.
+They drop and recreate the cps_data schema, so never point them at a
+database holding real data.
 """
 
 import os
+import threading
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import psycopg2
 import pytest
 
-from protego_cps.storage.postgres import PostgresStorage
+from protego_cps.storage.postgres import PostgresStorage, migration_files
 
-SCHEMA_SQL = Path(__file__).resolve().parent.parent / "sql" / "database_setup.sql"
 T0 = datetime(2026, 1, 1, 12, 0, 0)
 
 
@@ -123,16 +122,21 @@ def _connect(database):
     )
 
 
+def _reset_schema(database):
+    conn = _connect(database)
+    with conn, conn.cursor() as cur:
+        cur.execute("DROP SCHEMA IF EXISTS cps_data CASCADE")
+    conn.close()
+
+
 @pytest.fixture(scope="module")
 def pg_storage():
     if not os.environ.get("TEST_DB_HOST"):
         pytest.skip("TEST_DB_HOST not set; run `make integration`")
     database = _database()
-    conn = _connect(database)
-    with conn, conn.cursor() as cur:
-        cur.execute(SCHEMA_SQL.read_text())
-    conn.close()
+    _reset_schema(database)
     store = PostgresStorage(database)
+    store.migrate()
     yield store
     store.close()
 
@@ -149,6 +153,98 @@ def pg(pg_storage):
     return pg_storage
 
 
+def _applied(store):
+    def read(cur):
+        cur.execute("SELECT version, name FROM cps_data.schema_migrations ORDER BY version")
+        return cur.fetchall()
+
+    return store._run(read)
+
+
+def test_migration_files_are_packaged_in_order():
+    files = migration_files()
+    assert [v for v, _, _ in files] == list(range(1, len(files) + 1))
+    assert files[0][1] == "0001_baseline.sql"
+
+
+@pytest.mark.integration
+def test_migrations_are_recorded_and_idempotent(pg):
+    assert [name for _, name in _applied(pg)] == [name for _, name, _ in migration_files()]
+    assert pg.migrate() == []
+
+
+@pytest.mark.integration
+def test_adopts_database_created_by_the_old_setup_script(pg_storage):
+    database = _database()
+    _reset_schema(database)
+    # Databases created before migrations existed ran only the baseline script.
+    conn = _connect(database)
+    with conn, conn.cursor() as cur:
+        cur.execute(migration_files()[0][2])
+        cur.execute(
+            "INSERT INTO cps_data.sensor_data (sensor_1, sensor_2, sensor_3) VALUES (1, 2, 3)"
+        )
+    conn.close()
+    store = PostgresStorage(database)
+    try:
+        assert store.migrate() == [name for _, name, _ in migration_files()]
+        df = store.fetch_records("sensor")
+        assert df["source_id"].tolist() == ["unknown"]
+    finally:
+        store.close()
+
+
+@pytest.mark.integration
+def test_concurrent_migrations_apply_once(pg_storage):
+    database = _database()
+    _reset_schema(database)
+    stores = [PostgresStorage(database) for _ in range(4)]
+    results, errors = [], []
+
+    def run(store):
+        try:
+            results.append(store.migrate())
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(store,)) for store in stores]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for store in stores:
+        store.close()
+    assert errors == []
+    applied = sorted(name for names in results for name in names)
+    assert applied == sorted(name for _, name, _ in migration_files())
+    assert len(_applied(pg_storage)) == len(migration_files())
+
+
+@pytest.mark.integration
+def test_source_id_round_trip(pg):
+    pg.insert_records(
+        "network",
+        [
+            {"traffic_1": 1, "traffic_2": 2, "traffic_3": 3, "source_id": "fw-01"},
+            {"traffic_1": 1, "traffic_2": 2, "traffic_3": 3},
+        ],
+    )
+    assert pg.fetch_records("network")["source_id"].tolist() == ["fw-01", "unknown"]
+
+
+@pytest.mark.integration
+def test_delete_before(pg):
+    pg.insert_records(
+        "sensor",
+        [
+            {"timestamp": T0 + timedelta(days=d), "sensor_1": d, "sensor_2": 0, "sensor_3": 0}
+            for d in range(4)
+        ],
+    )
+    assert pg.delete_before(T0 + timedelta(days=2)) == 2
+    assert pg.fetch_records("sensor")["sensor_1"].tolist() == [2.0, 3.0]
+
+
 @pytest.mark.integration
 def test_insert_and_fetch_round_trip(pg):
     pg.insert_records(
@@ -159,7 +255,7 @@ def test_insert_and_fetch_round_trip(pg):
         ],
     )
     df = pg.fetch_records("sensor")
-    assert list(df.columns) == ["id", "timestamp", "sensor_1", "sensor_2", "sensor_3"]
+    assert list(df.columns) == ["id", "timestamp", "source_id", "sensor_1", "sensor_2", "sensor_3"]
     assert df["id"].tolist() == [1, 2]
     assert df["timestamp"].tolist() == [T0, T0 + timedelta(seconds=1)]
     assert df["sensor_2"].tolist() == [2.5, 5.0]

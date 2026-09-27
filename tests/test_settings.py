@@ -287,3 +287,15 @@ def test_invalid_correlation_settings_rejected(name, value):
 
 def test_numeric_correlation_alpha():
     assert load(DB_MOCK="true", CORRELATION_ALPHA="0.005").correlation["alpha"] == 0.005
+
+
+def test_database_and_service_defaults():
+    s = load(DB_MOCK="true")
+    assert s.database["auto_migrate"] is True
+    assert s.service["retention_days"] == 0.0
+
+
+def test_database_and_service_overrides():
+    s = load(DB_MOCK="true", DB_AUTO_MIGRATE="no", RETENTION_DAYS="90")
+    assert s.database["auto_migrate"] is False
+    assert s.service["retention_days"] == 90.0

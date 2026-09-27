@@ -38,7 +38,7 @@ docker compose logs -f protego-cps
 
 This starts:
 - Kafka 4 as a single-node KRaft broker (no ZooKeeper)
-- PostgreSQL 18, initialized from `sql/database_setup.sql` on first start
+- PostgreSQL 18; the application creates and upgrades the schema through its migrations
 - The detection service (`protego-cps detect`), which ingests continuously and waits for models
 - The test data generator, only with `--profile testdata`
 - The trainer (`protego-cps train`), only when run with `--profile train`
@@ -57,15 +57,15 @@ PostgreSQL data lives in the `postgres18_data` volume; the name carries the majo
 #### 1. Database Setup
 
 ```bash
-# Create PostgreSQL database
-createdb -U postgres cps_data
-
-# Create database user
+# Create the application user and a database it owns
 psql -U postgres -c "CREATE USER cps_user WITH PASSWORD '<database password>';"
+createdb -U postgres -O cps_user cps_data
 
-# Run database schema setup
-psql -U cps_user -d cps_data -f sql/database_setup.sql
+# Create the schema (with the DB_* variables from step 3 exported)
+protego-cps migrate
 ```
+
+`protego-cps detect` and `train` also apply pending migrations at startup unless `DB_AUTO_MIGRATE=false`. See "Schema migrations" below for running with a least-privilege database user.
 
 #### 2. Kafka Setup
 
@@ -123,6 +123,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `DB_PASSWORD` | Database password. Required when `DB_MOCK` is false. Placeholder values such as `secure_password` or `changeme` are rejected. | none |
 | `DB_PASSWORD_FILE` | Path to a file containing the database password, as an alternative to `DB_PASSWORD` | none |
 | `DB_NAME` | Database name | cps_data |
+| `DB_AUTO_MIGRATE` | Apply pending schema migrations when `detect` or `train` starts | true |
 | `KAFKA_BOOTSTRAP_SERVERS` | Comma-separated `host:port` list | localhost:9092 |
 | `KAFKA_TOPIC_SENSOR` | Sensor data topic | sensor_data |
 | `KAFKA_TOPIC_NETWORK` | Network data topic | network_data |
@@ -155,6 +156,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `TRAIN_WINDOW_HOURS` | How far back `protego-cps train` reads records | 24 |
 | `TRAIN_MIN_RECORDS` | Minimum records per layer to train | 50 |
 | `TRAIN_MAX_RECORDS` | Maximum records per layer to train on | 200000 |
+| `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service); 0 keeps everything | 0 |
 | `MODEL_SIGNING_KEY` | Secret of at least 32 characters used to sign and verify model files. Required by `protego-cps detect`, `train` and `demo`. | none |
 | `MODEL_SIGNING_KEY_FILE` | Path to a file containing the signing key, as an alternative to `MODEL_SIGNING_KEY` | none |
 
@@ -171,6 +173,16 @@ Until all three models exist the service keeps ingesting and logs that it is wai
 `protego-cps train` trains every layer on the records stored in the last `TRAIN_WINDOW_HOURS` and fails without writing anything if any layer has fewer than `TRAIN_MIN_RECORDS`. Train on a period believed to be free of attacks: the threshold assumes the training data is normal.
 
 Each stored finding has `anomaly_layer` set to the layers involved (for example `sensor,network`) and `anomaly_details` holding the finding as JSON (window, severity, correlated flag, and per-layer counts, lowest scores and record ids).
+
+## Schema migrations
+
+The database schema is defined by numbered SQL migrations shipped with the application (`src/protego_cps/storage/migrations/`). `protego-cps migrate` applies any that are missing and records them in `cps_data.schema_migrations`. Each migration runs in its own transaction under a PostgreSQL advisory lock, so services starting at the same time apply it exactly once. Databases created by the earlier `database_setup.sql` script are adopted: the baseline migration only creates what is missing.
+
+By default `protego-cps detect` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, set `DB_AUTO_MIGRATE=false` for the services, give their user only `SELECT, INSERT, DELETE` on the `cps_data` tables and `USAGE` on the schema and sequences, and run `protego-cps migrate` as the owning user during deployments.
+
+## Retention
+
+`protego-cps prune --days N` deletes records and findings older than N days. With `RETENTION_DAYS` set, the detection service does the same once an hour. By default data is kept forever.
 
 ## Ingestion and storage
 
@@ -201,6 +213,8 @@ Records are grouped into fixed windows of `CORRELATION_WINDOW_SECONDS`, aligned 
 Each window with a significant layer becomes a finding with the layers involved and, per layer, the anomaly count, record count, lowest score, tail probability, strong flag and up to 100 record ids. Severity is `high` when all three layers are significant, `medium` for two, and `low` for one. A finding is `correlated` when at least `CORRELATION_MIN_LAYERS` layers are significant. Windows whose anomalies are consistent with ordinary false positives produce no finding.
 
 On the synthetic evaluation, correlated false alarms stay under about 1% of normal windows up to about 60 records per layer per window, with every coordinated attack detected. Above that they rise, reaching about 8% at 300 records per window, because each record gets its own chance to look like a strong anomaly. Size the window so each layer has roughly 60 records or fewer in it (for example 12 seconds at 5 readings per second). The detection service logs a warning when a window holds more than 120 records for a layer.
+
+Correlation is per source: records with the same `source_id` (see the message format in the README) are compared across layers, and each finding names its source. Different sources in the same window do not correlate with each other, and record counts are per source. Records without a `source_id` share the source `unknown`.
 
 Windows are fixed, so related anomalies on either side of a window boundary fall into different windows. Keep the window comfortably larger than the expected delay between layers.
 
@@ -314,18 +328,19 @@ tar -czf logs_backup_$(date +%Y%m%d).tar.gz logs/
 
 ### Upgrading PostgreSQL to a new major version
 
-A new major version cannot start on a data directory written by an older one, and Dependabot is configured not to propose major upgrades for this reason. The schema is recreated by `sql/database_setup.sql` on a new volume, so only the data needs to move:
+A new major version cannot start on a data directory written by an older one, and Dependabot is configured not to propose major upgrades for this reason. The schema is recreated by the application's migrations on a new volume, so only the data needs to move:
 
 ```bash
 # 1. Dump the application data from the running database
-docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --data-only --schema=cps_data' > cps_data_backup.sql
+docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --data-only --schema=cps_data --exclude-table-data=cps_data.schema_migrations' > cps_data_backup.sql
 
 # 2. Stop the stack, then in docker-compose.yml pin the new image (version and
 #    digest) and rename the volume, for example postgres18_data -> postgres19_data
 docker compose down
 
-# 3. Start PostgreSQL alone; the new volume is initialized with the schema
+# 3. Start PostgreSQL alone and create the schema on the new volume
 docker compose up -d postgres
+docker compose run --rm --no-deps protego-cps protego-cps migrate
 
 # 4. Once it reports healthy, load the data
 docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < cps_data_backup.sql
