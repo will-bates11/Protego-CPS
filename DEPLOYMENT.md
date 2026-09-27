@@ -127,6 +127,32 @@ protego-cps detect
 protego-cps train
 ```
 
+### Option 3: Windows without Docker
+
+Requires Python 3.11+, Java 17+ on `PATH`, Windows 10 1803 or later (for `tar`), and a PostgreSQL server.
+
+```bat
+REM Install the application
+python -m venv .venv
+.venv\Scripts\activate
+pip install .
+
+REM Download Kafka 4.3.1 into .\kafka, verify its SHA-512 checksum and format KRaft storage
+powershell -ExecutionPolicy Bypass -File scripts\setup_kafka.ps1
+
+REM Start the broker in a new window and create the topics
+scripts\start_kafka.bat
+
+REM Set DB_HOST, DB_USER, DB_PASSWORD, DB_NAME and MODEL_SIGNING_KEY, then create the schema
+scripts\setup_database.bat
+
+REM Start detection and the test data generator, then train once data has arrived
+scripts\run_project.bat
+protego-cps train
+```
+
+`setup_kafka.ps1` accepts `-Version`, `-Destination` and `-Mirror`. It refuses to install when the archive does not match Apache's published checksum. On Windows, stop `protego-cps detect` with Ctrl+C. Docker Desktop or WSL with the compose stack remains the simpler option.
+
 ## Environment Variables
 
 Configuration is validated at startup. Invalid or missing values stop the process with a one-line error that names the variable (exit status 2); secret values are never printed.

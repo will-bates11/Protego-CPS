@@ -505,3 +505,32 @@ def test_generator_sends_every_layer_per_source(monkeypatch):
         for i in (1, 2)
         for topic in ("sensor_data", "network_data", "app_data")
     )
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_detect_runs_without_signal_handler_support(storage, monkeypatch):
+    # Windows event loops raise NotImplementedError for add_signal_handler.
+    def unsupported(self, *args):
+        raise NotImplementedError
+
+    unix_loop = getattr(asyncio, "unix_events", None)
+    if unix_loop is not None:
+        monkeypatch.setattr(unix_loop._UnixSelectorEventLoop, "add_signal_handler", unsupported)
+    monkeypatch.setitem(main.STATUS, "port", 0)
+
+    async def cancelled(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(main, "detect_forever", cancelled)
+    assert main.main(["detect", "--no-ingest"]) == 0
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_detect_handles_keyboard_interrupt(storage, monkeypatch):
+    monkeypatch.setitem(main.STATUS, "port", 0)
+
+    async def interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(main, "detect_forever", interrupted)
+    assert main.main(["detect", "--no-ingest"]) == 0
