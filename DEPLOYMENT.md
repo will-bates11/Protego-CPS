@@ -144,6 +144,7 @@ Trained models are stored with joblib, which uses Python pickle; loading a pickl
 3. **Enable TLS**: Set `KAFKA_SECURITY_PROTOCOL=SASL_SSL` (or `SSL`) with the matching `KAFKA_SSL_*` and `KAFKA_SASL_*` settings. PostgreSQL TLS is not yet configurable from the application.
 4. **Network isolation**: Use firewalls and VPCs to isolate services
 5. **Least privilege**: Ensure database user has minimal required permissions
+6. **Container image**: The image runs as an unprivileged user (uid 10001), contains only the installed application, and defines a `HEALTHCHECK` that runs `protego-cps-health`. Build it with `make docker`, which also verifies these properties.
 
 ### High Availability
 
