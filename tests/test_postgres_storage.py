@@ -190,6 +190,8 @@ def test_adopts_database_created_by_the_old_setup_script(pg_storage):
         assert store.migrate() == [name for _, name, _ in migration_files()]
         df = store.fetch_records("sensor")
         assert df["source_id"].tolist() == ["unknown"]
+        # Existing measurements are copied into the measurements column.
+        assert df[["sensor_1", "sensor_2", "sensor_3"]].values.tolist() == [[1.0, 2.0, 3.0]]
     finally:
         store.close()
 
@@ -325,6 +327,43 @@ def test_reconnects_after_server_side_disconnect(pg):
     admin.close()
     # The pooled connection is now dead; the operation retries on a new one.
     assert pg.count("sensor") == 1
+
+
+@pytest.mark.integration
+def test_configured_fields_round_trip(pg):
+    custom = PostgresStorage(_database(), fields={**pg.fields, "sensor": ("temp", "flow")})
+    try:
+        custom.insert_records(
+            "sensor",
+            [
+                {"temp": 71.5, "flow": 3.0, "timestamp": T0, "source_id": "pump-1"},
+                # Stored before a field was added to the definition.
+                {"temp": 70.0, "timestamp": T0},
+            ],
+        )
+        df = custom.fetch_records("sensor")
+        assert list(df.columns) == ["id", "timestamp", "source_id", "temp", "flow"]
+        assert df["temp"].tolist() == [71.5, 70.0]
+        assert df["flow"].iloc[0] == 3.0 and df["flow"].isna().iloc[1]
+
+        def stored(cur):
+            cur.execute("SELECT measurements, sensor_1 FROM cps_data.sensor_data ORDER BY id")
+            return cur.fetchall()
+
+        assert custom._run(stored)[0] == ({"temp": 71.5, "flow": 3.0}, None)
+
+        # A non-numeric value written by other means reads as missing.
+        def tamper(cur):
+            cur.execute(
+                "UPDATE cps_data.sensor_data SET measurements = "
+                """'{"temp": "hot", "flow": 1}'::jsonb WHERE id = 1"""
+            )
+
+        custom._run(tamper)
+        df = custom.fetch_records("sensor")
+        assert df["temp"].isna().iloc[0] and df["flow"].iloc[0] == 1.0
+    finally:
+        custom.close()
 
 
 @pytest.mark.integration

@@ -185,6 +185,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `LOG_FILE` | Log file path; empty disables file logging (logs always go to stderr) | logs/cps_detection.log |
 | `LOG_LEVEL` | DEBUG, INFO, WARNING, ERROR or CRITICAL | INFO |
 | `MODEL_DIR` | Directory for trained models | models |
+| `FEATURES_FILE` | JSON file defining each layer's measurement fields and history features; see "Measurement fields and features". Unset: the built-in fields and features. | none |
 | `DEVICE_CLASSES_FILE` | JSON file assigning sources to device classes that get their own models; see "Device classes". Unset: one shared model per layer. | none |
 | `DETECTOR` | `isolation_forest` or `one_class_svm` | isolation_forest |
 | `DETECTOR_CONTAMINATION` | Isolation Forest: share of training records treated as anomalous when setting the threshold, i.e. the target false positive rate (0.0001-0.5), or `auto` | 0.01 |
@@ -307,6 +308,8 @@ By default `protego-cps detect` and `train` run the migrations at startup, which
 
 Each layer's consumer reads messages in batches of up to `INGEST_BATCH_SIZE`, stores the batch's valid records in one database transaction, and then commits the batch's Kafka offsets. Delivery is at least once: if storage fails, the offsets are not committed and the batch is consumed again after a restart, so a crash can produce duplicate rows but never lost ones.
 
+Each record's measurements are stored as a JSON object in the `measurements` column (migration 0003 copied existing rows into it; the older fixed columns are no longer written). Reading a configured field that a record lacks, or that is not a number, gives a missing value, which models impute.
+
 Records keep the Kafka message timestamp as their event time. Timestamps are set by producers, so one more than five minutes in the future is replaced with the ingest time.
 
 With `DB_MOCK=true` records live in memory in the current process only and are lost on exit.
@@ -315,12 +318,41 @@ With `DB_MOCK=true` records live in memory in the current process only and are l
 
 Each layer has one shared model file (`<layer>_model.pkl`), plus optional per-class model files (see "Device classes"), each holding a fitted scikit-learn pipeline:
 
-1. Feature derivation by column name (for example the mean and spread of the three sensor readings).
+1. Feature derivation by name from the layer's feature definition (see "Measurement fields and features"), for example the mean and spread of the three sensor readings.
 2. Median imputation of missing values.
 3. Robust scaling, fitted on the training data. A constant column scales to zero rather than producing NaN.
 4. The detector (`DETECTOR`).
 
-The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did, and a record's score does not depend on which other records are scored with it. The file also records the layer, device class (none for shared models), feature names, detector settings, and the id and time range of the training records. Loading a model for the wrong layer, or one trained on a different feature set, is refused with a request to retrain.
+The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did. Without history features a record's score depends only on that record; with them, also on its source's earlier records. The file also records the layer, device class (none for shared models), feature definition and names, detector settings, and the id and time range of the training records. Loading a model for the wrong layer, or one trained with a different feature definition, is refused with a message listing both feature sets and asking to retrain.
+
+## Measurement fields and features
+
+By default each layer has its built-in fields (see the message format in the README) and derived values computed from each record: the mean and spread of the sensor readings, the sum and maximum of the traffic values, and the difference between the two log values. `FEATURES_FILE` names a JSON file that changes the fields of any layer and adds history features computed from each source's earlier records:
+
+```json
+{
+  "sensor": {
+    "fields": ["temperature", "pressure", "flow"],
+    "history": [
+      {"type": "rolling_mean", "records": 20},
+      {"type": "rolling_std", "records": 20}
+    ]
+  },
+  "network": {"history": [{"type": "interval"}]}
+}
+```
+
+- `fields`: the numeric fields every message for the layer must carry; messages without them are rejected. Names are lowercase letters, digits and `_`, starting with a letter, up to 63 characters (not `id`, `timestamp`, `source_id` and a few other reserved names), at most 32 per layer. Omit `fields` to keep the built-in fields and their derived values; custom fields have no derived values of their own.
+- `history`, up to 16 entries: `delta` (change since the source's previous record), `rolling_mean` and `rolling_std` over the source's last `records` records (2 to 1000, including the current record), each computed per field, and `interval` (seconds since the source's previous record), once per layer.
+- Layers not in the file keep their defaults. The file is validated at startup (at most 256 KiB).
+
+History is computed per `source_id` in event-time order. A source's first records, before enough earlier ones exist, get missing values, which are imputed. The detection service keeps the latest records of up to 10,000 sources between cycles to continue their history; after a restart, or for a source not seen for a while, history starts afresh.
+
+Changing the definition changes the models' inputs, so retrain afterwards: until then the detection service refuses the old models and reports not ready. Give the trainer and the detection service the same file, and update producers first, since messages without the new fields are rejected. Records store only the fields configured when they arrived. Training leaves out records that lack any configured field (and logs how many), so a model for new fields can be trained once enough records with them have been ingested (`TRAIN_MIN_RECORDS` within `TRAIN_WINDOW_HOURS`).
+
+Choose history features sparingly. `protego-cps evaluate --history` compares per-record features with the mean and standard deviation of the last 20 readings on a sensor, over slow drifts (the process value creeps up by 1.7 standard deviations, so every reading stays plausible) and frozen sensors (one normal reading repeated). Over five seeds the per-record model detected none of the 92 drifts and 96 freezes, and the history model detected 77% of the drifts and 71% of the freezes, with the false positive rate still about 1%. Adding the change since the previous reading as well, or using 10 readings instead of 20, detected fewer (29 to 55%), because every extra feature dilutes Isolation Forest.
+
+`protego-cps-generate` and `protego-cps demo` produce the built-in fields only and refuse to run when `FEATURES_FILE` defines other fields; `protego-cps evaluate` always uses the built-in definitions.
 
 ## Device classes
 
@@ -346,7 +378,7 @@ The detection service scores each record with its class's model when one is load
 
 `protego-cps evaluate --device-classes` compares the two approaches on synthetic data from a pump and a boiler (six times larger), where the attack gives the pump values that are normal for a boiler. On the default settings the shared model detects none of these attacks and per-class models detect all of them, at a similar false positive rate.
 
-With compose, mount the file (readable by uid 10001) into the detection service and the trainer, for example in a `docker-compose.override.yml`:
+With compose, mount the file (readable by uid 10001) into the detection service and the trainer, for example in a `docker-compose.override.yml` (`FEATURES_FILE` is mounted the same way):
 
 ```yaml
 services:

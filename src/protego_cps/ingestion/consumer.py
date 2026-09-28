@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from protego_cps import metrics
-from protego_cps.config.settings import INGESTION, KAFKA
+from protego_cps.config.settings import FEATURES, INGESTION, KAFKA
 from protego_cps.layers import (
     DEFAULT_SOURCE_ID,
     FIELDS,
@@ -51,12 +51,16 @@ def _reject_constant(name):
     raise MessageRejected("non_finite_value")
 
 
-def parse_message(layer: str, raw: bytes | None, max_bytes: int) -> dict[str, float | str]:
+def parse_message(
+    layer: str, raw: bytes | None, max_bytes: int, fields: tuple[str, ...] | None = None
+) -> dict[str, float | str]:
     """
     Decode and validate one Kafka message value.
     :param layer: "sensor", "network" or "application".
     :param raw: Raw message value (bytes or None).
     :param max_bytes: Largest accepted message size.
+    :param fields: The layer's required fields; defaults to the configured ones
+        (FEATURES_FILE, or the built-in fields).
     :return: Dict of the layer's fields as floats plus "source_id" (the
         message's source_id, or DEFAULT_SOURCE_ID when absent).
     :raises MessageRejected: With a short reason code if the message is invalid.
@@ -77,7 +81,7 @@ def parse_message(layer: str, raw: bytes | None, max_bytes: int) -> dict[str, fl
         raise MessageRejected("not_an_object")
 
     values: dict[str, float | str] = {}
-    for name in FIELDS[layer]:
+    for name in FEATURES[layer].fields if fields is None else fields:
         if name not in payload:
             raise MessageRejected("missing_field")
         value = payload[name]

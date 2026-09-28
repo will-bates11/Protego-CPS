@@ -42,8 +42,9 @@ from protego_cps.detection.correlation import (
     window_totals,
 )
 from protego_cps.device_classes import DeviceClassifier
+from protego_cps.feature_config import DEFAULTS
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
-from protego_cps.processing.features import score_records
+from protego_cps.processing.features import add_history, score_records
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,23 @@ def _utcnow():
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+# Sources whose latest records are kept to continue history features.
+MAX_HISTORY_SOURCES = 10_000
+
+
+def _latest_per_source(frame, depth):
+    """The last `depth` records of each source, for the most recently seen sources."""
+    sources = (
+        frame["source_id"].astype(str) if "source_id" in frame else pd.Series("", index=frame.index)
+    )
+    keys = frame.assign(_source=sources).sort_values(["_source", "timestamp", "id"], kind="stable")
+    tail = keys.groupby("_source", sort=False).tail(depth)
+    if tail["_source"].nunique() > MAX_HISTORY_SOURCES:
+        recent = tail.groupby("_source")["timestamp"].max().nlargest(MAX_HISTORY_SOURCES).index
+        tail = tail[tail["_source"].isin(recent)]
+    return tail.drop(columns="_source").reset_index(drop=True)
+
+
 class DetectionService:
     def __init__(
         self,
@@ -66,6 +84,7 @@ class DetectionService:
         max_records=10000,
         clock=_utcnow,
         device_classes=None,
+        features=None,
     ):
         self.storage = storage
         self.model_dir = model_dir
@@ -81,6 +100,10 @@ class DetectionService:
         self.max_records = max_records
         self.clock = clock
         self.classifier = DeviceClassifier(device_classes)
+        # Layer -> LayerFeatures; models trained with another definition are refused.
+        self.features = dict(features or DEFAULTS)
+        # Per layer, each source's latest records, to continue history features.
+        self._tails: dict[str, pd.DataFrame] = {}
         self.bundles = {}
         # (layer, device class) -> bundle, for classes with a verified model.
         self.class_bundles: dict[tuple[str, str], dict[str, Any]] = {}
@@ -150,7 +173,11 @@ class DetectionService:
         name = layer if device_class is None else f"{layer} ({device_class})"
         try:
             bundle = load_layer_model(
-                layer, path, signing_key=self.signing_key, device_class=device_class
+                layer,
+                path,
+                signing_key=self.signing_key,
+                device_class=device_class,
+                features=self.features[layer],
             )
         except (FileNotFoundError, ModelIntegrityError, ModelMismatchError) as e:
             logger.error("Not using %s model: %s", name, e)
@@ -194,8 +221,32 @@ class DetectionService:
         has_model = classes.map(lambda c: c is not None and (layer, c) in self.class_bundles)
         return classes.where(has_model.astype(bool), None)
 
+    def _with_history(self, layer, records):
+        """
+        Add history features, continuing each source's history from earlier batches.
+
+        The latest records of each source (as many as the history needs) are
+        kept between cycles for at most MAX_HISTORY_SOURCES sources; a source
+        seen again after being dropped, or after a restart, starts its history
+        afresh, and the missing values are imputed.
+        """
+        features = self.features[layer]
+        if not features.history:
+            return records
+        tail = self._tails.get(layer)
+        frame = pd.concat(
+            [tail, records] if tail is not None and not tail.empty else [records],
+            ignore_index=True,
+        )
+        enriched = add_history(frame, layer, features)
+        result = enriched.iloc[len(frame) - len(records) :].copy()
+        result.index = records.index
+        self._tails[layer] = _latest_per_source(frame, features.history_depth())
+        return result
+
     def _score(self, layer, records):
         """Score records with their class models, falling back to the shared model."""
+        records = self._with_history(layer, records)
         if not self.class_bundles:
             scored = score_records(self.bundles[layer]["pipeline"], records)
             scored["device_class"] = None

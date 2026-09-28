@@ -23,6 +23,7 @@ from protego_cps.config.settings import (
     DATABASE,
     DETECTION,
     DEVICE_CLASSES,
+    FEATURES,
     LOGGING,
     MODEL_DIR,
     MODEL_SIGNING_KEY,
@@ -39,10 +40,12 @@ from protego_cps.detection.anomaly_detection import (
 from protego_cps.detection.evaluation import (
     evaluate,
     evaluate_device_classes,
+    evaluate_history,
     evaluate_windowing,
 )
 from protego_cps.detection.service import DetectionService
 from protego_cps.device_classes import DeviceClassifier
+from protego_cps.feature_config import custom_field_layers
 from protego_cps.ingestion.consumer import consume_layer
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.logging_setup import configure_logging
@@ -71,7 +74,8 @@ def train_models(storage, now=None):
     """
     Train every layer on the records stored in the last TRAIN_WINDOW_HOURS.
 
-    Each layer always gets a shared model trained on all its records. When
+    Each layer always gets a shared model trained on all its records that
+    carry every configured field. When
     DEVICE_CLASSES_FILE defines device classes, each (layer, class) with at
     least TRAIN_MIN_RECORDS records also gets its own model; other classes,
     and classes no longer defined, have any earlier model removed so their
@@ -91,6 +95,18 @@ def train_models(storage, now=None):
         )
         for layer in LAYERS
     }
+    for layer, frame in frames.items():
+        # Records stored before the fields changed lack them; they would only
+        # teach the model imputed values.
+        fields = list(FEATURES[layer].fields)
+        complete = frame[fields].notna().all(axis=1)
+        if not complete.all():
+            logger.warning(
+                "%s: %d records lack configured fields and are not used for training",
+                layer,
+                int((~complete).sum()),
+            )
+            frames[layer] = frame[complete.to_numpy(dtype=bool)]
     short = [f"{layer} has {len(frame)}" for layer, frame in frames.items() if len(frame) < minimum]
     if short:
         raise TrainingDataError(
@@ -136,6 +152,7 @@ def train_models(storage, now=None):
             DETECTION,
             model_path=model_path(MODEL_DIR, layer),
             signing_key=MODEL_SIGNING_KEY,
+            features=FEATURES[layer],
         )
         for layer, frame in frames.items()
     }
@@ -147,6 +164,7 @@ def train_models(storage, now=None):
             model_path=model_path(MODEL_DIR, layer, device_class),
             signing_key=MODEL_SIGNING_KEY,
             device_class=device_class,
+            features=FEATURES[layer],
         )
         logger.info(
             "Trained %s model for device class %s on %d records",
@@ -197,6 +215,7 @@ def _service(storage):
         CORRELATION,
         max_records=SERVICE["detect_max_records"],
         device_classes=DEVICE_CLASSES,
+        features=FEATURES,
     )
 
 
@@ -414,6 +433,13 @@ def cmd_demo(args):
     if not DATABASE["mock"]:
         logger.error("The demo writes synthetic data and only runs with DB_MOCK=true")
         return EXIT_CONFIG
+    custom = custom_field_layers(FEATURES)
+    if custom:
+        logger.error(
+            "The demo uses the built-in fields, but FEATURES_FILE defines other fields for: %s",
+            ", ".join(custom),
+        )
+        return EXIT_CONFIG
     summary = run_demo(seed=args.seed)
     print(json.dumps(summary, indent=2, sort_keys=True))
     return EXIT_OK
@@ -423,8 +449,8 @@ def cmd_demo(args):
 
 
 def cmd_evaluate(args):
-    if args.device_classes and args.windowing:
-        print("Use only one of --device-classes and --windowing", file=sys.stderr)
+    if sum((args.device_classes, args.windowing, args.history)) > 1:
+        print("Use only one of --device-classes, --windowing and --history", file=sys.stderr)
         return EXIT_CONFIG
     if args.device_classes:
         report = evaluate_device_classes(
@@ -432,6 +458,9 @@ def cmd_evaluate(args):
         )
     elif args.windowing:
         report = evaluate_windowing(DETECTION, CORRELATION, seed=args.seed, windows=args.windows)
+    elif args.history:
+        # --windows sets the timeline length at 12 readings per window.
+        report = evaluate_history(DETECTION, seed=args.seed, records=12 * args.windows)
     else:
         report = evaluate(DETECTION, CORRELATION, seed=args.seed, windows=args.windows)
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -516,6 +545,12 @@ def parse_args(argv=None):
         action="store_true",
         help="compare tumbling and sliding correlation windows, including attacks "
         "that straddle a window boundary",
+    )
+    evaluate_parser.add_argument(
+        "--history",
+        action="store_true",
+        help="compare per-record sensor features with history features on slow drift "
+        "and frozen sensor scenarios",
     )
     return parser.parse_args(argv)
 

@@ -14,8 +14,9 @@ import pandas as pd
 import sklearn
 
 from protego_cps.device_classes import CLASS_NAME
+from protego_cps.feature_config import DEFAULTS, LayerFeatures
 from protego_cps.layers import LAYERS, check_layer
-from protego_cps.processing.features import FEATURE_NAMES, build_pipeline, calibrate
+from protego_cps.processing.features import build_pipeline, calibrate
 
 logger = logging.getLogger(__name__)
 
@@ -208,9 +209,11 @@ def train_layer(
     model_path: str,
     signing_key: bytes | None,
     device_class: str | None = None,
+    features: LayerFeatures | None = None,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
+    :param features: The layer's feature definition; the built-in one when None.
     :param records: Stored records for the layer (id, timestamp and fields).
     :param detection: DETECTION settings dict.
     :param device_class: The device class the records belong to, or None for
@@ -223,14 +226,16 @@ def train_layer(
         raise ValueError(f"No {layer} records to train on")
     label = layer if device_class is None else f"{layer} ({device_class})"
     logger.info("Training %s model on %d records", label, len(records))
-    pipeline = build_pipeline(layer, detection)
+    features = features or DEFAULTS[layer]
+    pipeline = build_pipeline(layer, detection, features)
     pipeline.fit(records)
-    calibration = calibrate(layer, detection, records, pipeline)
+    calibration = calibrate(layer, detection, records, pipeline, features)
     bundle = {
         "format": BUNDLE_FORMAT,
         "layer": layer,
         "device_class": device_class,
-        "feature_names": list(FEATURE_NAMES[layer]),
+        "features": features.as_dict(),
+        "feature_names": list(features.feature_names(layer)),
         "detection": dict(detection),
         "pipeline": pipeline,
         "calibration": calibration,
@@ -246,16 +251,26 @@ def train_layer(
     return bundle
 
 
+def _summary(names):
+    if not isinstance(names, list):
+        return "(unknown)"
+    shown = ", ".join(str(n) for n in names[:8])
+    return f"[{shown}{', ...' if len(names) > 8 else ''}]"
+
+
 def load_layer_model(
     layer: str,
     model_path: str,
     *,
     signing_key: bytes | None,
     device_class: str | None = None,
+    features: LayerFeatures | None = None,
 ) -> dict[str, Any]:
     """
     Load and check a layer's bundle.
     :param device_class: The class the bundle must be for, or None for a shared model.
+    :param features: The feature definition the bundle must have been trained with;
+        the built-in one when None.
     :raises ModelIntegrityError: If verification fails (see load_model).
     :raises ModelMismatchError: If the bundle is for another layer, device class,
         format or feature set.
@@ -271,6 +286,11 @@ def load_layer_model(
         raise ModelMismatchError(
             f"{model_path} is for device class {bundle.get('device_class')!r}, not {device_class!r}"
         )
-    if bundle.get("feature_names") != list(FEATURE_NAMES[layer]):
-        raise ModelMismatchError(f"{model_path} was trained on different features; retrain")
+    expected = list((features or DEFAULTS[layer]).feature_names(layer))
+    trained = bundle.get("feature_names")
+    if trained != expected:
+        raise ModelMismatchError(
+            f"{model_path} was trained on features {_summary(trained)} but the configured "
+            f"definition has {_summary(expected)}; retrain with `protego-cps train`"
+        )
     return bundle

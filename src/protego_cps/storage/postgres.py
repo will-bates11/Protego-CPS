@@ -40,10 +40,13 @@ def migration_files() -> list[tuple[int, str, str]]:
 
 
 class PostgresStorage:
-    def __init__(self, database, max_connections=4, connect_timeout=10):
+    def __init__(self, database, max_connections=4, connect_timeout=10, fields=None):
         """
         :param database: Database settings dict (host, port, user, password, db_name).
+        :param fields: Mapping of layer to its measurement field names (defaults to
+            the built-in fields). Records store them in the measurements column.
         """
+        self.fields = {layer: tuple(names) for layer, names in (fields or FIELDS).items()}
         self._pool = pool.ThreadedConnectionPool(
             1,
             max_connections,
@@ -77,7 +80,8 @@ class PostgresStorage:
         check_layer(layer)
         if not records:
             return
-        columns = ["timestamp", "source_id", *FIELDS[layer]]
+        fields = self.fields[layer]
+        columns = ["timestamp", "source_id", "measurements"]
         query = sql.SQL("INSERT INTO {}.{} ({}) VALUES %s").format(
             sql.Identifier(SCHEMA),
             sql.Identifier(TABLES[layer]),
@@ -87,16 +91,12 @@ class PostgresStorage:
             (
                 r.get("timestamp"),
                 r.get("source_id") or DEFAULT_SOURCE_ID,
-                *(float(r[name]) for name in FIELDS[layer]),
+                json.dumps({name: float(r[name]) for name in fields if name in r}),
             )
             for r in records
         ]
         # An explicit NULL would bypass the column default, so fill in the time here.
-        template = (
-            "(COALESCE(%s, (now() AT TIME ZONE 'UTC')), %s, "
-            + ", ".join(["%s"] * len(FIELDS[layer]))
-            + ")"
-        )
+        template = "(COALESCE(%s, (now() AT TIME ZONE 'UTC')), %s, %s::jsonb)"
 
         def operation(cur):
             execute_values(cur, query.as_string(cur), rows, template=template, page_size=1000)
@@ -113,7 +113,18 @@ class PostgresStorage:
     ) -> pd.DataFrame:
         """Return a layer's records ordered by id, filtered by time window and/or id."""
         check_layer(layer)
-        columns = ["id", "timestamp", "source_id", *FIELDS[layer]]
+        fields = self.fields[layer]
+        columns = ["id", "timestamp", "source_id", *fields]
+        # Missing or non-numeric values read as NULL, which becomes NaN.
+        selected = [sql.Identifier(name) for name in ("id", "timestamp", "source_id")] + [
+            sql.SQL(
+                "CASE WHEN jsonb_typeof({m} -> {key}) = 'number' "
+                "THEN ({m} ->> {key})::double precision END AS {alias}"
+            ).format(
+                m=sql.Identifier("measurements"), key=sql.Literal(name), alias=sql.Identifier(name)
+            )
+            for name in fields
+        ]
         conditions = []
         params: list[Any] = []
         if since is not None:
@@ -129,7 +140,7 @@ class PostgresStorage:
             sql.SQL(" WHERE ") + sql.SQL(" AND ").join(conditions) if conditions else sql.SQL("")
         )
         query = sql.SQL("SELECT {} FROM {}.{}{} ORDER BY {}").format(
-            sql.SQL(", ").join(map(sql.Identifier, columns)),
+            sql.SQL(", ").join(selected),
             sql.Identifier(SCHEMA),
             sql.Identifier(TABLES[layer]),
             where,
@@ -143,7 +154,8 @@ class PostgresStorage:
             cur.execute(query, params)
             return cur.fetchall()
 
-        return pd.DataFrame(self._run(operation), columns=columns)
+        frame = pd.DataFrame(self._run(operation), columns=columns)
+        return frame.astype({name: float for name in fields})
 
     def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None:
         """Store detection results in cps_data.anomalies."""

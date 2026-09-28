@@ -44,6 +44,8 @@ class Settings:
     alerts: dict = field(default_factory=dict)
     # Device class name -> source_id patterns; empty when DEVICE_CLASSES_FILE is unset.
     device_classes: dict = field(default_factory=dict)
+    # Layer -> LayerFeatures; the built-in definitions when FEATURES_FILE is unset.
+    features: dict = field(default_factory=dict)
     # Excluded from repr so the key never appears in logs or tracebacks.
     model_signing_key: bytes | None = field(default=None, repr=False)
 
@@ -333,6 +335,18 @@ def _device_classes(env):
         raise ConfigError(f"DEVICE_CLASSES_FILE is invalid: {e}") from None
 
 
+def _features(env):
+    from protego_cps.feature_config import DEFAULTS, load_features
+
+    path = _get(env, "FEATURES_FILE", "")
+    if not path:
+        return dict(DEFAULTS)
+    try:
+        return load_features(path)
+    except ValueError as e:
+        raise ConfigError(f"FEATURES_FILE is invalid: {e}") from None
+
+
 def _signing_key(env):
     key = _secret(env, "MODEL_SIGNING_KEY")
     if not key:
@@ -362,6 +376,7 @@ def load_settings(env=None):
         status=_status(env),
         alerts=_alerts(env),
         device_classes=_device_classes(env),
+        features=_features(env),
         model_signing_key=_signing_key(env),
     )
 
@@ -383,3 +398,4 @@ SERVICE = SETTINGS.service
 STATUS = SETTINGS.status
 ALERTS = SETTINGS.alerts
 DEVICE_CLASSES = SETTINGS.device_classes
+FEATURES = SETTINGS.features

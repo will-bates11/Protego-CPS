@@ -22,43 +22,114 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, RobustScaler
 from sklearn.svm import OneClassSVM
 
+from protego_cps.feature_config import BUILTIN_DERIVED, DEFAULTS, LayerFeatures
 from protego_cps.layers import FIELDS, check_layer
 
-DERIVED = {
-    "sensor": ("sensor_mean", "sensor_std"),
-    "network": ("traffic_sum", "traffic_max"),
-    "application": ("log_diff",),
-}
+DERIVED = BUILTIN_DERIVED
 
-FEATURE_NAMES = {layer: (*FIELDS[layer], *DERIVED[layer]) for layer in FIELDS}
+# Feature names of the built-in definitions.
+FEATURE_NAMES = {layer: DEFAULTS[layer].feature_names(layer) for layer in FIELDS}
 
 
-def derive_features(df: pd.DataFrame, layer: str) -> pd.DataFrame:
+def _definition(layer: str, spec: dict[str, Any] | LayerFeatures | None) -> LayerFeatures:
+    check_layer(layer)
+    if spec is None:
+        return DEFAULTS[layer]
+    if isinstance(spec, LayerFeatures):
+        return spec
+    return LayerFeatures.from_dict(spec)
+
+
+def add_history(
+    df: pd.DataFrame, layer: str, spec: dict[str, Any] | LayerFeatures | None = None
+) -> pd.DataFrame:
+    """
+    Return df with the definition's history features added as columns.
+
+    History is computed per source_id (one group when the column is absent)
+    in order of timestamp and then id, from the records in df only; a source's
+    first records, which lack enough earlier records, get NaN, which the
+    pipeline imputes. To continue a source's history across batches, include
+    its earlier records in df and drop them afterwards.
+    """
+    features = _definition(layer, spec)
+    if not features.history:
+        return df
+    missing = [name for name in features.fields if name not in df.columns]
+    if missing:
+        raise ValueError(f"Missing {layer} columns: {', '.join(missing)}")
+    order = pd.DataFrame(
+        {
+            "source": df["source_id"].astype(str) if "source_id" in df else "",
+            "time": pd.to_datetime(df["timestamp"]) if "timestamp" in df else 0,
+            "id": df["id"] if "id" in df else 0,
+            "position": np.arange(len(df)),
+        },
+        index=df.index,
+    ).sort_values(["source", "time", "id", "position"], kind="stable")
+    values = df.loc[order.index, list(features.fields)].astype(float)
+    groups = order["source"]
+    columns: dict[str, pd.Series] = {}
+    for kind, records in features.history:
+        if kind == "interval":
+            if "timestamp" in df:
+                seconds = order["time"].groupby(groups).diff().dt.total_seconds()
+            else:
+                seconds = pd.Series(np.nan, index=order.index)
+            columns["interval_seconds"] = seconds
+            continue
+        for field in features.fields:
+            by_source = values[field].groupby(groups)
+            if kind == "delta":
+                columns[f"{field}_delta"] = by_source.diff()
+            else:
+                rolling = by_source.rolling(records, min_periods=records)
+                result = rolling.mean() if kind == "rolling_mean" else rolling.std(ddof=0)
+                suffix = "mean" if kind == "rolling_mean" else "std"
+                columns[f"{field}_{suffix}_{records}"] = result.reset_index(level=0, drop=True)
+    history = pd.DataFrame(columns, index=order.index).reindex(df.index)
+    return pd.concat([df.drop(columns=list(history.columns), errors="ignore"), history], axis=1)
+
+
+def derive_features(
+    df: pd.DataFrame, layer: str, spec: dict[str, Any] | None = None
+) -> pd.DataFrame:
     """
     Select a layer's measurement columns by name and add derived features.
     :param df: Records with at least the layer's fields; other columns are ignored.
+        History features already present as columns (see add_history) are used
+        as they are; otherwise they are computed from df.
     :param layer: "sensor", "network" or "application".
-    :return: DataFrame with FEATURE_NAMES[layer] columns in that order.
+    :param spec: The layer's feature definition (LayerFeatures.as_dict()); the
+        built-in definition when None, as in models saved before definitions
+        were configurable.
+    :return: DataFrame with the definition's feature names as columns, in order.
     :raises ValueError: If the layer is unknown or a required column is missing.
     """
-    check_layer(layer)
-    missing = [name for name in FIELDS[layer] if name not in df.columns]
+    features = _definition(layer, spec)
+    missing = [name for name in features.fields if name not in df.columns]
     if missing:
         raise ValueError(f"Missing {layer} columns: {', '.join(missing)}")
-    X = df.loc[:, list(FIELDS[layer])].astype(float).copy()
+    history_names = list(features.history_names())
+    if history_names and not all(name in df.columns for name in history_names):
+        df = add_history(df, layer, features)
+    X = df.loc[:, list(features.fields)].astype(float).copy()
 
-    if layer == "sensor":
-        readings = X[list(FIELDS["sensor"])]
-        X["sensor_mean"] = readings.mean(axis=1)
-        X["sensor_std"] = readings.std(axis=1, ddof=0)
-    elif layer == "network":
-        traffic = X[list(FIELDS["network"])]
-        X["traffic_sum"] = traffic.sum(axis=1)
-        X["traffic_max"] = traffic.max(axis=1)
-    else:
-        X["log_diff"] = X["log_2"] - X["log_1"]
+    if features.builtin:
+        if layer == "sensor":
+            readings = X[list(FIELDS["sensor"])]
+            X["sensor_mean"] = readings.mean(axis=1)
+            X["sensor_std"] = readings.std(axis=1, ddof=0)
+        elif layer == "network":
+            traffic = X[list(FIELDS["network"])]
+            X["traffic_sum"] = traffic.sum(axis=1)
+            X["traffic_max"] = traffic.max(axis=1)
+        else:
+            X["log_diff"] = X["log_2"] - X["log_1"]
+    for name in history_names:
+        X[name] = df[name].astype(float)
 
-    return X.loc[:, list(FEATURE_NAMES[layer])]
+    return X.loc[:, list(features.feature_names(layer))]
 
 
 def build_detector(detection: dict[str, Any]) -> Any:
@@ -74,17 +145,24 @@ def build_detector(detection: dict[str, Any]) -> Any:
     raise ValueError(f"Unknown detector: {detection['detector']}")
 
 
-def build_pipeline(layer: str, detection: dict[str, Any]) -> Pipeline:
+def build_pipeline(
+    layer: str, detection: dict[str, Any], features: LayerFeatures | None = None
+) -> Pipeline:
     """
     Build the unfitted pipeline for a layer.
     :param detection: DETECTION settings dict.
+    :param features: The layer's feature definition; the built-in one when None.
     """
-    check_layer(layer)
+    definition = _definition(layer, features)
     return Pipeline(
         [
             (
                 "features",
-                FunctionTransformer(derive_features, kw_args={"layer": layer}, validate=False),
+                FunctionTransformer(
+                    derive_features,
+                    kw_args={"layer": layer, "spec": definition.as_dict()},
+                    validate=False,
+                ),
             ),
             ("impute", SimpleImputer(strategy="median", keep_empty_features=True)),
             ("scale", RobustScaler()),
@@ -122,7 +200,11 @@ MIN_HOLDOUT_RECORDS = 50
 
 
 def calibrate(
-    layer: str, detection: dict[str, Any], records: pd.DataFrame, pipeline: Pipeline
+    layer: str,
+    detection: dict[str, Any],
+    records: pd.DataFrame,
+    pipeline: Pipeline,
+    features: LayerFeatures | None = None,
 ) -> dict[str, float]:
     """
     Measure a layer model for correlation.
@@ -138,8 +220,12 @@ def calibrate(
       at or below it is a strong anomaly, significant on its own even in a
       busy window.
     :param pipeline: The final pipeline, already fitted on all records.
+    :param features: The layer's feature definition; the built-in one when None.
+        History features are computed on all records before the split, so each
+        record keeps the history it has in production.
     :return: {"fp_rate", "strong_threshold", "holdout_records"}
     """
+    records = add_history(records, layer, features)
     n = len(records)
     holdout = int(n * HOLDOUT_SHARE)
     if holdout < MIN_HOLDOUT_RECORDS:
@@ -147,7 +233,7 @@ def calibrate(
         holdout = 0
     else:
         order = np.random.default_rng(detection["random_state"]).permutation(n)
-        partial = build_pipeline(layer, detection).fit(records.iloc[order[holdout:]])
+        partial = build_pipeline(layer, detection, features).fit(records.iloc[order[holdout:]])
         held_scores = partial.decision_function(records.iloc[order[:holdout]])
     in_sample = pipeline.decision_function(records)
     # A small holdout can contain no false positives by chance; never go
