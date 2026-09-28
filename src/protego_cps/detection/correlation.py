@@ -116,6 +116,7 @@ def correlate(
     calibration: Mapping[str, Mapping[str, float]] | None = None,
     alpha: float | str = "auto",
     totals: Mapping[str, Mapping[tuple[str, pd.Timestamp], int]] | None = None,
+    source_calibration: Mapping[str, Mapping[str, Mapping[str, float]]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Correlate anomalies across layers by time window.
@@ -131,6 +132,8 @@ def correlate(
     :param totals: Optional mapping of layer to {(source_id, window start): record count}.
         When omitted the counts are taken from `scored`, which must then hold
         every record, not only anomalies.
+    :param source_calibration: Optional mapping of layer to {source_id: calibration}
+        for sources scored by a device class model; other sources use `calibration`.
     :return: List of findings ordered by window start and source. Each finding
         has source_id, window_start and window_end (ISO strings), layers, layer_count,
         correlated, severity, and per_layer {layer: {count, records, min_score,
@@ -144,6 +147,7 @@ def correlate(
     if unknown:
         raise ValueError(f"Unknown layer: {', '.join(sorted(unknown))}")
     calibration = calibration or {}
+    source_calibration = source_calibration or {}
 
     window = pd.Timedelta(seconds=window_seconds)
     windows: dict[tuple[pd.Timestamp, str], dict[str, dict]] = {}
@@ -160,11 +164,13 @@ def correlate(
             _sources(anomalies).values,
             window_starts(anomalies["timestamp"], window_seconds).values,
         ]
+        overrides = source_calibration.get(layer, {})
         for key, group in anomalies.groupby(keys):
             raw_source, raw_start = key
             source, start = str(raw_source), pd.Timestamp(str(raw_start))
+            layer_calibration = overrides.get(source, calibration.get(layer))
             significant, stats = _layer_window(
-                group, layer_totals.get((source, start), 0), calibration.get(layer), alpha
+                group, layer_totals.get((source, start), 0), layer_calibration, alpha
             )
             if significant:
                 windows.setdefault((start, source), {})[layer] = stats

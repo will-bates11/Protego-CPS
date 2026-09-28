@@ -22,18 +22,24 @@ SCENARIOS = {
 
 COORDINATED = "coordinated_attack"
 
+# Device profiles: how much larger than the default device each layer's
+# normal values are. A "boiler" runs at six times a pump's process value,
+# traffic and application activity; its noise scales with it.
+PROFILES = {"pump": 1.0, "boiler": 6.0}
 
-def normal_record(layer: str, rng: np.random.Generator) -> dict[str, float]:
-    """One record of normal behaviour for a layer."""
+
+def normal_record(layer: str, rng: np.random.Generator, profile: str = "pump") -> dict[str, float]:
+    """One record of normal behaviour for a layer on a device with the given profile."""
+    scale = PROFILES[profile]
     if layer == "sensor":
-        process = rng.normal(50.0, 1.5)
-        return {f"sensor_{i}": process + rng.normal(0.0, 0.5) for i in (1, 2, 3)}
+        process = rng.normal(50.0 * scale, 1.5 * scale)
+        return {f"sensor_{i}": process + rng.normal(0.0, 0.5 * scale) for i in (1, 2, 3)}
     if layer == "network":
-        base = rng.lognormal(np.log(500.0), 0.1)
+        base = rng.lognormal(np.log(500.0 * scale), 0.1)
         return {f"traffic_{i}": base * rng.lognormal(0.0, 0.05) for i in (1, 2, 3)}
     if layer == "application":
-        log_1 = rng.normal(5.0, 0.5)
-        return {"log_1": log_1, "log_2": log_1 + rng.normal(1.0, 0.2)}
+        log_1 = rng.normal(5.0 * scale, 0.5 * scale)
+        return {"log_1": log_1, "log_2": log_1 + rng.normal(1.0 * scale, 0.2 * scale)}
     raise ValueError(f"Unknown layer: {layer}")
 
 
@@ -67,8 +73,10 @@ def _coordinated_part(layer):
     ]
 
 
-def normal_records(layer: str, n: int, rng: np.random.Generator) -> list[dict[str, float]]:
-    return [normal_record(layer, rng) for _ in range(n)]
+def normal_records(
+    layer: str, n: int, rng: np.random.Generator, profile: str = "pump"
+) -> list[dict[str, float]]:
+    return [normal_record(layer, rng, profile) for _ in range(n)]
 
 
 def labelled_timeline(

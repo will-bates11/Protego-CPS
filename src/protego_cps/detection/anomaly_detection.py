@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import re
 import tempfile
 from datetime import UTC, datetime
 from typing import Any
@@ -12,7 +13,8 @@ import joblib
 import pandas as pd
 import sklearn
 
-from protego_cps.layers import check_layer
+from protego_cps.device_classes import CLASS_NAME
+from protego_cps.layers import LAYERS, check_layer
 from protego_cps.processing.features import FEATURE_NAMES, build_pipeline, calibrate
 
 logger = logging.getLogger(__name__)
@@ -158,8 +160,40 @@ class ModelMismatchError(Exception):
 BUNDLE_FORMAT = 2
 
 
-def model_path(model_dir: str, layer: str) -> str:
-    return os.path.join(model_dir, f"{layer}_model.pkl")
+def model_path(model_dir: str, layer: str, device_class: str | None = None) -> str:
+    """Path of a layer's shared model, or of its model for one device class."""
+    if device_class is None:
+        return os.path.join(model_dir, f"{layer}_model.pkl")
+    return os.path.join(model_dir, f"{layer}__{device_class}_model.pkl")
+
+
+_CLASS_MODEL_FILE = re.compile(rf"({'|'.join(LAYERS)})__({CLASS_NAME.pattern})_model\.pkl")
+
+
+def class_model_files(model_dir: str) -> dict[tuple[str, str], str]:
+    """
+    Find the per-class model files in a directory.
+    :return: Mapping of (layer, device class) to the model path.
+    """
+    try:
+        names = os.listdir(model_dir)
+    except FileNotFoundError:
+        return {}
+    found = {}
+    for name in names:
+        match = _CLASS_MODEL_FILE.fullmatch(name)
+        if match:
+            found[(match.group(1), match.group(2))] = os.path.join(model_dir, name)
+    return found
+
+
+def remove_model(model_path: str) -> None:
+    """Delete a model and its manifest, manifest first so it is never loaded half-removed."""
+    for path in (manifest_path(model_path), model_path):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
 
 
 def _iso(value):
@@ -173,24 +207,29 @@ def train_layer(
     *,
     model_path: str,
     signing_key: bytes | None,
+    device_class: str | None = None,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
     :param records: Stored records for the layer (id, timestamp and fields).
     :param detection: DETECTION settings dict.
+    :param device_class: The device class the records belong to, or None for
+        the shared layer model.
     :return: The saved bundle.
     :raises ValueError: If there are no records to train on.
     """
     check_layer(layer)
     if records.empty:
         raise ValueError(f"No {layer} records to train on")
-    logger.info("Training %s model on %d records", layer, len(records))
+    label = layer if device_class is None else f"{layer} ({device_class})"
+    logger.info("Training %s model on %d records", label, len(records))
     pipeline = build_pipeline(layer, detection)
     pipeline.fit(records)
     calibration = calibrate(layer, detection, records, pipeline)
     bundle = {
         "format": BUNDLE_FORMAT,
         "layer": layer,
+        "device_class": device_class,
         "feature_names": list(FEATURE_NAMES[layer]),
         "detection": dict(detection),
         "pipeline": pipeline,
@@ -207,11 +246,19 @@ def train_layer(
     return bundle
 
 
-def load_layer_model(layer: str, model_path: str, *, signing_key: bytes | None) -> dict[str, Any]:
+def load_layer_model(
+    layer: str,
+    model_path: str,
+    *,
+    signing_key: bytes | None,
+    device_class: str | None = None,
+) -> dict[str, Any]:
     """
     Load and check a layer's bundle.
+    :param device_class: The class the bundle must be for, or None for a shared model.
     :raises ModelIntegrityError: If verification fails (see load_model).
-    :raises ModelMismatchError: If the bundle is for another layer, format or feature set.
+    :raises ModelMismatchError: If the bundle is for another layer, device class,
+        format or feature set.
     """
     check_layer(layer)
     bundle = load_model(model_path, signing_key=signing_key)
@@ -219,6 +266,11 @@ def load_layer_model(layer: str, model_path: str, *, signing_key: bytes | None) 
         raise ModelMismatchError(f"{model_path} is not a current model bundle; retrain")
     if bundle.get("layer") != layer:
         raise ModelMismatchError(f"{model_path} holds a {bundle.get('layer')} model, not {layer}")
+    # Bundles saved before device classes existed have no device_class: shared.
+    if bundle.get("device_class") != device_class:
+        raise ModelMismatchError(
+            f"{model_path} is for device class {bundle.get('device_class')!r}, not {device_class!r}"
+        )
     if bundle.get("feature_names") != list(FEATURE_NAMES[layer]):
         raise ModelMismatchError(f"{model_path} was trained on different features; retrain")
     return bundle

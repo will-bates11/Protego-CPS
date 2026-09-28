@@ -14,6 +14,7 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
+import pandas as pd
 
 from protego_cps import metrics, synthetic
 from protego_cps.config.settings import (
@@ -21,6 +22,7 @@ from protego_cps.config.settings import (
     CORRELATION,
     DATABASE,
     DETECTION,
+    DEVICE_CLASSES,
     LOGGING,
     MODEL_DIR,
     MODEL_SIGNING_KEY,
@@ -28,11 +30,17 @@ from protego_cps.config.settings import (
     STATUS,
 )
 from protego_cps.detection.alerts import AlertPublisher
-from protego_cps.detection.anomaly_detection import model_path, train_layer
-from protego_cps.detection.evaluation import evaluate
+from protego_cps.detection.anomaly_detection import (
+    class_model_files,
+    model_path,
+    remove_model,
+    train_layer,
+)
+from protego_cps.detection.evaluation import evaluate, evaluate_device_classes
 from protego_cps.detection.service import DetectionService
+from protego_cps.device_classes import DeviceClassifier
 from protego_cps.ingestion.consumer import consume_layer
-from protego_cps.layers import LAYERS
+from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.logging_setup import configure_logging
 from protego_cps.status_server import ServiceStatus, start_status_server
 from protego_cps.storage import get_storage
@@ -59,28 +67,31 @@ def train_models(storage, now=None):
     """
     Train every layer on the records stored in the last TRAIN_WINDOW_HOURS.
 
+    Each layer always gets a shared model trained on all its records. When
+    DEVICE_CLASSES_FILE defines device classes, each (layer, class) with at
+    least TRAIN_MIN_RECORDS records also gets its own model; other classes,
+    and classes no longer defined, have any earlier model removed so their
+    sources fall back to the shared model.
+
     All layers are checked before any model is written, so a failed run never
     leaves a mix of old and new models.
-    :return: Mapping of layer to the saved bundle.
+    :return: Mapping of layer to the saved shared bundle.
     :raises TrainingDataError: If a layer has fewer than TRAIN_MIN_RECORDS records.
     """
     now = now or _utcnow()
     since = now - timedelta(hours=SERVICE["train_window_hours"])
+    minimum = SERVICE["train_min_records"]
     frames = {
         layer: storage.fetch_records(
             layer, since=since, until=now, limit=SERVICE["train_max_records"]
         )
         for layer in LAYERS
     }
-    short = [
-        f"{layer} has {len(frame)}"
-        for layer, frame in frames.items()
-        if len(frame) < SERVICE["train_min_records"]
-    ]
+    short = [f"{layer} has {len(frame)}" for layer, frame in frames.items() if len(frame) < minimum]
     if short:
         raise TrainingDataError(
             f"Not enough records since {since.isoformat()} to train "
-            f"(need {SERVICE['train_min_records']}): {'; '.join(short)}"
+            f"(need {minimum}): {'; '.join(short)}"
         )
     for layer, frame in frames.items():
         if len(frame) >= SERVICE["train_max_records"]:
@@ -89,8 +100,32 @@ def train_models(storage, now=None):
                 layer,
                 len(frame),
             )
+
+    classifier = DeviceClassifier(DEVICE_CLASSES)
+    class_frames = {}
+    if classifier:
+        for layer, frame in frames.items():
+            if "source_id" in frame:
+                sources = frame["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
+            else:
+                sources = pd.Series(DEFAULT_SOURCE_ID, index=frame.index)
+            classes = classifier.classify_all(sources)
+            for device_class in classifier.classes:
+                subset = frame[(classes == device_class).to_numpy()]
+                if len(subset) >= minimum:
+                    class_frames[(layer, device_class)] = subset
+                else:
+                    logger.warning(
+                        "%s: device class %s has %d records (need %d); its sources use "
+                        "the shared model",
+                        layer,
+                        device_class,
+                        len(subset),
+                        minimum,
+                    )
+
     os.makedirs(MODEL_DIR, exist_ok=True)
-    return {
+    bundles = {
         layer: train_layer(
             layer,
             frame,
@@ -100,6 +135,26 @@ def train_models(storage, now=None):
         )
         for layer, frame in frames.items()
     }
+    for (layer, device_class), subset in class_frames.items():
+        bundle = train_layer(
+            layer,
+            subset,
+            DETECTION,
+            model_path=model_path(MODEL_DIR, layer, device_class),
+            signing_key=MODEL_SIGNING_KEY,
+            device_class=device_class,
+        )
+        logger.info(
+            "Trained %s model for device class %s on %d records",
+            layer,
+            device_class,
+            bundle["train_rows"],
+        )
+    for key, path in class_model_files(MODEL_DIR).items():
+        if key not in class_frames:
+            remove_model(path)
+            logger.info("Removed %s model for device class %s", *key)
+    return bundles
 
 
 def _prepare_storage():
@@ -137,6 +192,7 @@ def _service(storage):
         MODEL_SIGNING_KEY,
         CORRELATION,
         max_records=SERVICE["detect_max_records"],
+        device_classes=DEVICE_CLASSES,
     )
 
 
@@ -363,7 +419,12 @@ def cmd_demo(args):
 
 
 def cmd_evaluate(args):
-    report = evaluate(DETECTION, CORRELATION, seed=args.seed, windows=args.windows)
+    if args.device_classes:
+        report = evaluate_device_classes(
+            DETECTION, CORRELATION, seed=args.seed, windows=args.windows
+        )
+    else:
+        report = evaluate(DETECTION, CORRELATION, seed=args.seed, windows=args.windows)
     print(json.dumps(report, indent=2, sort_keys=True))
     return EXIT_OK
 
@@ -436,6 +497,11 @@ def parse_args(argv=None):
     )
     evaluate_parser.add_argument("--seed", type=int, default=0)
     evaluate_parser.add_argument("--windows", type=_positive_int, default=500)
+    evaluate_parser.add_argument(
+        "--device-classes",
+        action="store_true",
+        help="compare a shared model with per-device-class models on two kinds of device",
+    )
     return parser.parse_args(argv)
 
 

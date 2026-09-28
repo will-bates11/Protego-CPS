@@ -185,6 +185,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `LOG_FILE` | Log file path; empty disables file logging (logs always go to stderr) | logs/cps_detection.log |
 | `LOG_LEVEL` | DEBUG, INFO, WARNING, ERROR or CRITICAL | INFO |
 | `MODEL_DIR` | Directory for trained models | models |
+| `DEVICE_CLASSES_FILE` | JSON file assigning sources to device classes that get their own models; see "Device classes". Unset: one shared model per layer. | none |
 | `DETECTOR` | `isolation_forest` or `one_class_svm` | isolation_forest |
 | `DETECTOR_CONTAMINATION` | Isolation Forest: share of training records treated as anomalous when setting the threshold, i.e. the target false positive rate (0.0001-0.5), or `auto` | 0.01 |
 | `DETECTOR_N_ESTIMATORS` | Isolation Forest: number of trees | 200 |
@@ -257,8 +258,9 @@ Metrics (all prefixed `protego_`):
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
 | `consumer_up` | layer | Consumer state |
-| `model_loaded`, `model_trained_timestamp_seconds` | layer | Model presence and age |
-| `model_rejected_total` | layer | Model files failing verification: investigate immediately |
+| `model_loaded`, `model_trained_timestamp_seconds` | layer | Shared model presence and age |
+| `class_model_loaded` | layer, device_class | Device class models in use |
+| `model_rejected_total` | layer | Model files (shared or class) failing verification: investigate immediately |
 | `records_scored_total`, `record_anomalies_total` | layer | Per-record anomaly rate |
 | `findings_total` | severity, correlated | Findings stored |
 | `detection_cycles_total`, `last_detection_cycle_timestamp_seconds` | | Detection loop progress |
@@ -275,6 +277,7 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "schema": "protego-cps.alert.v1",
   "detected_at": "2026-01-01T12:02:00",
   "source_id": "plc-7",
+  "device_class": "boiler",
   "severity": "high",
   "correlated": true,
   "window_start": "2026-01-01T12:00:00",
@@ -284,6 +287,8 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "model_versions": {"sensor": "2026-01-01T00:00:05"}
 }
 ```
+
+`device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model.
 
 Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY`, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; there is no separate incidents table.
 
@@ -307,14 +312,54 @@ With `DB_MOCK=true` records live in memory in the current process only and are l
 
 ## Detection models
 
-Each layer has one model file holding a fitted scikit-learn pipeline:
+Each layer has one shared model file (`<layer>_model.pkl`), plus optional per-class model files (see "Device classes"), each holding a fitted scikit-learn pipeline:
 
 1. Feature derivation by column name (for example the mean and spread of the three sensor readings).
 2. Median imputation of missing values.
 3. Robust scaling, fitted on the training data. A constant column scales to zero rather than producing NaN.
 4. The detector (`DETECTOR`).
 
-The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did, and a record's score does not depend on which other records are scored with it. The file also records the layer, feature names, detector settings, and the id and time range of the training records. Loading a model for the wrong layer, or one trained on a different feature set, is refused with a request to retrain.
+The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did, and a record's score does not depend on which other records are scored with it. The file also records the layer, device class (none for shared models), feature names, detector settings, and the id and time range of the training records. Loading a model for the wrong layer, or one trained on a different feature set, is refused with a request to retrain.
+
+## Device classes
+
+By default each layer has one model trained on the records of every source, so all devices share one baseline. When devices have different normal ranges (a pump around 50 units, a boiler around 300), the shared model learns both ranges and misses a pump reading that would be normal for a boiler. Device classes give such groups their own models.
+
+Set `DEVICE_CLASSES_FILE` to a JSON file mapping each class to the `source_id`s in it:
+
+```json
+{
+  "pump": ["pump-*"],
+  "boiler": ["boiler-*", "plc-7"]
+}
+```
+
+- Class names are 1 to 64 lowercase letters, digits, `_` or `-`, starting with a letter or digit; they appear in model file names.
+- Patterns are exact `source_id`s or shell-style globs (`*`, `?`, `[...]`), matched case-sensitively. An exact `source_id` takes precedence over any glob; among globs, the first class in the file wins. A `source_id` listed exactly in two classes is rejected at startup.
+- Sources that match no class, including `unknown`, use the shared model.
+- The file is validated at startup like the other settings (at most 1 MiB, 100 classes and 10,000 patterns). Give the trainer and the detection service the same file.
+
+`protego-cps train` still trains the shared model for every layer, on all records. It then trains `<layer>__<class>_model.pkl` for each layer and class with at least `TRAIN_MIN_RECORDS` records in the training window. A class with fewer records is logged, and any earlier model for it is removed, so its sources use the shared model rather than a stale class model; the same happens to models of classes no longer in the file, and to all class models when the trainer runs without `DEVICE_CLASSES_FILE`. Class models are signed and verified like shared models, and a class model file cannot be renamed to serve another class or layer.
+
+The detection service scores each record with its class's model when one is loaded, and otherwise with the shared model. Correlation uses the false positive rate and strong-anomaly threshold of the model that scored the record. Readiness requires the shared models only. `protego_class_model_loaded{layer, device_class}` shows which class models are in use, and each finding records the source's `device_class`.
+
+`protego-cps evaluate --device-classes` compares the two approaches on synthetic data from a pump and a boiler (six times larger), where the attack gives the pump values that are normal for a boiler. On the default settings the shared model detects none of these attacks and per-class models detect all of them, at a similar false positive rate.
+
+With compose, mount the file (readable by uid 10001) into the detection service and the trainer, for example in a `docker-compose.override.yml`:
+
+```yaml
+services:
+  protego-cps:
+    environment:
+      DEVICE_CLASSES_FILE: /etc/protego/device-classes.json
+    volumes:
+      - ./device-classes.json:/etc/protego/device-classes.json:ro
+  trainer:
+    environment:
+      DEVICE_CLASSES_FILE: /etc/protego/device-classes.json
+    volumes:
+      - ./device-classes.json:/etc/protego/device-classes.json:ro
+```
 
 ## Cross-layer correlation
 

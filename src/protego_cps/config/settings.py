@@ -42,6 +42,8 @@ class Settings:
     service: dict = field(default_factory=dict)
     status: dict = field(default_factory=dict)
     alerts: dict = field(default_factory=dict)
+    # Device class name -> source_id patterns; empty when DEVICE_CLASSES_FILE is unset.
+    device_classes: dict = field(default_factory=dict)
     # Excluded from repr so the key never appears in logs or tracebacks.
     model_signing_key: bytes | None = field(default=None, repr=False)
 
@@ -307,6 +309,18 @@ def _alerts(env):
     return {"topic": topic or None, "min_severity": severity}
 
 
+def _device_classes(env):
+    path = _get(env, "DEVICE_CLASSES_FILE", "")
+    if not path:
+        return {}
+    from protego_cps.device_classes import load_device_classes
+
+    try:
+        return load_device_classes(path)
+    except ValueError as e:
+        raise ConfigError(f"DEVICE_CLASSES_FILE is invalid: {e}") from None
+
+
 def _signing_key(env):
     key = _secret(env, "MODEL_SIGNING_KEY")
     if not key:
@@ -335,6 +349,7 @@ def load_settings(env=None):
         service=_service(env),
         status=_status(env),
         alerts=_alerts(env),
+        device_classes=_device_classes(env),
         model_signing_key=_signing_key(env),
     )
 
@@ -355,3 +370,4 @@ CORRELATION = SETTINGS.correlation
 SERVICE = SETTINGS.service
 STATUS = SETTINGS.status
 ALERTS = SETTINGS.alerts
+DEVICE_CLASSES = SETTINGS.device_classes

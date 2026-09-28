@@ -6,6 +6,11 @@ anomalies across layers and stores the findings. Detection never scores the
 records a model was trained on: the per-layer watermark starts after the
 model's last training record id.
 
+When device classes are configured (DEVICE_CLASSES_FILE), a record whose
+source belongs to a class with a verified model is scored by that model and
+correlated with its calibration; every other record uses the shared layer
+model. The shared models are required; class models are optional.
+
 Correlation windows can span cycles, so anomalous records and per-window
 record counts wait in a buffer until their window has closed (window end plus
 a grace period of one window, by wall-clock time) and are only then
@@ -30,7 +35,8 @@ from protego_cps.detection.anomaly_detection import (
     model_path,
 )
 from protego_cps.detection.correlation import correlate, window_starts, window_totals
-from protego_cps.layers import LAYERS
+from protego_cps.device_classes import DeviceClassifier
+from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.processing.features import score_records
 
 logger = logging.getLogger(__name__)
@@ -53,6 +59,7 @@ class DetectionService:
         correlation,
         max_records=10000,
         clock=_utcnow,
+        device_classes=None,
     ):
         self.storage = storage
         self.model_dir = model_dir
@@ -62,8 +69,12 @@ class DetectionService:
         self.alpha = correlation.get("alpha", "auto")
         self.max_records = max_records
         self.clock = clock
+        self.classifier = DeviceClassifier(device_classes)
         self.bundles = {}
-        self._model_mtimes = {}
+        # (layer, device class) -> bundle, for classes with a verified model.
+        self.class_bundles: dict[tuple[str, str], dict[str, Any]] = {}
+        # Keyed by (layer, device class or None).
+        self._model_mtimes: dict[tuple[str, str | None], int] = {}
         self.watermarks = {layer: 0 for layer in LAYERS}
         self._pending: dict[str, list[pd.DataFrame]] = {layer: [] for layer in LAYERS}
         # Record counts per (source_id, window start), for windows not yet closed.
@@ -85,19 +96,8 @@ class DetectionService:
         :return: True when every layer has a model.
         """
         for layer in LAYERS:
-            path = model_path(self.model_dir, layer)
-            try:
-                mtime = os.stat(manifest_path(path)).st_mtime_ns
-            except FileNotFoundError:
-                continue
-            if self._model_mtimes.get(layer) == mtime:
-                continue
-            self._model_mtimes[layer] = mtime
-            try:
-                bundle = load_layer_model(layer, path, signing_key=self.signing_key)
-            except (FileNotFoundError, ModelIntegrityError, ModelMismatchError) as e:
-                logger.error("Not using %s model: %s", layer, e)
-                metrics.MODEL_REJECTED.inc(layer=layer)
+            bundle = self._load_if_changed(layer, None)
+            if bundle is None:
                 continue
             self.bundles[layer] = bundle
             metrics.MODEL_LOADED.set(1, layer=layer)
@@ -106,15 +106,9 @@ class DetectionService:
                 metrics.MODEL_TRAINED.set(
                     pd.Timestamp(trained_at).tz_localize("UTC").timestamp(), layer=layer
                 )
-            # Never score records the model was trained on.
-            trained_until = bundle.get("train_last_id") or 0
-            self.watermarks[layer] = max(self.watermarks[layer], trained_until)
-            logger.info(
-                "Loaded %s model trained at %s on %s records",
-                layer,
-                bundle.get("trained_at"),
-                bundle.get("train_rows"),
-            )
+        for layer in LAYERS:
+            for device_class in self.classifier.classes:
+                self._load_class_model(layer, device_class)
         ready = all(layer in self.bundles for layer in LAYERS)
         if not ready and not self._waiting_logged:
             missing = [layer for layer in LAYERS if layer not in self.bundles]
@@ -127,7 +121,90 @@ class DetectionService:
             self._waiting_logged = False
         return ready
 
+    def _load_if_changed(self, layer, device_class):
+        """
+        Load a model whose manifest changed since it was last seen.
+        :return: The verified bundle, or None when unchanged, missing or rejected.
+        """
+        path = model_path(self.model_dir, layer, device_class)
+        key = (layer, device_class)
+        try:
+            mtime = os.stat(manifest_path(path)).st_mtime_ns
+        except FileNotFoundError:
+            return None
+        if self._model_mtimes.get(key) == mtime:
+            return None
+        self._model_mtimes[key] = mtime
+        name = layer if device_class is None else f"{layer} ({device_class})"
+        try:
+            bundle = load_layer_model(
+                layer, path, signing_key=self.signing_key, device_class=device_class
+            )
+        except (FileNotFoundError, ModelIntegrityError, ModelMismatchError) as e:
+            logger.error("Not using %s model: %s", name, e)
+            metrics.MODEL_REJECTED.inc(layer=layer)
+            return None
+        # Never score records the model was trained on.
+        trained_until = bundle.get("train_last_id") or 0
+        self.watermarks[layer] = max(self.watermarks[layer], trained_until)
+        logger.info(
+            "Loaded %s model trained at %s on %s records",
+            name,
+            bundle.get("trained_at"),
+            bundle.get("train_rows"),
+        )
+        return bundle
+
+    def _load_class_model(self, layer, device_class):
+        key = (layer, device_class)
+        path = model_path(self.model_dir, layer, device_class)
+        if not os.path.exists(manifest_path(path)):
+            # Removed, for example by training when the class had too few records.
+            if self.class_bundles.pop(key, None) is not None:
+                logger.info(
+                    "%s model for device class %s was removed; its sources use the shared model",
+                    layer,
+                    device_class,
+                )
+                metrics.CLASS_MODEL_LOADED.set(0, layer=layer, device_class=device_class)
+            self._model_mtimes.pop(key, None)
+            return
+        bundle = self._load_if_changed(layer, device_class)
+        if bundle is not None:
+            self.class_bundles[key] = bundle
+            metrics.CLASS_MODEL_LOADED.set(1, layer=layer, device_class=device_class)
+
     # Detection
+
+    def _model_classes(self, layer, sources):
+        """:return: Per record, the device class whose model scores it, or None for shared."""
+        classes = self.classifier.classify_all(sources)
+        has_model = classes.map(lambda c: c is not None and (layer, c) in self.class_bundles)
+        return classes.where(has_model.astype(bool), None)
+
+    def _score(self, layer, records):
+        """Score records with their class models, falling back to the shared model."""
+        if not self.class_bundles:
+            scored = score_records(self.bundles[layer]["pipeline"], records)
+            scored["device_class"] = None
+            return scored
+        if "source_id" in records:
+            sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
+        else:
+            sources = pd.Series(DEFAULT_SOURCE_ID, index=records.index)
+        model_classes = self._model_classes(layer, sources)
+        parts = []
+        for device_class in pd.unique(model_classes):
+            if device_class is None:
+                rows = model_classes.isna()
+                pipeline = self.bundles[layer]["pipeline"]
+            else:
+                rows = model_classes == device_class
+                pipeline = self.class_bundles[(layer, device_class)]["pipeline"]
+            part = score_records(pipeline, records[rows.to_numpy()])
+            part["device_class"] = device_class
+            parts.append(part)
+        return pd.concat(parts).sort_index()
 
     def _score_new_records(self):
         """Score records past each watermark. :return: True if any layer hit the batch limit."""
@@ -140,7 +217,7 @@ class DetectionService:
                 continue
             self.watermarks[layer] = int(records["id"].max())
             more = more or len(records) >= self.max_records
-            scored = score_records(self.bundles[layer]["pipeline"], records)
+            scored = self._score(layer, records)
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
             # Correlation needs every window's record count, not only its anomalies.
@@ -198,7 +275,35 @@ class DetectionService:
             calibration=calibration,
             alpha=self.alpha,
             totals=totals,
+            source_calibration=self._source_calibration(ready),
         )
+
+    def _source_calibration(self, ready):
+        """Calibration of the class model that scored each source's records, per layer."""
+        result = {}
+        for layer, frame in ready.items():
+            if frame.empty or "device_class" not in frame:
+                continue
+            scored_by_class = frame[frame["device_class"].notna()]
+            if "source_id" in scored_by_class:
+                sources = scored_by_class["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
+            else:
+                sources = pd.Series(DEFAULT_SOURCE_ID, index=scored_by_class.index)
+            overrides = {}
+            for source, device_class in zip(sources, scored_by_class["device_class"], strict=True):
+                bundle = self.class_bundles.get((layer, device_class))
+                if bundle is not None and bundle.get("calibration"):
+                    overrides[str(source)] = bundle["calibration"]
+            if overrides:
+                result[layer] = overrides
+        return result
+
+    def _bundle_for(self, layer, source_id):
+        """The bundle that scores a source's records in a layer."""
+        device_class = self.classifier.classify(source_id) if self.classifier else None
+        if device_class is not None and (layer, device_class) in self.class_bundles:
+            return self.class_bundles[(layer, device_class)]
+        return self.bundles.get(layer)
 
     def _emit(self, findings):
         if not findings:
@@ -206,10 +311,14 @@ class DetectionService:
         detected_at = self.clock().isoformat()
         for f in findings:
             f["detected_at"] = detected_at
+            f["device_class"] = (
+                self.classifier.classify(f["source_id"]) if self.classifier else None
+            )
+            bundles = {layer: self._bundle_for(layer, f["source_id"]) for layer in f["layers"]}
             f["model_versions"] = {
-                layer: self.bundles[layer].get("trained_at")
-                for layer in f["layers"]
-                if layer in self.bundles
+                layer: bundle.get("trained_at")
+                for layer, bundle in bundles.items()
+                if bundle is not None
             }
         self.storage.insert_anomalies(
             [{"layer": ",".join(f["layers"]), "details": f} for f in findings]

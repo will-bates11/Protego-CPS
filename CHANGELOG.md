@@ -14,6 +14,7 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 - Per-layer scikit-learn pipelines (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) with thresholds calibrated on held-out data, saved as signed model bundles.
 - Cross-layer correlation per source in tumbling windows, using the number of anomalies each layer's false positive rate explains; findings graded low, medium or high.
 - Optional `source_id` in every message, so devices are correlated separately.
+- Device classes (`DEVICE_CLASSES_FILE`): groups of sources, matched by `source_id` pattern, get their own models and calibration, falling back to the shared layer model; `protego-cps evaluate --device-classes` compares both. Findings and alerts carry `device_class`.
 - Findings stored in PostgreSQL and optionally published to a Kafka alert topic (`protego-cps.alert.v1`).
 - Versioned SQL schema migrations applied under an advisory lock, and retention by age (`RETENTION_DAYS`, `protego-cps prune`).
 - `/healthz`, `/readyz` and Prometheus `/metrics` endpoints; `protego-cps-health --service` as the container health check.
