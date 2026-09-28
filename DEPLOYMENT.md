@@ -244,6 +244,16 @@ STATUS_PORT=8003 protego-cps ingest --layer network --layer application
 
 Each stored finding has `anomaly_layer` set to the layers involved (for example `sensor,network`) and `anomaly_details` holding the finding as JSON (window, severity, correlated flag, and per-layer counts, lowest scores and record ids).
 
+### Finding identity and revisions
+
+A finding is identified by its source, window and correlation mode: `finding_id` is the SHA-256 of `protego-cps.finding.v1|source_id|window_start|window_end|mode` (hex), stored in a unique column. Evaluating the same window again, after a lost checkpoint, a replay or records that arrived late, therefore never stores a second finding. New evidence is merged into the stored one instead:
+
+- the layers become the union of both, and severity, layer count and the correlated flag are recomputed;
+- per layer, the stronger evidence is kept (a strong anomaly first, then the lower tail probability), and the anomalous record ids of both are listed, up to 100;
+- `revision` increases and `revised_at` is set only when the content changes; identical evidence changes nothing.
+
+The id leaves out the layers and the model versions on purpose: a late anomaly in another layer, or a retrained model, revises the incident rather than creating a second one. A late network anomaly in a window that already has a sensor finding turns that finding into a correlated, medium-severity finding at revision 2.
+
 ## Monitoring
 
 `protego-cps detect` and `protego-cps ingest` serve status endpoints on `STATUS_BIND:STATUS_PORT` (default `127.0.0.1:8000`; `STATUS_PORT=0` disables them). They have no authentication and expose no record content. Keep them on loopback, or bind to a private interface reachable only by your monitoring system.
@@ -261,6 +271,7 @@ Metrics (all prefixed `protego_`):
 | Metric | Labels | Use |
 |--------|--------|-----|
 | `messages_consumed_total`, `records_stored_total` | layer | Ingestion throughput |
+| `records_duplicate_total` | layer | Redelivered messages already stored |
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
 | `consumer_up` | layer | Consumer state |
@@ -268,19 +279,22 @@ Metrics (all prefixed `protego_`):
 | `class_model_loaded` | layer, device_class | Device class models in use |
 | `model_rejected_total` | layer | Model files (shared or class) failing verification: investigate immediately |
 | `records_scored_total`, `record_anomalies_total` | layer | Per-record anomaly rate |
-| `findings_total` | severity, correlated | Findings stored |
+| `findings_total` | severity, correlated | New findings stored |
+| `finding_revisions_total` | escalated | Findings revised by later evidence; `escalated="true"` when severity rose |
 | `detection_cycles_total`, `last_detection_cycle_timestamp_seconds` | | Detection loop progress |
 | `alerts_published_total`, `alert_errors_total` | | Alert delivery |
 
 ## Alerts
 
-With `ALERT_TOPIC` set (the compose stack uses `cps_alerts`), findings of at least `ALERT_MIN_SEVERITY` are published to that Kafka topic after they are stored. Messages are keyed by `source_id`, so one source's alerts stay in order. A failed publish is logged and counted in `protego_alert_errors_total`; the finding is still in `cps_data.anomalies`, which remains the record of truth.
+With `ALERT_TOPIC` set (the compose stack uses `cps_alerts`), findings of at least `ALERT_MIN_SEVERITY` are published to that Kafka topic after they are stored. Messages are keyed by `source_id`, so one source's alerts stay in order, and carry a `finding_id` header. A finding is published when it is first stored, and again, with a higher `revision`, only when later evidence raises its severity or makes it correlated; other revisions update the database only. Consumers should deduplicate on `(finding_id, revision)` and treat a higher revision as an update of the same incident. The first alert for an incident can already have a revision above 1, when its earlier revisions were below `ALERT_MIN_SEVERITY`. A failed publish is logged and counted in `protego_alert_errors_total`; the finding is still in `cps_data.anomalies`, which remains the record of truth.
 
 Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1, and any change to existing fields gets a new schema name):
 
 ```json
 {
   "schema": "protego-cps.alert.v1",
+  "finding_id": "5c1f0e...",
+  "revision": 1,
   "detected_at": "2026-01-01T12:02:00",
   "source_id": "plc-7",
   "device_class": "boiler",
@@ -302,7 +316,7 @@ Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY`, are sto
 
 The database schema is defined by numbered SQL migrations shipped with the application (`src/protego_cps/storage/migrations/`). `protego-cps migrate` applies any that are missing and records them in `cps_data.schema_migrations`. Each migration runs in its own transaction under a PostgreSQL advisory lock, so services starting at the same time apply it exactly once. Databases created by the earlier `database_setup.sql` script are adopted: the baseline migration only creates what is missing.
 
-By default `protego-cps detect` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, set `DB_AUTO_MIGRATE=false` for the services, give their user only `SELECT, INSERT, DELETE` on the `cps_data` tables, `UPDATE` on `cps_data.detection_checkpoint` (the detection service updates its checkpoint), and `USAGE` on the schema and sequences, and run `protego-cps migrate` as the owning user during deployments.
+By default `protego-cps detect` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, set `DB_AUTO_MIGRATE=false` for the services, give their user only `SELECT, INSERT, DELETE` on the `cps_data` tables, `UPDATE` on `cps_data.detection_checkpoint` and `cps_data.anomalies` (the detection service updates its checkpoint and revises findings), and `USAGE` on the schema and sequences, and run `protego-cps migrate` as the owning user during deployments.
 
 ## Retention
 
@@ -310,7 +324,7 @@ By default `protego-cps detect` and `train` run the migrations at startup, which
 
 ## Ingestion and storage
 
-Each layer's consumer reads messages in batches of up to `INGEST_BATCH_SIZE`, stores the batch's valid records in one database transaction, and then commits the batch's Kafka offsets. Delivery is at least once: if storage fails, the offsets are not committed and the batch is consumed again after a restart, so a crash can produce duplicate rows but never lost ones.
+Each layer's consumer reads messages in batches of up to `INGEST_BATCH_SIZE`, stores the batch's valid records in one database transaction, and then commits the batch's Kafka offsets. Kafka delivery is at least once: if storage fails or the service stops before the commit, the batch is consumed again. Each record stores where it came from (topic, partition, offset and the message's Kafka timestamp) under a unique index, so a redelivered message is not stored twice (`protego_records_duplicate_total` counts them) and duplicates cannot inflate the record counts that correlation tests against. The timestamp keeps records apart when a topic is deleted and recreated and its offsets start again. Records written without Kafka coordinates (the demo, tests) are not deduplicated. Records stored before migration 0005 have no coordinates either, so if the consumer group is rewound to messages consumed before the upgrade, those are stored again.
 
 Each record's measurements are stored as a JSON object in the `measurements` column (migration 0003 copied existing rows into it; the older fixed columns are no longer written). Reading a configured field that a record lacks, or that is not a number, gives a missing value, which models impute.
 
@@ -446,7 +460,7 @@ Trained models are stored with joblib, which uses Python pickle; loading a pickl
 1. **Secrets**: generate a unique `DB_PASSWORD`, `MODEL_SIGNING_KEY` and Kafka credentials per deployment, and supply them through `*_FILE` variables from a secrets manager rather than plain environment variables where possible. Placeholder passwords are rejected.
 2. **Kafka TLS and authentication**: set `KAFKA_SECURITY_PROTOCOL=SASL_SSL` (or `SSL`) with the matching `KAFKA_SSL_*` and `KAFKA_SASL_*` settings; see the TLS compose override above.
 3. **PostgreSQL TLS**: the driver (libpq) reads the standard `PGSSLMODE` and `PGSSLROOTCERT` environment variables. Set `PGSSLMODE=verify-full` and `PGSSLROOTCERT` to the server's CA file to require an encrypted, verified connection.
-4. **Least privilege**: run the services with `DB_AUTO_MIGRATE=false` and a database user limited to `SELECT, INSERT, DELETE` on the `cps_data` tables (plus `UPDATE` on `cps_data.detection_checkpoint`), and apply migrations separately (see "Schema migrations").
+4. **Least privilege**: run the services with `DB_AUTO_MIGRATE=false` and a database user limited to `SELECT, INSERT, DELETE` on the `cps_data` tables (plus `UPDATE` on `cps_data.detection_checkpoint` and `cps_data.anomalies`), and apply migrations separately (see "Schema migrations").
 5. **Network isolation**: keep Kafka, PostgreSQL and the status endpoints on private networks.
 6. **Container image**: the image runs as an unprivileged user (uid 10001), contains only the installed application with hash-pinned dependencies, and its `HEALTHCHECK` runs `protego-cps-health --service`. `make docker` builds it and verifies these properties.
 7. **Model files**: only the trainer should be able to write `MODEL_DIR`; the detection service needs read access only (the compose stack mounts it read-only).

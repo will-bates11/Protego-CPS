@@ -50,6 +50,7 @@ from protego_cps.detection.correlation import (
 )
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import DEFAULTS
+from protego_cps.findings import escalated, finding_id, merge_findings
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.processing.features import add_history, score_records
 
@@ -102,6 +103,7 @@ class DetectionService:
         self.window_seconds = correlation["window_seconds"]
         self.min_layers = correlation["min_layers"]
         self.alpha = correlation.get("alpha", "auto")
+        self.mode = correlation.get("mode", "tumbling")
         self.hop = hop_seconds(correlation)
         self._steps = round(self.window_seconds / self.hop)
         self._merger = FindingMerger(self.window_seconds, self.hop)
@@ -352,7 +354,10 @@ class DetectionService:
         latest = progress.get("latest_window_start")
         if latest is None:
             return None
-        horizon = pd.Timestamp(latest).floor(pd.Timedelta(seconds=self.hop))
+        # Sliding windows overlapping the latest finding held the same records and
+        # were set aside in its favour, so they count as evaluated too.
+        overlap = pd.Timedelta(seconds=self.window_seconds - self.hop)
+        horizon = (pd.Timestamp(latest) + overlap).floor(pd.Timedelta(seconds=self.hop))
         logger.warning(
             "No detection checkpoint, but findings are stored (latest window %s); resuming "
             "after it instead of scoring everything since training again",
@@ -591,11 +596,21 @@ class DetectionService:
             return self.class_bundles[(layer, device_class)]
         return self.bundles.get(layer)
 
+    def _merge(self, stored, new):
+        return merge_findings(stored, new, self.min_layers, self.clock().isoformat())
+
     def _emit(self, findings):
-        """Store findings with the checkpoint, then count and log them."""
+        """
+        Store findings with the checkpoint, then count and log them.
+
+        A finding for a source and window that is already stored is merged into
+        it (see protego_cps.findings).
+        :return: The findings to report: new ones, and revisions that raised the
+            severity or made a finding correlated.
+        """
         checkpoint = self._checkpoint()
         if not findings and checkpoint == self._saved_checkpoint:
-            return findings
+            return []
         detected_at = self.clock().isoformat()
         for f in findings:
             f["detected_at"] = detected_at
@@ -608,27 +623,55 @@ class DetectionService:
                 for layer, bundle in bundles.items()
                 if bundle is not None
             }
-        self.storage.save_cycle(
+            f["correlation_mode"] = self.mode
+            f["min_layers"] = self.min_layers
+            f["finding_id"] = finding_id(
+                f["source_id"], f["window_start"], f["window_end"], self.mode
+            )
+            f["revision"] = 1
+        outcomes = self.storage.save_cycle(
             [{"layer": ",".join(f["layers"]), "details": f} for f in findings],
             checkpoint,
             CHECKPOINT_SCOPE,
+            merge=self._merge,
         )
         self._saved_checkpoint = checkpoint
-        for f in findings:
-            metrics.FINDINGS.inc(severity=f["severity"], correlated=str(f["correlated"]).lower())
-            log = logger.warning if f["correlated"] else logger.info
-            log(
-                "%s finding in window %s: layers=%s",
-                f["severity"].upper(),
-                f["window_start"],
-                ",".join(f["layers"]),
-            )
-        return findings
+        reported = []
+        for outcome in outcomes:
+            f = outcome.finding
+            if outcome.status == "new":
+                metrics.FINDINGS.inc(
+                    severity=f["severity"], correlated=str(f["correlated"]).lower()
+                )
+                log = logger.warning if f["correlated"] else logger.info
+                log(
+                    "%s finding in window %s: layers=%s",
+                    f["severity"].upper(),
+                    f["window_start"],
+                    ",".join(f["layers"]),
+                )
+                reported.append(f)
+            elif outcome.status == "revised" and outcome.previous is not None:
+                raised = escalated(outcome.previous, f)
+                metrics.FINDING_REVISIONS.inc(escalated=str(raised).lower())
+                (logger.warning if raised else logger.info)(
+                    "%s finding in window %s revised (revision %d): layers=%s",
+                    f["severity"].upper(),
+                    f["window_start"],
+                    f["revision"],
+                    ",".join(f["layers"]),
+                )
+                if raised:
+                    reported.append(f)
+            else:
+                logger.debug("Finding %s already stored", f.get("finding_id"))
+        return reported
 
     def run_cycle(self) -> tuple[list[dict[str, Any]], bool]:
         """
         Run one detection cycle: score new records and emit findings for closed windows.
-        :return: (findings stored this cycle, whether more records are waiting).
+        :return: (findings to report this cycle: new findings and revisions that
+            raised severity; whether more records are waiting).
         """
         if not self.load_models():
             return [], False

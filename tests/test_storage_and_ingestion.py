@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from datetime import datetime, timedelta
 
 import pytest
@@ -141,6 +142,8 @@ class FakeConsumer:
         self.stopped = False
         self.commits = 0
         self.max_records = None
+        self.next_offset = 0
+        self.base_ms = int(time.time() * 1000) - 60_000
         FakeConsumer.instances.append(self)
 
     async def start(self):
@@ -162,7 +165,16 @@ class FakeConsumer:
         raw = self.batches.pop(0)
         if not raw:
             return {}
-        return {"tp": [FakeMessage(v, offset) for offset, v in enumerate(raw)]}
+        # Offsets increase across batches, as in a Kafka partition, and a
+        # message's timestamp is part of the log, so it is derived from the offset.
+        first = self.next_offset
+        self.next_offset += len(raw)
+        return {
+            "tp": [
+                FakeMessage(v, first + i, timestamp=self.base_ms + first + i)
+                for i, v in enumerate(raw)
+            ]
+        }
 
 
 @pytest.fixture
@@ -216,6 +228,43 @@ def test_ingestion_stores_valid_messages(fake_consumer, storage, ingest, topic, 
     for key, value in payload.items():
         assert df[key].tolist() == [value, value]
     assert "extra" not in df.columns
+
+
+def test_redelivered_messages_are_stored_once(fake_consumer, storage, monkeypatch):
+    # The second batch repeats the first at the same offsets, as when the
+    # consumer restarts before committing.
+    fake_consumer.pending = [[encode(SENSOR)] * 3, [encode(SENSOR)] * 3, [encode(SENSOR)]]
+    original = FakeConsumer.getmany
+
+    async def redeliver(self, timeout_ms, max_records):
+        if len(self.batches) == 2:
+            self.next_offset = 0
+        return await original(self, timeout_ms, max_records)
+
+    monkeypatch.setattr(fake_consumer, "getmany", redeliver)
+    run_until_drained(ingest_sensor_data.ingest_sensor_data())
+    assert storage.count("sensor") == 4
+    assert metrics.RECORDS_STORED.value(layer="sensor") == 4
+    assert metrics.RECORDS_DUPLICATE.value(layer="sensor") == 3
+    stored = storage._rows["sensor"]
+    assert [r["position"][2] for r in stored] == [0, 1, 2, 3]
+
+
+def test_topic_recreated_with_restarted_offsets_is_not_a_duplicate(storage):
+    records = [
+        {
+            **SENSOR,
+            "kafka_topic": "t",
+            "kafka_partition": 0,
+            "kafka_offset": 0,
+            "kafka_timestamp": ts,
+        }
+        for ts in (1_000, 1_000, 5_000)
+    ]
+    # The same message twice, then offset 0 again with a new timestamp.
+    assert storage.insert_records("sensor", records) == 2
+    # Records without Kafka coordinates (demo, tests) are always stored.
+    assert storage.insert_records("sensor", [SENSOR, SENSOR]) == 2
 
 
 def test_ingestion_batches_and_commits_after_each_batch(fake_consumer, storage):

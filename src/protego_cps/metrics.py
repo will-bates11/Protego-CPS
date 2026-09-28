@@ -110,6 +110,11 @@ MESSAGES_REJECTED = counter(
     "protego_messages_rejected_total", "Messages rejected by validation.", ["layer", "reason"]
 )
 RECORDS_STORED = counter("protego_records_stored_total", "Records written to storage.", ["layer"])
+RECORDS_DUPLICATE = counter(
+    "protego_records_duplicate_total",
+    "Redelivered Kafka messages whose records were already stored.",
+    ["layer"],
+)
 LAST_BATCH_STORED = gauge(
     "protego_last_batch_stored_timestamp_seconds",
     "Unix time of the last stored batch.",
@@ -139,6 +144,11 @@ RECORD_ANOMALIES = counter(
     "protego_record_anomalies_total", "Records scored as anomalous.", ["layer"]
 )
 FINDINGS = counter("protego_findings_total", "Findings stored.", ["severity", "correlated"])
+FINDING_REVISIONS = counter(
+    "protego_finding_revisions_total",
+    "Stored findings revised by later evidence; escalated when severity rose.",
+    ["escalated"],
+)
 DETECTION_CYCLES = counter("protego_detection_cycles_total", "Detection cycles completed.")
 LAST_CYCLE = gauge(
     "protego_last_detection_cycle_timestamp_seconds",

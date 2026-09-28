@@ -258,14 +258,18 @@ def test_sliding_service_waits_for_overlapping_windows(storage, trained_dir):
     assert [f["correlated"] for f in findings] == [True]
 
 
-def test_sliding_service_correlates_late_records_on_their_own(storage, trained_dir):
+def test_sliding_service_merges_late_records_into_the_finding(storage, trained_dir):
     clock = Clock(T0 + timedelta(minutes=20))
     service = _service(storage, trained_dir, SLIDING, clock)
     _insert(storage, "network", T0 + timedelta(minutes=10, seconds=30), "traffic_flood")
-    assert len(service.run_cycle()[0]) == 1
+    [first] = service.run_cycle()[0]
     _insert(storage, "application", T0 + timedelta(minutes=10, seconds=35), "error_burst")
-    findings, _ = service.run_cycle()
-    assert [f["layers"] for f in findings] == [["application"]]
+    [revised] = service.run_cycle()[0]
+    # The late record is correlated on its own; its best window is the same
+    # window, so it revises the finding instead of adding one.
+    assert revised["finding_id"] == first["finding_id"]
+    assert revised["layers"] == ["network", "application"] and revised["correlated"]
+    assert len(storage.anomalies) == 1
 
 
 def test_sliding_service_flush_emits_open_windows(storage, trained_dir):

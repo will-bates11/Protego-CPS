@@ -221,6 +221,7 @@ def test_should_alert(severity, minimum, expected):
 class FakeProducer:
     def __init__(self, fail=False):
         self.sent = []
+        self.headers = []
         self.fail = fail
         self.started = self.stopped = False
 
@@ -230,10 +231,11 @@ class FakeProducer:
     async def stop(self):
         self.stopped = True
 
-    async def send_and_wait(self, topic, value, key=None):
+    async def send_and_wait(self, topic, value, key=None, headers=None):
         if self.fail:
             raise ConnectionError("broker down")
         self.sent.append((topic, value, key))
+        self.headers.append(headers)
 
 
 def test_publisher_filters_by_severity_and_keys_by_source():

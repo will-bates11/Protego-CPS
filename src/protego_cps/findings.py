@@ -1,0 +1,124 @@
+"""
+Finding identity and merging.
+
+A finding is identified by its source, window and correlation mode, not by
+its content: evaluating the same window again, from a restart, a replay or
+records that arrived late, produces the same finding id. Storage keeps one
+row per id and merges new evidence into it:
+
+- layers become the union of both findings' significant layers;
+- per layer, the stronger evidence is kept (a strong anomaly first, then the
+  lower tail probability), and the anomalous record ids of both are listed,
+  up to MAX_RECORD_IDS;
+- layer_count, correlated and severity are recomputed from the merged layers;
+- revision increases, and revised_at is set, only when the merged content
+  differs from what was stored. Re-evaluating identical evidence changes
+  nothing.
+
+The id deliberately leaves out the layers and the model versions: a late
+anomaly in another layer, or a retrained model, revises the incident
+instead of creating a second one.
+"""
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any
+
+from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
+
+FINDING_ID_DOMAIN = "protego-cps.finding.v1"
+SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2}
+# Record ids kept per layer in a finding; the count is always exact.
+MAX_RECORD_IDS = 100
+
+
+def severity(layer_count: int) -> str:
+    """Severity by the number of significant layers."""
+    if layer_count >= len(LAYERS):
+        return "high"
+    if layer_count >= 2:
+        return "medium"
+    return "low"
+
+
+def finding_id(source_id: str | None, window_start: str, window_end: str, mode: str) -> str:
+    """
+    The stable id of the finding for one source, window and correlation mode.
+
+    SHA-256 over the fields joined with "|"; the migration that assigned ids
+    to existing findings (0005) computes the same value in SQL.
+    """
+    parts = [FINDING_ID_DOMAIN, source_id or DEFAULT_SOURCE_ID, window_start, window_end, mode]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _strength(stats: dict[str, Any]) -> tuple[int, float]:
+    p_value = stats.get("p_value")
+    return (0 if stats.get("strong") else 1, 1.0 if p_value is None else float(p_value))
+
+
+def _merge_layer(existing: dict[str, Any] | None, new: dict[str, Any] | None) -> dict[str, Any]:
+    candidates: list[dict[str, Any]] = [s for s in (existing, new) if s is not None]
+    strongest = min(candidates, key=_strength)
+    best = dict(strongest)
+    ids: list[int] = []
+    for stats in [best, *candidates]:
+        for record_id in stats.get("record_ids", []):
+            if record_id not in ids:
+                ids.append(record_id)
+    best["record_ids"] = ids[:MAX_RECORD_IDS]
+    return best
+
+
+def merge_findings(
+    existing: dict[str, Any], new: dict[str, Any], min_layers: int, now: str
+) -> dict[str, Any] | None:
+    """
+    Merge new evidence for the same finding id into the stored finding.
+    :param min_layers: Significant layers needed for a finding to be correlated.
+    :param now: ISO timestamp recorded as revised_at when the content changes.
+    :return: The merged finding, or None when the stored finding already holds
+        this evidence.
+    """
+    old_layers = existing.get("per_layer", {})
+    new_layers = new.get("per_layer", {})
+    layers = [layer for layer in LAYERS if layer in old_layers or layer in new_layers]
+    per_layer = {
+        layer: _merge_layer(old_layers.get(layer), new_layers.get(layer)) for layer in layers
+    }
+    if layers == existing.get("layers") and per_layer == old_layers:
+        return None
+    merged = dict(existing)
+    merged["layers"] = layers
+    merged["per_layer"] = per_layer
+    merged["layer_count"] = len(layers)
+    merged["correlated"] = bool(existing.get("correlated")) or len(layers) >= min_layers
+    merged["severity"] = severity(len(layers))
+    versions = dict(new.get("model_versions") or {})
+    versions.update(existing.get("model_versions") or {})
+    merged["model_versions"] = versions
+    merged["revision"] = int(existing.get("revision", 1)) + 1
+    merged["revised_at"] = now
+    return merged
+
+
+def escalated(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Whether a revision raised the severity or made the finding correlated."""
+    return SEVERITY_RANK[after["severity"]] > SEVERITY_RANK[before["severity"]] or (
+        bool(after.get("correlated")) and not before.get("correlated")
+    )
+
+
+@dataclass
+class StoredFinding:
+    """
+    What storing a finding did.
+    :ivar status: "new", "revised" (merged into a stored finding and changed it) or
+        "unchanged" (the stored finding already held this evidence).
+    :ivar finding: The finding as stored.
+    :ivar previous: The stored finding before a revision.
+    """
+
+    status: str
+    finding: dict[str, Any]
+    previous: dict[str, Any] | None = None

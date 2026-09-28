@@ -115,14 +115,25 @@ def test_window_spanning_cycles_is_correlated(service, storage, tmp_path, clock)
     assert [f["layers"] for f in findings] == [["sensor", "network"]]
 
 
-def test_late_anomaly_forms_its_own_finding(service, storage, tmp_path, clock):
+def test_late_anomaly_revises_the_window_finding(service, storage, tmp_path, clock):
     seed_and_train(storage, str(tmp_path))
     insert(storage, "sensor", T0 + timedelta(minutes=10, seconds=10), anomalous=True)
     clock.now = T0 + timedelta(minutes=13)
-    assert len(service.run_cycle()[0]) == 1
+    [first] = service.run_cycle()[0]
+    assert first["layers"] == ["sensor"] and first["revision"] == 1
+    # A late anomaly in another layer of the same window revises that finding.
     insert(storage, "network", T0 + timedelta(minutes=10, seconds=50), anomalous=True)
-    findings, _ = service.run_cycle()
-    assert [f["layers"] for f in findings] == [["network"]]
+    [revised] = service.run_cycle()[0]
+    assert revised["finding_id"] == first["finding_id"]
+    assert revised["layers"] == ["sensor", "network"]
+    assert revised["revision"] == 2 and revised["correlated"] and revised["severity"] == "medium"
+    assert len(storage.anomalies) == 1
+    # Another late anomaly in a layer already significant adds evidence but
+    # does not raise severity, so it is stored without being reported.
+    insert(storage, "network", T0 + timedelta(minutes=10, seconds=55), anomalous=True, seed=7)
+    assert service.run_cycle()[0] == []
+    stored = storage.anomalies[0]["anomaly_details"]
+    assert len(stored["per_layer"]["network"]["record_ids"]) == 2
 
 
 def test_normal_records_rarely_correlate(service, storage, tmp_path, clock):
