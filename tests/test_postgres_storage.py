@@ -12,6 +12,7 @@ import os
 import threading
 from datetime import UTC, datetime, timedelta
 
+import pandas as pd
 import psycopg2
 import pytest
 
@@ -579,6 +580,42 @@ def test_finding_identity_migration_assigns_ids_and_merges_duplicates(pg_storage
             )
     finally:
         store.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("before", "max_sources"),
+    [(None, None), (T0 + timedelta(seconds=20), None), (None, 2)],
+)
+def test_latest_per_source_matches_mock_storage(pg, before, max_sources):
+    import numpy as np
+
+    from protego_cps import synthetic
+    from protego_cps.storage.mock_database import MockStorage
+
+    rng = np.random.default_rng(3)
+    records = [
+        {
+            **synthetic.normal_record("sensor", rng),
+            "source_id": f"s{i % 5}",
+            # Out-of-order timestamps with ties, as late records produce.
+            "timestamp": T0 + timedelta(seconds=(i * 7) % 30),
+        }
+        for i in range(80)
+    ]
+    mock = MockStorage()
+    pg.insert_records("sensor", records)
+    mock.insert_records("sensor", records)
+    options = {"after_id": 4, "max_id": 70, "before": before, "max_sources": max_sources}
+    expected = mock.fetch_latest_per_source("sensor", 3, **options)
+    actual = pg.fetch_latest_per_source("sensor", 3, **options)
+    assert len(actual) > 0
+    pd.testing.assert_frame_equal(actual, expected, check_dtype=False)
+
+
+@pytest.mark.integration
+def test_latest_per_source_on_an_empty_table(pg):
+    assert pg.fetch_latest_per_source("sensor", 3, after_id=0, max_id=10).empty
 
 
 @pytest.mark.integration

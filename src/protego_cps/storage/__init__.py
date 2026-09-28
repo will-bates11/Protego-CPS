@@ -39,6 +39,16 @@ class Storage(Protocol):
         max_id: int | None = None,
     ) -> pd.DataFrame: ...
 
+    def fetch_latest_per_source(
+        self,
+        layer: str,
+        depth: int,
+        after_id: int,
+        max_id: int,
+        before: datetime | None = None,
+        max_sources: int | None = None,
+    ) -> pd.DataFrame: ...
+
     def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None: ...
 
     def save_cycle(

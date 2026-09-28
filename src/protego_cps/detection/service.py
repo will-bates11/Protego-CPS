@@ -27,6 +27,7 @@ on their own as a separate finding for that window.
 
 import logging
 import os
+import time
 from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
@@ -245,9 +246,9 @@ class DetectionService:
         Add history features, continuing each source's history from earlier batches.
 
         The latest records of each source (as many as the history needs) are
-        kept between cycles for at most MAX_HISTORY_SOURCES sources; a source
-        seen again after being dropped, or after a restart, starts its history
-        afresh, and the missing values are imputed.
+        kept between cycles for at most MAX_HISTORY_SOURCES sources, and restored
+        from stored records after a restart. A source seen again after being
+        dropped starts its history afresh, and the missing values are imputed.
         """
         features = self.features[layer]
         if not features.history:
@@ -416,6 +417,8 @@ class DetectionService:
         self._horizon = horizon
 
         since = horizon + pd.Timedelta(seconds=self.hop) if horizon is not None else None
+        if since is not None:
+            self._rebuild_history(since)
         rebuilt = 0
         for layer in LAYERS:
             after = self._trained_until[layer]
@@ -439,6 +442,38 @@ class DetectionService:
             horizon.isoformat() if horizon is not None else "none",
             rebuilt,
         )
+
+    def _rebuild_history(self, before):
+        """
+        Restore each source's latest records for history features after a restart.
+
+        The records of open windows (from `before` on) are scored again next and
+        extend the history themselves, so only earlier records are loaded here:
+        the latest ones per source that the previous run had scored, at most
+        MAX_HISTORY_SOURCES sources as in normal operation.
+        """
+        started = time.monotonic()
+        restored = []
+        for layer in LAYERS:
+            depth = self.features[layer].history_depth()
+            if not depth:
+                continue
+            tail = self.storage.fetch_latest_per_source(
+                layer,
+                depth,
+                after_id=self._trained_until[layer],
+                max_id=self.watermarks[layer],
+                before=before.to_pydatetime(),
+                max_sources=MAX_HISTORY_SOURCES,
+            )
+            self._tails[layer] = tail.reset_index(drop=True)
+            restored.append(f"{layer}: {tail['source_id'].nunique()} sources, {len(tail)} records")
+        if restored:
+            logger.info(
+                "Restored history features (%s) in %.2fs",
+                "; ".join(restored),
+                time.monotonic() - started,
+            )
 
     def _busiest_window(self, layer):
         """Most records one source has in one window, among buffered windows."""
