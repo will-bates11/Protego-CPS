@@ -270,7 +270,19 @@ def _correlation(env):
         # than its false positive rate explains". "auto" uses each layer's
         # calibrated false positive rate.
         "alpha": _alpha(env),
+        # "tumbling": fixed windows; "sliding": windows starting every quarter window.
+        "mode": _correlation_mode(env),
     }
+
+
+_CORRELATION_MODES = ("tumbling", "sliding")
+
+
+def _correlation_mode(env):
+    mode = _get(env, "CORRELATION_MODE", "tumbling").lower()
+    if mode not in _CORRELATION_MODES:
+        raise ConfigError(f"CORRELATION_MODE must be one of {', '.join(_CORRELATION_MODES)}")
+    return mode
 
 
 def _service(env):

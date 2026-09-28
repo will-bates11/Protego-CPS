@@ -36,7 +36,11 @@ from protego_cps.detection.anomaly_detection import (
     remove_model,
     train_layer,
 )
-from protego_cps.detection.evaluation import evaluate, evaluate_device_classes
+from protego_cps.detection.evaluation import (
+    evaluate,
+    evaluate_device_classes,
+    evaluate_windowing,
+)
 from protego_cps.detection.service import DetectionService
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.ingestion.consumer import consume_layer
@@ -419,10 +423,15 @@ def cmd_demo(args):
 
 
 def cmd_evaluate(args):
+    if args.device_classes and args.windowing:
+        print("Use only one of --device-classes and --windowing", file=sys.stderr)
+        return EXIT_CONFIG
     if args.device_classes:
         report = evaluate_device_classes(
             DETECTION, CORRELATION, seed=args.seed, windows=args.windows
         )
+    elif args.windowing:
+        report = evaluate_windowing(DETECTION, CORRELATION, seed=args.seed, windows=args.windows)
     else:
         report = evaluate(DETECTION, CORRELATION, seed=args.seed, windows=args.windows)
     print(json.dumps(report, indent=2, sort_keys=True))
@@ -501,6 +510,12 @@ def parse_args(argv=None):
         "--device-classes",
         action="store_true",
         help="compare a shared model with per-device-class models on two kinds of device",
+    )
+    evaluate_parser.add_argument(
+        "--windowing",
+        action="store_true",
+        help="compare tumbling and sliding correlation windows, including attacks "
+        "that straddle a window boundary",
     )
     return parser.parse_args(argv)
 

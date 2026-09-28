@@ -193,6 +193,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `DETECTOR_STRONG_QUANTILE` | Training score quantile at or below which a single record counts as a strong anomaly in correlation | 0.0002 |
 | `DETECTOR_RANDOM_STATE` | Seed for reproducible training | 42 |
 | `CORRELATION_WINDOW_SECONDS` | Length of the time windows used to correlate anomalies across layers | 60 |
+| `CORRELATION_MODE` | `tumbling` (fixed windows) or `sliding` (a window starts every quarter window); see "Cross-layer correlation" | tumbling |
 | `CORRELATION_ALPHA` | Significance level for a layer's anomaly count in a window, or `auto` to use the layer's measured false positive rate | auto |
 | `CORRELATION_MIN_LAYERS` | Anomalous layers needed in one window to mark it correlated (1-3) | 2 |
 | `DETECT_INTERVAL_SECONDS` | Seconds between detection cycles | 30 |
@@ -363,7 +364,7 @@ services:
 
 ## Cross-layer correlation
 
-Records are grouped into fixed windows of `CORRELATION_WINDOW_SECONDS`, aligned to the Unix epoch, by event time. Within a window, a layer is significant when either:
+Records are grouped into windows of `CORRELATION_WINDOW_SECONDS`, aligned to the Unix epoch, by event time; windows are fixed unless `CORRELATION_MODE=sliding` (see "Tumbling and sliding windows" below). Within a window, a layer is significant when either:
 
 - **Its anomaly count is unlikely for its record count.** The binomial probability of seeing that many false positives among the window's records is at most `CORRELATION_ALPHA`. The layer's false positive rate is measured when the model is trained, on 20% of the training data held out from fitting. With the default `auto`, the count must be at least as surprising as a single false positive. One anomalous record in a sparse window is enough; a window holding 60 records needs about four.
 - **One record is a strong anomaly.** Its score is at or below the `DETECTOR_STRONG_QUANTILE` quantile of the training scores, so a single severe anomaly is not lost in a busy window.
@@ -374,7 +375,24 @@ On the synthetic evaluation, correlated false alarms stay under about 1% of norm
 
 Correlation is per source: records with the same `source_id` (see the message format in the README) are compared across layers, and each finding names its source. Different sources in the same window do not correlate with each other, and record counts are per source. Records without a `source_id` share the source `unknown`.
 
-Windows are fixed, so related anomalies on either side of a window boundary fall into different windows. Keep the window comfortably larger than the expected delay between layers.
+### Tumbling and sliding windows
+
+With `CORRELATION_MODE=tumbling` (the default) windows are fixed, so related anomalies on either side of a window boundary fall into different windows. A network anomaly at 12:00:59 and an application error at 12:01:01 become two low-severity findings instead of one correlated finding.
+
+With `CORRELATION_MODE=sliding` a window of the same length starts every quarter window, so each record belongs to four overlapping windows, and any two anomalies at most three quarters of a window apart share a window wherever the boundaries fall. One attack then makes several overlapping windows significant, so only the best are reported: of a chain of overlapping windows, the window with the most significant layers (then the fewest anomalous records, then the earliest) is kept, and windows overlapping a kept window are dropped. Each reported finding is one real window of `CORRELATION_WINDOW_SECONDS`. A finding is reported once no later window could overlap it, which with the default settings adds up to 45 seconds of delay.
+
+`protego-cps evaluate --windowing` compares both modes on the standard scenarios and on two-layer attacks (network and application) whose anomalies straddle a window boundary, 5% to 50% of a window apart. Over five seeds with the default settings:
+
+| Scenario | Tumbling | Sliding |
+|----------|----------|---------|
+| Attacks within one window: detected | 100% | 100% |
+| Attacks straddling a boundary: detected | 0 to 7% | 100%, one finding each |
+| Correlated false alarms, 5 records per layer per window | 0 | 0 |
+| Correlated false alarms, 60 records per layer per window | 0.53% of windows | 0.73% of windows |
+
+Sliding windows cost more false alarms in busy windows because unrelated anomalies further apart can now share a window. Tumbling stays the default; choose sliding when attacks spread across layers over seconds matter more than a small rise in false alarms, and keep windows at about 60 records per layer or fewer. (Session windows, which open at an anomaly and close after a quiet gap, were not implemented: their length depends on the anomalies themselves, which biases the record-count test that keeps false alarms down.)
+
+Records that arrive after every window containing them has been reported are correlated on their own, as with tumbling windows.
 
 ## Model integrity
 

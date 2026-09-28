@@ -21,7 +21,7 @@ on their own as a separate finding for that window.
 import logging
 import os
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import pandas as pd
@@ -34,7 +34,13 @@ from protego_cps.detection.anomaly_detection import (
     manifest_path,
     model_path,
 )
-from protego_cps.detection.correlation import correlate, window_starts, window_totals
+from protego_cps.detection.correlation import (
+    FindingMerger,
+    hop_seconds,
+    window_findings,
+    window_starts,
+    window_totals,
+)
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.processing.features import score_records
@@ -67,6 +73,11 @@ class DetectionService:
         self.window_seconds = correlation["window_seconds"]
         self.min_layers = correlation["min_layers"]
         self.alpha = correlation.get("alpha", "auto")
+        self.hop = hop_seconds(correlation)
+        self._steps = round(self.window_seconds / self.hop)
+        self._merger = FindingMerger(self.window_seconds, self.hop)
+        # Start of the last window evaluated; later windows are still open.
+        self._horizon: pd.Timestamp | None = None
         self.max_records = max_records
         self.clock = clock
         self.classifier = DeviceClassifier(device_classes)
@@ -77,7 +88,8 @@ class DetectionService:
         self._model_mtimes: dict[tuple[str, str | None], int] = {}
         self.watermarks = {layer: 0 for layer in LAYERS}
         self._pending: dict[str, list[pd.DataFrame]] = {layer: [] for layer in LAYERS}
-        # Record counts per (source_id, window start), for windows not yet closed.
+        # Record counts per (source_id, bucket start), for buckets an open window needs.
+        # Buckets are one hop long; a window is SLIDING_STEPS buckets when sliding.
         self._totals: dict[str, Counter[tuple[str, pd.Timestamp]]] = {
             layer: Counter() for layer in LAYERS
         }
@@ -221,8 +233,8 @@ class DetectionService:
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
             # Correlation needs every window's record count, not only its anomalies.
-            self._totals[layer].update(window_totals(scored, self.window_seconds))
-            busiest = max(self._totals[layer].values(), default=0)
+            self._totals[layer].update(window_totals(scored, self.hop))
+            busiest = self._busiest_window(layer)
             if busiest > BUSY_WINDOW_RECORDS and not self._busy_warned:
                 logger.warning(
                     "%s has %d records in one %ss correlation window; above about %d, "
@@ -239,44 +251,119 @@ class DetectionService:
                 self._pending[layer].append(anomalies)
         return more
 
-    def _closed_findings(self, flush):
-        """Correlate and drop every buffered window that has closed (all of them if flush)."""
-        cutoff = None if flush else self.clock() - timedelta(seconds=self.window_seconds)
-        window = pd.Timedelta(seconds=self.window_seconds)
-
-        def closed(start):
-            return cutoff is None or start + window <= cutoff
-
-        ready, totals = {}, {}
-        for layer in LAYERS:
-            # Totals are keyed by (source_id, window start).
-            closed_keys = [key for key in self._totals[layer] if closed(key[1])]
-            totals[layer] = {key: self._totals[layer].pop(key) for key in closed_keys}
-            frames = self._pending[layer]
-            if not frames:
-                continue
-            frame = pd.concat(frames, ignore_index=True)
-            starts = window_starts(frame["timestamp"], self.window_seconds)
-            is_closed = starts.map(closed).to_numpy(dtype=bool)
-            ready[layer] = frame[is_closed]
-            remaining = frame[~is_closed]
-            self._pending[layer] = [remaining] if not remaining.empty else []
-        if not any(not frame.empty for frame in ready.values()):
-            return []
-        calibration = {
-            layer: bundle.get("calibration")
-            for layer, bundle in self.bundles.items()
-            if bundle.get("calibration")
-        }
-        return correlate(
-            ready,
-            self.window_seconds,
-            self.min_layers,
-            calibration=calibration,
-            alpha=self.alpha,
-            totals=totals,
-            source_calibration=self._source_calibration(ready),
+    def _busiest_window(self, layer):
+        """Most records one source has in one window, among buffered windows."""
+        counts = self._totals[layer]
+        if self._steps == 1:
+            return max(counts.values(), default=0)
+        hop = pd.Timedelta(seconds=self.hop)
+        return max(
+            (
+                sum(counts.get((source, start + i * hop), 0) for i in range(self._steps))
+                for source, start in counts
+            ),
+            default=0,
         )
+
+    def _closed_findings(self, flush):
+        """
+        Correlate the windows that have closed and drop the data no open window needs.
+
+        A window is final once its end plus one window of grace has passed. Each
+        cycle evaluates the windows that became final since the previous cycle,
+        with all buffered buckets. Records that arrive for buckets whose windows
+        were all evaluated already are correlated on their own. Buckets are
+        dropped once the window starting at them is final, since every window
+        that contains them then is too. With flush, every buffered window is
+        evaluated regardless of time.
+        """
+        window = pd.Timedelta(seconds=self.window_seconds)
+        hop = pd.Timedelta(seconds=self.hop)
+        if flush:
+            horizon = None
+        else:
+            cutoff = self.clock() - window
+            horizon = pd.Timestamp(cutoff - window).floor(hop)
+        previous = self._horizon
+
+        frames, totals = {}, {}
+        for layer in LAYERS:
+            totals[layer] = dict(self._totals[layer])
+            if self._pending[layer]:
+                frames[layer] = pd.concat(self._pending[layer], ignore_index=True)
+
+        def on_time(start):
+            after = previous is None or start > previous
+            return after and (horizon is None or start <= horizon)
+
+        options = {
+            "calibration": {
+                layer: bundle.get("calibration")
+                for layer, bundle in self.bundles.items()
+                if bundle.get("calibration")
+            },
+            "alpha": self.alpha,
+            "source_calibration": self._source_calibration(frames),
+            "hop_seconds": self.hop,
+        }
+        findings = []
+        if frames:
+            windows = window_findings(
+                frames,
+                self.window_seconds,
+                self.min_layers,
+                totals=totals,
+                include=on_time,
+                **options,
+            )
+            findings = self._merger.add(windows)
+        findings += self._merger.flush(horizon)
+
+        if previous is not None and frames:
+            # Late records: every window containing their bucket was evaluated.
+            late = {
+                layer: frame[window_starts(frame["timestamp"], self.hop) <= previous]
+                for layer, frame in frames.items()
+            }
+            late_totals = {
+                layer: {k: n for k, n in counts.items() if k[1] <= previous}
+                for layer, counts in totals.items()
+            }
+            if any(not frame.empty for frame in late.values()):
+                late_windows = window_findings(
+                    late,
+                    self.window_seconds,
+                    self.min_layers,
+                    totals=late_totals,
+                    include=lambda start: start <= previous,
+                    **options,
+                )
+                late_merger = FindingMerger(self.window_seconds, self.hop)
+                findings += late_merger.add(late_windows) + late_merger.flush()
+
+        # Drop buckets whose windows are all final.
+        for layer in LAYERS:
+            self._totals[layer] = Counter(
+                {
+                    k: n
+                    for k, n in self._totals[layer].items()
+                    if horizon is not None and k[1] > horizon
+                }
+            )
+            frame = frames.get(layer)
+            if frame is None or horizon is None:
+                self._pending[layer] = []
+                continue
+            keep = window_starts(frame["timestamp"], self.hop) > horizon
+            remaining = frame[keep.to_numpy(dtype=bool)]
+            self._pending[layer] = [remaining] if not remaining.empty else []
+        if horizon is not None:
+            self._horizon = horizon if previous is None else max(previous, horizon)
+        findings.sort(key=lambda f: (f["window_start"], f["source_id"]))
+        if findings:
+            correlated = sum(f["correlated"] for f in findings)
+            logger.info("Correlation: %d findings, %d correlated", len(findings), correlated)
+        return findings
 
     def _source_calibration(self, ready):
         """Calibration of the class model that scored each source's records, per layer."""

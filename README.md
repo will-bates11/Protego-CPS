@@ -16,7 +16,7 @@ Protego CPS detects anomalies across the layers of a cyber-physical system (sens
 1. **Ingestion**: one Kafka consumer per layer validates each message and stores records in batches (PostgreSQL, or memory with `DB_MOCK=true`).
 2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) on recent records and saves it as a signed model.
 3. **Detection** (`protego-cps detect`): continuously scores newly stored records with the current models.
-4. **Correlation**: groups each source's anomalies into tumbling time windows. A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`, and optionally published as alerts.
+4. **Correlation**: groups each source's anomalies into time windows (fixed by default, or sliding). A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`, and optionally published as alerts.
 5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios.
 
 ## Quick Start
@@ -107,7 +107,7 @@ Installing the package provides these commands:
 | `protego-cps migrate` | Apply pending database schema migrations |
 | `protego-cps prune --days N` | Delete records and findings older than N days |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
-| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report; `--device-classes` compares shared and per-class models |
+| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows |
 | `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
@@ -196,7 +196,7 @@ Known limitations:
 
 - **Features are fixed and per record**: each layer uses its fixed input fields plus one or two derived values computed from the same record. There are no rate, trend or history features, so slow drifts that keep each record plausible are not detected. Other fields in a message are ignored.
 - **Device classes are configured by hand**: without `DEVICE_CLASSES_FILE`, all devices share one model per layer, and a device can behave like another kind of device without being noticed. Classes are assigned by `source_id` pattern; they are not learned from the data.
-- **Tumbling windows**: an attack that straddles a window boundary can be split across two windows and reported as two weaker findings.
+- **Window boundaries**: with the default fixed (tumbling) windows, an attack that straddles a window boundary is split across two windows and reported as two weaker findings. `CORRELATION_MODE=sliding` avoids this but raises correlated false alarms in busy windows by about 40% (see "Cross-layer correlation" in [DEPLOYMENT.md](DEPLOYMENT.md)).
 - **Window size matters**: the rule that lets one very strong anomaly make a layer count raises the correlated false alarm rate as windows grow. With the default settings it stays below 1% at about 60 records per layer per window and reaches about 8% at 300. The service logs a warning when windows hold more than 120 records; shorten `CORRELATION_WINDOW_SECONDS` in that case.
 - **Isolation Forest scores saturate** for extreme values, so the lowest score in a finding indicates that a record was anomalous, not by how much.
 - **Single detection instance**: running two `protego-cps detect` instances against one database duplicates every finding and alert. Ingestion scales separately with `protego-cps ingest`.
@@ -205,7 +205,6 @@ Known limitations:
 
 ## Planned
 
-- Sliding or session windows for correlation (#34)
 - Configurable features per layer, including history-based features (#35)
 
 ## Contributing and Security
