@@ -32,7 +32,12 @@ def test_mock_mode_defaults():
     assert s.model_dir == "models"
     assert s.model_signing_key is None
     assert s.ingestion == {"batch_size": 500, "flush_seconds": 1.0, "mock_max_rows": 100_000}
-    assert s.correlation == {"window_seconds": 60, "min_layers": 2, "alpha": "auto"}
+    assert s.correlation == {
+        "window_seconds": 60,
+        "min_layers": 2,
+        "alpha": "auto",
+        "mode": "tumbling",
+    }
     assert s.detection == {
         "detector": "isolation_forest",
         "contamination": 0.01,

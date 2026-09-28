@@ -13,6 +13,7 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 - Detection service that ingests from Kafka, scores new records with the current models and reloads models when they are retrained, without scoring the records a model was trained on.
 - Per-layer scikit-learn pipelines (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) with thresholds calibrated on held-out data, saved as signed model bundles.
 - Cross-layer correlation per source in tumbling windows, using the number of anomalies each layer's false positive rate explains; findings graded low, medium or high.
+- Optional sliding correlation windows (`CORRELATION_MODE=sliding`) that correlate anomalies either side of a window boundary, reporting each attack once; `protego-cps evaluate --windowing` compares them with tumbling windows.
 - Optional `source_id` in every message, so devices are correlated separately.
 - Device classes (`DEVICE_CLASSES_FILE`): groups of sources, matched by `source_id` pattern, get their own models and calibration, falling back to the shared layer model; `protego-cps evaluate --device-classes` compares both. Findings and alerts carry `device_class`.
 - Findings stored in PostgreSQL and optionally published to a Kafka alert topic (`protego-cps.alert.v1`).
