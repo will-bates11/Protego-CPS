@@ -121,6 +121,11 @@ CONSUMER_UP = gauge(
 
 # Detection
 MODEL_LOADED = gauge("protego_model_loaded", "1 when a verified model is in use.", ["layer"])
+CLASS_MODEL_LOADED = gauge(
+    "protego_class_model_loaded",
+    "1 when a verified model for a device class is in use.",
+    ["layer", "device_class"],
+)
 MODEL_TRAINED = gauge(
     "protego_model_trained_timestamp_seconds",
     "Unix time the model in use was trained.",

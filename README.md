@@ -5,7 +5,7 @@ Protego CPS detects anomalies across the layers of a cyber-physical system (sens
 ## Features
 
 - Validated, at-least-once Kafka ingestion (plaintext, TLS or SASL) with batched PostgreSQL storage and versioned schema migrations
-- One unsupervised detector per layer (Isolation Forest or One-Class SVM) with a threshold calibrated on held-out training data
+- One unsupervised detector per layer (Isolation Forest or One-Class SVM) with a threshold calibrated on held-out training data, optionally with separate models per device class
 - Signed model files, verified before loading and reloaded automatically when retrained
 - Per-source cross-layer correlation that reports findings with a severity, stored in PostgreSQL and optionally published to a Kafka alert topic
 - Health, readiness and Prometheus metrics endpoints
@@ -107,7 +107,7 @@ Installing the package provides these commands:
 | `protego-cps migrate` | Apply pending database schema migrations |
 | `protego-cps prune --days N` | Delete records and findings older than N days |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
-| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report |
+| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report; `--device-classes` compares shared and per-class models |
 | `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
@@ -180,6 +180,7 @@ The application supports configuration via environment variables. Copy `.env.exa
 - `DB_MOCK=false` (default) - Use PostgreSQL; `DB_PASSWORD` or `DB_PASSWORD_FILE` is then required
 - `MODEL_SIGNING_KEY` - Required to train or load models; see "Model integrity" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `MODEL_DIR` - Directory for trained models (default `models`, relative to the working directory)
+- `DEVICE_CLASSES_FILE` - Optional JSON file that gives groups of devices their own models; see "Device classes" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `LOG_FILE` - Log file path (default `logs/cps_detection.log`); set it to an empty value to log to stderr only. Logs are always written to stderr.
 - See [DEPLOYMENT.md](DEPLOYMENT.md) for all configuration options
 
@@ -194,7 +195,7 @@ Experimental:
 Known limitations:
 
 - **Features are fixed and per record**: each layer uses its fixed input fields plus one or two derived values computed from the same record. There are no rate, trend or history features, so slow drifts that keep each record plausible are not detected. Other fields in a message are ignored.
-- **One model per layer, shared by all sources**: devices with different normal behaviour share one baseline, which raises false positives for unusual but benign devices. Per-source models are tracked in #32.
+- **Device classes are configured by hand**: without `DEVICE_CLASSES_FILE`, all devices share one model per layer, and a device can behave like another kind of device without being noticed. Classes are assigned by `source_id` pattern; they are not learned from the data.
 - **Tumbling windows**: an attack that straddles a window boundary can be split across two windows and reported as two weaker findings.
 - **Window size matters**: the rule that lets one very strong anomaly make a layer count raises the correlated false alarm rate as windows grow. With the default settings it stays below 1% at about 60 records per layer per window and reaches about 8% at 300. The service logs a warning when windows hold more than 120 records; shorten `CORRELATION_WINDOW_SECONDS` in that case.
 - **Isolation Forest scores saturate** for extreme values, so the lowest score in a finding indicates that a record was anomalous, not by how much.
@@ -204,7 +205,6 @@ Known limitations:
 
 ## Planned
 
-- Per-source models (#32)
 - Sliding or session windows for correlation (#34)
 - Configurable features per layer, including history-based features (#35)
 

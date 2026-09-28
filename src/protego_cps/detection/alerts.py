@@ -12,12 +12,13 @@ order on one partition:
       "schema": "protego-cps.alert.v1",
       "detected_at": "...",           ISO 8601, UTC
       "source_id": "plc-7",
+      "device_class": "pump",         from DEVICE_CLASSES_FILE; null when unclassified
       "severity": "high",             low, medium or high
       "correlated": true,
       "window_start": "...", "window_end": "...",
       "layers": ["sensor", "network"],
       "per_layer": {layer: {count, records, min_score, p_value, strong, record_ids}},
-      "model_versions": {layer: trained_at}
+      "model_versions": {layer: trained_at}   of the model that scored each layer
     }
 
 New fields may be added within v1; a change to existing fields gets a new
@@ -36,6 +37,7 @@ _RANK = {"low": 0, "medium": 1, "high": 2}
 _FIELDS = (
     "detected_at",
     "source_id",
+    "device_class",
     "severity",
     "correlated",
     "window_start",
