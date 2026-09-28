@@ -12,7 +12,8 @@ import numpy as np
 from aiokafka.errors import KafkaError
 
 from protego_cps import synthetic
-from protego_cps.config.settings import KAFKA, LOGGING
+from protego_cps.config.settings import FEATURES, KAFKA, LOGGING
+from protego_cps.feature_config import custom_field_layers
 from protego_cps.kafka_client import create_producer
 from protego_cps.layers import LAYERS
 from protego_cps.logging_setup import configure_logging
@@ -143,6 +144,14 @@ def main(argv=None):
     except ValueError as e:
         print(f"Logging configuration error: {e}", file=sys.stderr)
         return 1
+    custom = custom_field_layers(FEATURES)
+    if custom:
+        print(
+            "Configuration error: the generator sends the built-in fields, but FEATURES_FILE "
+            f"defines other fields for: {', '.join(custom)}",
+            file=sys.stderr,
+        )
+        return 2
     try:
         asyncio.run(
             send_test_data(args.interval, args.anomaly_rate, args.seed, args.rounds, args.sources)

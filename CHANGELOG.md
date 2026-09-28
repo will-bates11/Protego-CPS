@@ -13,6 +13,7 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 - Detection service that ingests from Kafka, scores new records with the current models and reloads models when they are retrained, without scoring the records a model was trained on.
 - Per-layer scikit-learn pipelines (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) with thresholds calibrated on held-out data, saved as signed model bundles.
 - Cross-layer correlation per source in tumbling windows, using the number of anomalies each layer's false positive rate explains; findings graded low, medium or high.
+- Configurable measurement fields and history features per layer (`FEATURES_FILE`): per-source change, rolling mean and standard deviation, and time between records; models record their feature definition and are refused after it changes. `protego-cps evaluate --history` compares per-record and history features on slow drift and frozen sensor scenarios.
 - Optional sliding correlation windows (`CORRELATION_MODE=sliding`) that correlate anomalies either side of a window boundary, reporting each attack once; `protego-cps evaluate --windowing` compares them with tumbling windows.
 - Optional `source_id` in every message, so devices are correlated separately.
 - Device classes (`DEVICE_CLASSES_FILE`): groups of sources, matched by `source_id` pattern, get their own models and calibration, falling back to the shared layer model; `protego-cps evaluate --device-classes` compares both. Findings and alerts carry `device_class`.
@@ -28,7 +29,7 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 ### Changed
 
 - Configuration is read from the environment, validated strictly and fails closed; secrets can come from `*_FILE` variables.
-- Ingested records are stored in PostgreSQL in batches, with offsets committed after storage (at-least-once).
+- Ingested records are stored in PostgreSQL in batches, with offsets committed after storage (at-least-once). Measurements are stored as JSON (`measurements` column, migration 0003), so fields can change without schema changes.
 - The compose stack runs Kafka 4 in KRaft mode and PostgreSQL 18; images are pinned by digest.
 - The container image runs as an unprivileged user on Python 3.14.
 - The Windows scripts verify the Kafka download's SHA-512 checksum and set up Kafka 4 without ZooKeeper.

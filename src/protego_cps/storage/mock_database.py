@@ -23,8 +23,13 @@ def _utcnow():
 
 
 class MockStorage:
-    def __init__(self, max_rows=100_000):
+    def __init__(self, max_rows=100_000, fields=None):
+        """
+        :param fields: Mapping of layer to its measurement field names (defaults to
+            the built-in fields).
+        """
         self.max_rows = max_rows
+        self.fields = {layer: tuple(names) for layer, names in (fields or FIELDS).items()}
         self._lock = threading.Lock()
         self._ids = {layer: itertools.count(1) for layer in FIELDS}
         self._rows: dict[str, deque[dict[str, Any]]] = {
@@ -47,8 +52,9 @@ class MockStorage:
                     "timestamp": record.get("timestamp") or _utcnow(),
                     "source_id": record.get("source_id") or DEFAULT_SOURCE_ID,
                 }
-                for name in FIELDS[layer]:
-                    row[name] = float(record[name])
+                row["measurements"] = {
+                    name: float(record[name]) for name in self.fields[layer] if name in record
+                }
                 self._rows[layer].append(row)
 
     def fetch_records(
@@ -77,7 +83,19 @@ class MockStorage:
             ]
         if limit is not None:
             rows = rows[:limit]
-        return pd.DataFrame(rows, columns=["id", "timestamp", "source_id", *FIELDS[layer]])
+        fields = self.fields[layer]
+        return pd.DataFrame(
+            [
+                (
+                    r["id"],
+                    r["timestamp"],
+                    r["source_id"],
+                    *(r["measurements"].get(name, float("nan")) for name in fields),
+                )
+                for r in rows
+            ],
+            columns=["id", "timestamp", "source_id", *fields],
+        ).astype({name: float for name in fields})
 
     def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None:
         """

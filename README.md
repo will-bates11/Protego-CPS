@@ -107,7 +107,7 @@ Installing the package provides these commands:
 | `protego-cps migrate` | Apply pending database schema migrations |
 | `protego-cps prune --days N` | Delete records and findings older than N days |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
-| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows |
+| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features |
 | `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
@@ -156,9 +156,9 @@ protego-cps-generate   # requires Kafka
 
 ## Message Format
 
-Each Kafka message value must be a UTF-8 JSON object with numeric fields for its layer, and may name the device, host or service that produced it. Other fields are ignored.
+Each Kafka message value must be a UTF-8 JSON object with numeric fields for its layer, and may name the device, host or service that produced it. Other fields are ignored. The required fields below are the built-in ones; `FEATURES_FILE` can define others per layer (see "Measurement fields and features" in [DEPLOYMENT.md](DEPLOYMENT.md)).
 
-| Topic (default) | Required fields |
+| Topic (default) | Required fields (built-in) |
 |-----------------|-----------------|
 | `sensor_data` | `sensor_1`, `sensor_2`, `sensor_3` |
 | `network_data` | `traffic_1`, `traffic_2`, `traffic_3` |
@@ -181,6 +181,7 @@ The application supports configuration via environment variables. Copy `.env.exa
 - `MODEL_SIGNING_KEY` - Required to train or load models; see "Model integrity" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `MODEL_DIR` - Directory for trained models (default `models`, relative to the working directory)
 - `DEVICE_CLASSES_FILE` - Optional JSON file that gives groups of devices their own models; see "Device classes" in [DEPLOYMENT.md](DEPLOYMENT.md)
+- `FEATURES_FILE` - Optional JSON file defining each layer's fields and history features; see "Measurement fields and features" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `LOG_FILE` - Log file path (default `logs/cps_detection.log`); set it to an empty value to log to stderr only. Logs are always written to stderr.
 - See [DEPLOYMENT.md](DEPLOYMENT.md) for all configuration options
 
@@ -194,7 +195,7 @@ Experimental:
 
 Known limitations:
 
-- **Features are fixed and per record**: each layer uses its fixed input fields plus one or two derived values computed from the same record. There are no rate, trend or history features, so slow drifts that keep each record plausible are not detected. Other fields in a message are ignored.
+- **Features are chosen by hand**: each layer uses its configured fields, the built-in derived values (built-in fields only) and any history features listed in `FEATURES_FILE`. Without history features, slow drifts and frozen sensors that keep each record plausible are not detected. Each added feature also dilutes Isolation Forest, so add only the history features that matter (see `protego-cps evaluate --history`). History restarts after a service restart, and the test data generator and demo only produce the built-in fields.
 - **Device classes are configured by hand**: without `DEVICE_CLASSES_FILE`, all devices share one model per layer, and a device can behave like another kind of device without being noticed. Classes are assigned by `source_id` pattern; they are not learned from the data.
 - **Window boundaries**: with the default fixed (tumbling) windows, an attack that straddles a window boundary is split across two windows and reported as two weaker findings. `CORRELATION_MODE=sliding` avoids this but raises correlated false alarms in busy windows by about 40% (see "Cross-layer correlation" in [DEPLOYMENT.md](DEPLOYMENT.md)).
 - **Window size matters**: the rule that lets one very strong anomaly make a layer count raises the correlated false alarm rate as windows grow. With the default settings it stays below 1% at about 60 records per layer per window and reaches about 8% at 300. The service logs a warning when windows hold more than 120 records; shorten `CORRELATION_WINDOW_SECONDS` in that case.
@@ -205,7 +206,7 @@ Known limitations:
 
 ## Planned
 
-- Configurable features per layer, including history-based features (#35)
+Nothing is planned beyond the open issues on GitHub.
 
 ## Contributing and Security
 

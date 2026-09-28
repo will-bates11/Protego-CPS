@@ -1,0 +1,221 @@
+"""
+The measurement fields and features of each layer.
+
+By default each layer has its built-in fields (sensor_1 to sensor_3,
+traffic_1 to traffic_3, log_1 and log_2) and a few built-in derived features
+computed from each record. FEATURES_FILE names a JSON file that can change
+the fields of any layer and add history features computed from each
+source's earlier records:
+
+    {
+      "sensor": {
+        "fields": ["temperature", "pressure", "flow"],
+        "history": [
+          {"type": "delta"},
+          {"type": "rolling_mean", "records": 10},
+          {"type": "rolling_std", "records": 10},
+          {"type": "interval"}
+        ]
+      },
+      "network": {"history": [{"type": "rolling_mean", "records": 30}]}
+    }
+
+- "fields": the numeric fields every message for the layer must carry. When
+  omitted, the built-in fields and their built-in derived features are used;
+  custom fields have no built-in derived features.
+- "history", per field: "delta" (change since the source's previous record),
+  "rolling_mean" and "rolling_std" over the source's last "records" records
+  (2 to 1000, including the current one). "interval" adds the seconds since
+  the source's previous record, once per layer.
+
+Layers not in the file keep their defaults. Field names are lowercase letters,
+digits and "_", starting with a letter, at most 63 characters.
+"""
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from protego_cps.layers import FIELDS, LAYERS
+
+# Built-in features derived from each record of the built-in fields.
+BUILTIN_DERIVED = {
+    "sensor": ("sensor_mean", "sensor_std"),
+    "network": ("traffic_sum", "traffic_max"),
+    "application": ("log_diff",),
+}
+
+FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")
+# Column names used by storage, scoring and evaluation.
+RESERVED_NAMES = frozenset(
+    {"id", "timestamp", "source_id", "measurements", "label", "scenario", "score", "is_anomaly"}
+)
+PER_FIELD_HISTORY = ("delta", "rolling_mean", "rolling_std")
+HISTORY_TYPES = (*PER_FIELD_HISTORY, "interval")
+MAX_FIELDS = 32
+MAX_HISTORY = 16
+MIN_ROLLING, MAX_ROLLING = 2, 1000
+MAX_FILE_BYTES = 256 * 1024
+
+
+@dataclass(frozen=True)
+class LayerFeatures:
+    """One layer's fields, whether it uses the built-in derived features, and history."""
+
+    fields: tuple[str, ...]
+    builtin: bool = False
+    # (type, records); records is 0 for delta and interval.
+    history: tuple[tuple[str, int], ...] = ()
+
+    def history_names(self) -> tuple[str, ...]:
+        names: list[str] = []
+        for kind, records in self.history:
+            if kind == "interval":
+                names.append("interval_seconds")
+            elif kind == "delta":
+                names.extend(f"{field}_delta" for field in self.fields)
+            else:
+                suffix = "mean" if kind == "rolling_mean" else "std"
+                names.extend(f"{field}_{suffix}_{records}" for field in self.fields)
+        return tuple(names)
+
+    def feature_names(self, layer: str) -> tuple[str, ...]:
+        derived = BUILTIN_DERIVED[layer] if self.builtin else ()
+        return (*self.fields, *derived, *self.history_names())
+
+    def history_depth(self) -> int:
+        """Earlier records per source needed to compute every history feature."""
+        return max(
+            (records - 1 if records else 1 for _, records in self.history),
+            default=0,
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        """Plain form stored in model bundles and passed to the fitted pipeline."""
+        return {
+            "fields": list(self.fields),
+            "builtin": self.builtin,
+            "history": [list(item) for item in self.history],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "LayerFeatures":
+        return cls(
+            fields=tuple(data["fields"]),
+            builtin=bool(data["builtin"]),
+            history=tuple((str(kind), int(records)) for kind, records in data["history"]),
+        )
+
+
+DEFAULTS: dict[str, LayerFeatures] = {
+    layer: LayerFeatures(fields=FIELDS[layer], builtin=True) for layer in LAYERS
+}
+
+
+def _layer(layer: str, data: Any) -> LayerFeatures:
+    if not isinstance(data, dict):
+        raise ValueError(f'{layer} must be an object with "fields" and/or "history"')
+    unknown = set(data) - {"fields", "history"}
+    if unknown:
+        raise ValueError(f"{layer} has unknown keys: {', '.join(sorted(unknown))}")
+
+    if "fields" in data:
+        fields = data["fields"]
+        if (
+            not isinstance(fields, list)
+            or not 1 <= len(fields) <= MAX_FIELDS
+            or not all(isinstance(f, str) for f in fields)
+        ):
+            raise ValueError(f"{layer}.fields must be a list of 1 to {MAX_FIELDS} names")
+        for field in fields:
+            if not FIELD_NAME.fullmatch(field) or field in RESERVED_NAMES:
+                raise ValueError(
+                    f"{layer}.fields: {field[:70]!r} is not a valid field name (lowercase "
+                    "letters, digits and '_', starting with a letter; not a reserved name)"
+                )
+        if len(set(fields)) != len(fields):
+            raise ValueError(f"{layer}.fields lists a field twice")
+        fields = tuple(fields)
+        builtin = fields == FIELDS[layer]
+    else:
+        fields, builtin = FIELDS[layer], True
+
+    history_data = data.get("history", [])
+    if not isinstance(history_data, list) or len(history_data) > MAX_HISTORY:
+        raise ValueError(f"{layer}.history must be a list of at most {MAX_HISTORY} entries")
+    history: list[tuple[str, int]] = []
+    for item in history_data:
+        if not isinstance(item, dict) or item.get("type") not in HISTORY_TYPES:
+            raise ValueError(f'{layer}.history entries need a "type" of {", ".join(HISTORY_TYPES)}')
+        kind = item["type"]
+        if kind in ("rolling_mean", "rolling_std"):
+            if set(item) != {"type", "records"}:
+                raise ValueError(f'{layer}.history {kind} needs "records" and nothing else')
+            records = item["records"]
+            if (
+                isinstance(records, bool)
+                or not isinstance(records, int)
+                or not MIN_ROLLING <= records <= MAX_ROLLING
+            ):
+                raise ValueError(
+                    f"{layer}.history {kind} records must be {MIN_ROLLING} to {MAX_ROLLING}"
+                )
+        else:
+            if set(item) != {"type"}:
+                raise ValueError(f"{layer}.history {kind} takes no other keys")
+            records = 0
+        if (kind, records) in history:
+            raise ValueError(f"{layer}.history lists {kind} twice")
+        history.append((kind, records))
+
+    features = LayerFeatures(fields=fields, builtin=builtin, history=tuple(history))
+    names = features.feature_names(layer)
+    if len(set(names)) != len(names):
+        raise ValueError(f"{layer}: a field name clashes with a derived feature name")
+    return features
+
+
+def parse_features(text: str) -> dict[str, LayerFeatures]:
+    """
+    Parse and validate a feature definition.
+    :return: Every layer's LayerFeatures (defaults for layers not in the file).
+    :raises ValueError: If the definition is invalid; the message says why.
+    """
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"not valid JSON ({e.msg} at line {e.lineno})") from None
+    if not isinstance(data, dict):
+        raise ValueError("must be a JSON object keyed by layer")
+    unknown = set(data) - set(LAYERS)
+    if unknown:
+        raise ValueError(f"unknown layers: {', '.join(sorted(unknown)[:5])}")
+    return {
+        layer: _layer(layer, data[layer]) if layer in data else DEFAULTS[layer] for layer in LAYERS
+    }
+
+
+def load_features(path: str) -> dict[str, LayerFeatures]:
+    """
+    Read and validate a feature definition file.
+    :raises ValueError: If the file cannot be read or is invalid.
+    """
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_FILE_BYTES + 1)
+    except OSError as e:
+        raise ValueError(f"cannot be read ({e.strerror})") from None
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError(f"larger than {MAX_FILE_BYTES} bytes")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("not UTF-8") from None
+    return parse_features(text)
+
+
+def custom_field_layers(features: Mapping[str, LayerFeatures]) -> list[str]:
+    """Layers whose fields differ from the built-in ones."""
+    return [layer for layer in LAYERS if features[layer].fields != FIELDS[layer]]

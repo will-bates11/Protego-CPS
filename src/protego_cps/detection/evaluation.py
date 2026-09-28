@@ -14,7 +14,8 @@ import pandas as pd
 
 from protego_cps import synthetic
 from protego_cps.detection.correlation import correlate, hop_seconds
-from protego_cps.layers import LAYERS
+from protego_cps.feature_config import LayerFeatures
+from protego_cps.layers import FIELDS, LAYERS
 from protego_cps.processing.features import build_pipeline, calibrate, score_records
 
 
@@ -469,5 +470,126 @@ def evaluate_windowing(
         "straddle_rate": straddle_rate,
         "detection": dict(detection),
         "correlation": dict(correlation),
+    }
+    return report
+
+
+SLOW_DRIFT = "slow_drift"
+FROZEN_SENSOR = "frozen_sensor"
+# The history features compared with per-record features in evaluate_history.
+HISTORY_FEATURES = LayerFeatures(
+    fields=FIELDS["sensor"],
+    builtin=True,
+    history=(("rolling_mean", 20), ("rolling_std", 20)),
+)
+
+
+# Readings after an episode whose rolling windows still include it.
+HISTORY_SETTLE = 20
+
+
+def _sensor_history_timeline(records, episode_length, episode_rate, rng, start):
+    """
+    One sensor, one reading a second, with labelled episodes.
+
+    - slow_drift: the process value creeps up by 2.5 (1.7 standard deviations
+      of its normal variation) over half the episode and stays there, so each
+      reading is still plausible on its own.
+    - frozen_sensor: the sensor repeats one normal reading for the episode.
+    :return: (DataFrame with id, timestamp, fields, label, scenario; episodes as
+        (scenario, first index, last index))
+    """
+    rows: list[dict[str, Any]] = []
+    episodes = []
+    i = 0
+    while i < records:
+        if i >= 2 * episode_length and rng.random() < episode_rate and i + episode_length < records:
+            scenario = (SLOW_DRIFT, FROZEN_SENSOR)[rng.integers(0, 2)]
+            frozen = dict(rows[-1]) if scenario == FROZEN_SENSOR else None
+            for k in range(episode_length):
+                if frozen is not None:
+                    row = {name: frozen[name] for name in FIELDS["sensor"]}
+                else:
+                    offset = 2.5 * min(1.0, k / (episode_length / 2))
+                    process = rng.normal(50.0 + offset, 1.5)
+                    row = {f"sensor_{j}": process + rng.normal(0.0, 0.5) for j in (1, 2, 3)}
+                row.update(label=1, scenario=scenario)
+                rows.append(row)
+            episodes.append((scenario, i, i + episode_length - 1))
+            i += episode_length
+            continue
+        row = dict(synthetic.normal_record("sensor", rng))
+        row.update(label=0, scenario="normal")
+        rows.append(row)
+        i += 1
+    frame = pd.DataFrame(rows)
+    frame.insert(0, "id", np.arange(1, len(frame) + 1))
+    frame.insert(1, "timestamp", [start + timedelta(seconds=s) for s in range(len(frame))])
+    return frame, episodes
+
+
+def evaluate_history(
+    detection,
+    seed=0,
+    features=None,
+    train_rows=3000,
+    records=6000,
+    episode_length=60,
+    episode_rate=0.01,
+):
+    """
+    Compare per-record sensor features with added history features.
+
+    Both models are trained on the same normal readings of one sensor and
+    scored on a timeline with slow_drift and frozen_sensor episodes, which
+    keep every reading plausible on its own. The history model adds, per
+    field, the mean and standard deviation of the last 20 readings (or the
+    history of `features`).
+    :return: {"per_record": {...}, "history": {...}, "parameters": {...}}; each
+        model reports, per scenario, record recall and the share of episodes
+        detected (at least a quarter of their readings flagged), and the false
+        positive rate on normal readings.
+    """
+    rng = np.random.default_rng(seed)
+    start = datetime(2026, 1, 1)
+    train = pd.DataFrame(synthetic.normal_records("sensor", train_rows, rng))
+    train.insert(0, "id", np.arange(1, len(train) + 1))
+    train.insert(
+        1, "timestamp", [start - timedelta(seconds=train_rows - s) for s in range(train_rows)]
+    )
+    timeline, episodes = _sensor_history_timeline(records, episode_length, episode_rate, rng, start)
+
+    report: dict[str, Any] = {}
+    history_features = features or HISTORY_FEATURES
+    for name, definition in (("per_record", None), ("history", history_features)):
+        pipeline = build_pipeline("sensor", detection, definition).fit(train)
+        flagged = score_records(pipeline, timeline)["is_anomaly"].to_numpy(dtype=bool)
+        # Readings whose history window still holds episode readings are left
+        # out of the false positive rate.
+        normal = (timeline["label"] == 0).to_numpy().copy()
+        for _, _, last in episodes:
+            normal[last + 1 : last + 1 + HISTORY_SETTLE] = False
+        result: dict[str, Any] = {
+            "false_positive_rate": round(float(flagged[normal].mean()), 4),
+        }
+        for scenario in (SLOW_DRIFT, FROZEN_SENSOR):
+            spans = [(a, b) for s, a, b in episodes if s == scenario]
+            if not spans:
+                continue
+            hits = [flagged[a : b + 1] for a, b in spans]
+            result[scenario] = {
+                "episodes": len(spans),
+                "episodes_detected": sum(bool(h.mean() >= 0.25) for h in hits),
+                "record_recall": round(float(np.concatenate(hits).mean()), 4),
+            }
+        report[name] = result
+    report["parameters"] = {
+        "seed": seed,
+        "train_rows": train_rows,
+        "records": records,
+        "episode_length": episode_length,
+        "episode_rate": episode_rate,
+        "history_features": history_features.as_dict(),
+        "detection": dict(detection),
     }
     return report
