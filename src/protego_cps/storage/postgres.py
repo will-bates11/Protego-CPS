@@ -15,7 +15,9 @@ import psycopg2
 from psycopg2 import pool, sql
 from psycopg2.extras import execute_values
 
+from protego_cps.findings import StoredFinding
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, SCHEMA, TABLES, check_layer
+from protego_cps.storage import KAFKA_COLUMNS, MergeFunction
 
 logger = logging.getLogger(__name__)
 
@@ -75,33 +77,48 @@ class PostgresStorage:
             finally:
                 self._pool.putconn(conn, close=broken)
 
-    def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> None:
-        """Insert validated records for a layer in one statement."""
+    def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> int:
+        """
+        Insert validated records for a layer.
+
+        Records carrying Kafka coordinates (kafka_topic, kafka_partition,
+        kafka_offset, kafka_timestamp) that are already stored are skipped, so
+        a redelivered batch adds nothing.
+        :return: Number of records inserted.
+        """
         check_layer(layer)
+        records = list(records)
         if not records:
-            return
+            return 0
         fields = self.fields[layer]
-        columns = ["timestamp", "source_id", "measurements"]
-        query = sql.SQL("INSERT INTO {}.{} ({}) VALUES %s").format(
+        columns = ["timestamp", "source_id", "measurements", *KAFKA_COLUMNS]
+        query = sql.SQL(
+            "INSERT INTO {}.{} ({}) VALUES %s ON CONFLICT DO NOTHING RETURNING {}"
+        ).format(
             sql.Identifier(SCHEMA),
             sql.Identifier(TABLES[layer]),
             sql.SQL(", ").join(map(sql.Identifier, columns)),
+            sql.Identifier("id"),
         )
         rows = [
             (
                 r.get("timestamp"),
                 r.get("source_id") or DEFAULT_SOURCE_ID,
                 json.dumps({name: float(r[name]) for name in fields if name in r}),
+                *(r.get(name) for name in KAFKA_COLUMNS),
             )
             for r in records
         ]
         # An explicit NULL would bypass the column default, so fill in the time here.
-        template = "(COALESCE(%s, (now() AT TIME ZONE 'UTC')), %s, %s::jsonb)"
+        template = "(COALESCE(%s, (now() AT TIME ZONE 'UTC')), %s, %s::jsonb, %s, %s, %s, %s)"
 
         def operation(cur):
-            execute_values(cur, query.as_string(cur), rows, template=template, page_size=1000)
+            inserted = execute_values(
+                cur, query.as_string(cur), rows, template=template, page_size=1000, fetch=True
+            )
+            return len(inserted)
 
-        self._run(operation)
+        return self._run(operation)
 
     def fetch_records(
         self,
@@ -189,28 +206,73 @@ class PostgresStorage:
         anomalies: Iterable[Mapping[str, Any]],
         checkpoint: Mapping[str, Any],
         scope: str = "default",
-    ) -> None:
+        merge: MergeFunction | None = None,
+    ) -> list[StoredFinding]:
         """
         Store a detection cycle's findings and the detection checkpoint in one transaction.
+
+        A finding whose finding_id is already stored is merged into the stored
+        row with `merge` (see protego_cps.findings), which returns the merged
+        finding or None when nothing changed. Findings without a finding_id are
+        inserted as they are.
         :param checkpoint: {"watermarks": {layer: id}, "horizon": ISO string or None,
             "state": JSON-serializable dict}.
+        :return: What happened to each finding, in order.
         """
         anomalies = list(anomalies)
         watermarks = json.dumps(checkpoint["watermarks"])
         state = json.dumps(checkpoint.get("state") or {})
-        query = sql.SQL(
+        table = sql.Identifier("anomalies")
+        schema = sql.Identifier(SCHEMA)
+        upsert_checkpoint = sql.SQL(
             "INSERT INTO {schema}.{table} (scope, watermarks, horizon, state, updated_at) "
             "VALUES (%s, %s::jsonb, %s, %s::jsonb, (now() AT TIME ZONE 'UTC')) "
             "ON CONFLICT (scope) DO UPDATE SET watermarks = EXCLUDED.watermarks, "
             "horizon = EXCLUDED.horizon, state = EXCLUDED.state, "
             "updated_at = EXCLUDED.updated_at"
-        ).format(schema=sql.Identifier(SCHEMA), table=sql.Identifier("detection_checkpoint"))
+        ).format(schema=schema, table=sql.Identifier("detection_checkpoint"))
+        insert = sql.SQL(
+            "INSERT INTO {}.{} (anomaly_layer, anomaly_details, finding_id, revision) "
+            "VALUES (%s, %s::jsonb, %s, %s) ON CONFLICT (finding_id) DO NOTHING RETURNING id"
+        ).format(schema, table)
+        lock = sql.SQL(
+            "SELECT id, anomaly_details FROM {}.{} WHERE finding_id = %s FOR UPDATE"
+        ).format(schema, table)
+        update = sql.SQL(
+            "UPDATE {}.{} SET anomaly_layer = %s, anomaly_details = %s::jsonb, revision = %s, "
+            "revised_at = (now() AT TIME ZONE 'UTC') WHERE id = %s"
+        ).format(schema, table)
 
         def operation(cur):
-            self._insert_anomalies(cur, anomalies)
-            cur.execute(query, [scope, watermarks, checkpoint.get("horizon"), state])
+            outcomes = []
+            plain = [a for a in anomalies if not a["details"].get("finding_id")]
+            self._insert_anomalies(cur, plain)
+            for anomaly in anomalies:
+                details = anomaly["details"]
+                identity = details.get("finding_id")
+                if not identity:
+                    outcomes.append(StoredFinding("new", details))
+                    continue
+                revision = int(details.get("revision", 1))
+                cur.execute(insert, [anomaly["layer"], json.dumps(details), identity, revision])
+                if cur.fetchone() is not None:
+                    outcomes.append(StoredFinding("new", details))
+                    continue
+                cur.execute(lock, [identity])
+                row_id, stored = cur.fetchone()
+                merged = merge(stored, details) if merge is not None else None
+                if merged is None:
+                    outcomes.append(StoredFinding("unchanged", stored))
+                    continue
+                cur.execute(
+                    update,
+                    [",".join(merged["layers"]), json.dumps(merged), merged["revision"], row_id],
+                )
+                outcomes.append(StoredFinding("revised", merged, previous=stored))
+            cur.execute(upsert_checkpoint, [scope, watermarks, checkpoint.get("horizon"), state])
+            return outcomes
 
-        self._run(operation)
+        return self._run(operation)
 
     def detection_progress(self) -> dict[str, Any]:
         """
@@ -313,7 +375,10 @@ class PostgresStorage:
                 )
                 if cur.fetchone():
                     return False
+                del cur.connection.notices[:]
                 cur.execute(statements)
+                for notice in cur.connection.notices:
+                    logger.info("%s: %s", name, notice.strip().removeprefix("NOTICE:  "))
                 cur.execute(
                     "INSERT INTO cps_data.schema_migrations (version, name) VALUES (%s, %s)",
                     [version, name],

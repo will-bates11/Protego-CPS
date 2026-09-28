@@ -6,10 +6,15 @@ the database is the record of truth. A failed publish is logged and counted
 (protego_alert_errors_total) but does not stop detection.
 
 Alert format (JSON, UTF-8), keyed by source_id so a source's alerts stay in
-order on one partition:
+order on one partition, with a "finding_id" header. A finding is published
+when it is first stored, and again (with a higher revision) only when later
+evidence raises its severity or makes it correlated; consumers deduplicate
+on (finding_id, revision):
 
     {
       "schema": "protego-cps.alert.v1",
+      "finding_id": "...",            stable per source, window and correlation mode
+      "revision": 1,                  increases when later evidence raises severity
       "detected_at": "...",           ISO 8601, UTC
       "source_id": "plc-7",
       "device_class": "pump",         from DEVICE_CLASSES_FILE; null when unclassified
@@ -35,6 +40,8 @@ logger = logging.getLogger(__name__)
 ALERT_SCHEMA = "protego-cps.alert.v1"
 _RANK = {"low": 0, "medium": 1, "high": 2}
 _FIELDS = (
+    "finding_id",
+    "revision",
     "detected_at",
     "source_id",
     "device_class",
@@ -85,7 +92,10 @@ class AlertPublisher:
             alert = build_alert(finding)
             try:
                 await self._producer.send_and_wait(
-                    self.topic, alert, key=str(alert["source_id"]).encode("utf-8")
+                    self.topic,
+                    alert,
+                    key=str(alert["source_id"]).encode("utf-8"),
+                    headers=[("finding_id", str(alert["finding_id"] or "").encode("ascii"))],
                 )
             except Exception as e:
                 metrics.ALERT_ERRORS.inc()

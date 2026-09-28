@@ -49,23 +49,14 @@ from typing import Any
 import pandas as pd
 from scipy.stats import binom
 
+from protego_cps.findings import MAX_RECORD_IDS
+from protego_cps.findings import severity as _severity
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 
 logger = logging.getLogger(__name__)
 
 # Sliding windows start this many times per window length.
 SLIDING_STEPS = 4
-
-# Record ids kept per layer in a finding; the count is always exact.
-MAX_RECORD_IDS = 100
-
-
-def _severity(layer_count):
-    if layer_count >= len(LAYERS):
-        return "high"
-    if layer_count >= 2:
-        return "medium"
-    return "low"
 
 
 def window_starts(timestamps: pd.Series, window_seconds: float) -> pd.Series:

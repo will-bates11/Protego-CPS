@@ -36,6 +36,7 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 
 ### Fixed
 
+- Findings have a stable id (source, window and correlation mode), so evaluating a window again never stores or alerts twice; later evidence revises the finding (merged layers, recomputed severity, `revision`), and alerts carry `finding_id` and `revision`. Redelivered Kafka messages are stored once, identified by topic, partition, offset and timestamp. Migration 0005 assigns ids to existing findings and merges findings stored more than once (#37).
 - Restarting the detection service no longer scores every record since training again and repeats their findings and alerts: progress is checkpointed with each cycle's findings, and windows open at shutdown are rebuilt (#36).
 
 ### Security

@@ -8,17 +8,26 @@ backend selected by DB_MOCK.
 """
 
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from typing import Any, Protocol
 
 import pandas as pd
 
+from protego_cps.findings import StoredFinding
+
+# Kafka coordinates stored with each record; a record already stored with the
+# same coordinates is not stored again.
+KAFKA_COLUMNS = ("kafka_topic", "kafka_partition", "kafka_offset", "kafka_timestamp")
+
+# merge(stored finding, new finding) -> merged finding, or None if unchanged.
+MergeFunction = Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None]
+
 
 class Storage(Protocol):
     """The interface both storage backends implement."""
 
-    def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> None: ...
+    def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> int: ...
 
     def fetch_records(
         self,
@@ -37,7 +46,8 @@ class Storage(Protocol):
         anomalies: Iterable[Mapping[str, Any]],
         checkpoint: Mapping[str, Any],
         scope: str = "default",
-    ) -> None: ...
+        merge: MergeFunction | None = None,
+    ) -> list[StoredFinding]: ...
 
     def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None: ...
 

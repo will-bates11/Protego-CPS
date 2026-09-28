@@ -7,6 +7,7 @@ They drop and recreate the cps_data schema, so never point them at a
 database holding real data.
 """
 
+import json
 import os
 import threading
 from datetime import UTC, datetime, timedelta
@@ -426,6 +427,158 @@ def test_checkpoint_and_findings_commit_together(pg):
         pg.save_cycle([{"layer": None, "details": {}}], after)
     assert pg.load_checkpoint() == before
     assert _anomaly_count(pg) == 0
+
+
+def _finding(layers, p=0.01, ids=(1,), window="2026-01-01T12:00:00", source="plc-7"):
+    from protego_cps.findings import finding_id, severity
+
+    end = (datetime.fromisoformat(window) + timedelta(minutes=1)).isoformat()
+    return {
+        "finding_id": finding_id(source, window, end, "tumbling"),
+        "source_id": source,
+        "window_start": window,
+        "window_end": end,
+        "layers": list(layers),
+        "layer_count": len(layers),
+        "correlated": len(layers) >= 2,
+        "severity": severity(len(layers)),
+        "per_layer": {
+            layer: {
+                "count": 1,
+                "records": 5,
+                "p_value": p,
+                "strong": False,
+                "record_ids": list(ids),
+            }
+            for layer in layers
+        },
+        "revision": 1,
+    }
+
+
+@pytest.mark.integration
+def test_save_cycle_merges_findings_by_id(pg):
+    from protego_cps.findings import merge_findings
+
+    def merge(stored, new):
+        return merge_findings(stored, new, 2, "2026-01-01T12:05:00")
+
+    checkpoint = {"watermarks": {}, "horizon": None, "state": {}}
+    first = _finding(["sensor"])
+    assert [
+        o.status
+        for o in pg.save_cycle([{"layer": "sensor", "details": first}], checkpoint, merge=merge)
+    ] == ["new"]
+    assert [
+        o.status
+        for o in pg.save_cycle([{"layer": "sensor", "details": first}], checkpoint, merge=merge)
+    ] == ["unchanged"]
+    late = _finding(["network"], ids=(9,))
+    [outcome] = pg.save_cycle([{"layer": "network", "details": late}], checkpoint, merge=merge)
+    assert outcome.status == "revised" and outcome.finding["layers"] == ["sensor", "network"]
+
+    def rows(cur):
+        cur.execute(
+            "SELECT anomaly_layer, finding_id, revision, revised_at IS NOT NULL, "
+            "anomaly_details->>'severity' FROM cps_data.anomalies"
+        )
+        return cur.fetchall()
+
+    assert pg._run(rows) == [("sensor,network", first["finding_id"], 2, True, "medium")]
+
+
+@pytest.mark.integration
+def test_redelivered_records_are_stored_once(pg):
+    def record(offset, timestamp):
+        return {
+            "sensor_1": 1.0,
+            "sensor_2": 2.0,
+            "sensor_3": 3.0,
+            "kafka_topic": "sensor_data",
+            "kafka_partition": 0,
+            "kafka_offset": offset,
+            "kafka_timestamp": timestamp,
+        }
+
+    assert pg.insert_records("sensor", [record(0, 1000), record(1, 1001)]) == 2
+    # Redelivery of the same batch, plus one new message.
+    assert pg.insert_records("sensor", [record(0, 1000), record(1, 1001), record(2, 1002)]) == 1
+    # The topic was recreated: offset 0 again, with a new timestamp.
+    assert pg.insert_records("sensor", [record(0, 9000)]) == 1
+    # Records without coordinates are always stored.
+    plain = {"sensor_1": 1.0, "sensor_2": 2.0, "sensor_3": 3.0}
+    assert pg.insert_records("sensor", [plain, plain]) == 2
+    assert pg.count("sensor") == 6
+
+
+@pytest.mark.integration
+def test_finding_identity_migration_assigns_ids_and_merges_duplicates(pg_storage):
+    from protego_cps.findings import finding_id
+
+    database = _database()
+    _reset_schema(database)
+    store = PostgresStorage(database)
+    try:
+        store.migrate()
+
+        # Return to the state before migration 0005, with findings stored by
+        # earlier versions: one stored twice (a restart) and one late record
+        # stored separately for the same window.
+        def downgrade(cur):
+            cur.execute("DROP INDEX cps_data.idx_anomalies_finding_id")
+            cur.execute("UPDATE cps_data.anomalies SET finding_id = NULL")
+            cur.execute("DELETE FROM cps_data.schema_migrations WHERE version = 5")
+            once = _finding(["sensor", "network"], window="2026-01-01T12:10:00")
+            twice = _finding(["application"], window="2026-01-01T12:00:00", p=0.02, ids=(3,))
+            late = _finding(["sensor"], window="2026-01-01T12:00:00", p=0.001, ids=(4,))
+            stronger = _finding(["application"], window="2026-01-01T12:00:00", p=0.001, ids=(5,))
+            for details in (twice, once, twice, late, stronger):
+                details = {k: v for k, v in details.items() if k not in ("finding_id", "revision")}
+                cur.execute(
+                    "INSERT INTO cps_data.anomalies (anomaly_layer, anomaly_details) "
+                    "VALUES (%s, %s::jsonb)",
+                    [",".join(details["layers"]), json.dumps(details)],
+                )
+
+        store._run(downgrade)
+        assert store.migrate() == ["0005_finding_identity.sql"]
+
+        def rows(cur):
+            cur.execute(
+                "SELECT finding_id, revision, anomaly_details FROM cps_data.anomalies ORDER BY id"
+            )
+            return cur.fetchall()
+
+        stored = store._run(rows)
+        assert len(stored) == 2
+        (merged_id, merged_revision, merged), (single_id, single_revision, single) = stored
+        # The SQL computes the same ids as the application.
+        assert merged_id == finding_id(
+            "plc-7", "2026-01-01T12:00:00", "2026-01-01T12:01:00", "tumbling"
+        )
+        assert single_id == finding_id(
+            "plc-7", "2026-01-01T12:10:00", "2026-01-01T12:11:00", "tumbling"
+        )
+        assert single_revision == 1 and single["finding_id"] == single_id
+        # Four rows with three distinct contents became one finding.
+        assert merged_revision == 3 and merged["revision"] == 3
+        assert merged["layers"] == ["sensor", "application"]
+        assert (
+            merged["layer_count"] == 2 and merged["severity"] == "medium" and merged["correlated"]
+        )
+        assert merged["per_layer"]["application"]["p_value"] == 0.001
+        assert merged["per_layer"]["sensor"]["record_ids"] == [4]
+        # The unique index is back, so another copy cannot be inserted.
+        with pytest.raises(psycopg2.IntegrityError):
+            store._run(
+                lambda cur: cur.execute(
+                    "INSERT INTO cps_data.anomalies (anomaly_layer, anomaly_details, finding_id) "
+                    "VALUES ('sensor', '{}'::jsonb, %s)",
+                    [single_id],
+                )
+            )
+    finally:
+        store.close()
 
 
 @pytest.mark.integration

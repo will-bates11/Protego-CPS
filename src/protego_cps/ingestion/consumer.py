@@ -145,6 +145,12 @@ def handle_message(layer: str, message: Any, max_bytes: int) -> dict[str, Any] |
         return None
     record: dict[str, Any] = dict(values)
     record["timestamp"] = event_time(message)
+    # Where the message came from, so a redelivered message is stored once.
+    timestamp = getattr(message, "timestamp", None)
+    record["kafka_topic"] = getattr(message, "topic", None)
+    record["kafka_partition"] = getattr(message, "partition", None)
+    record["kafka_offset"] = getattr(message, "offset", None)
+    record["kafka_timestamp"] = timestamp if isinstance(timestamp, int) else -1
     return record
 
 
@@ -189,8 +195,14 @@ async def consume_layer(layer, consumer_factory=None, storage=None):
             metrics.MESSAGES_CONSUMED.inc(consumed, layer=layer)
             if records:
                 # Storage calls block, so they run off the event loop.
-                await asyncio.to_thread(storage.insert_records, layer, records)
-                metrics.RECORDS_STORED.inc(len(records), layer=layer)
+                stored = await asyncio.to_thread(storage.insert_records, layer, records)
+                metrics.RECORDS_STORED.inc(stored, layer=layer)
+                if stored < len(records):
+                    duplicates = len(records) - stored
+                    metrics.RECORDS_DUPLICATE.inc(duplicates, layer=layer)
+                    logger.info(
+                        "Skipped %d redelivered %s messages already stored", duplicates, layer
+                    )
                 metrics.LAST_BATCH_STORED.set(time.time(), layer=layer)
             # Commit only after the batch is stored (at-least-once delivery).
             await consumer.commit()

@@ -16,7 +16,9 @@ from typing import Any
 
 import pandas as pd
 
+from protego_cps.findings import StoredFinding
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, check_layer
+from protego_cps.storage import KAFKA_COLUMNS, MergeFunction
 
 
 def _utcnow():
@@ -39,25 +41,45 @@ class MockStorage:
         self._anomaly_ids = itertools.count(1)
         self.anomalies: deque[dict[str, Any]] = deque(maxlen=max_rows)
         self.checkpoints: dict[str, dict[str, Any]] = {}
+        # finding_id -> stored anomaly entry.
+        self._findings: dict[str, dict[str, Any]] = {}
+        # Kafka coordinates of the stored records, per layer.
+        self._kafka_positions: dict[str, set[tuple[Any, ...]]] = {layer: set() for layer in FIELDS}
 
-    def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> None:
+    def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> int:
         """
         Store validated records for a layer.
         :param records: Dicts with the layer's fields and optional naive UTC
-            "timestamp" and "source_id".
+            "timestamp", "source_id" and Kafka coordinates (KAFKA_COLUMNS). A record
+            whose Kafka coordinates are already stored is skipped.
+        :return: Number of records stored.
         """
         check_layer(layer)
+        inserted = 0
         with self._lock:
+            rows = self._rows[layer]
+            positions = self._kafka_positions[layer]
             for record in records:
+                position = tuple(record.get(name) for name in KAFKA_COLUMNS)
+                tracked = all(value is not None for value in position)
+                if tracked and position in positions:
+                    continue
                 row = {
                     "id": next(self._ids[layer]),
                     "timestamp": record.get("timestamp") or _utcnow(),
                     "source_id": record.get("source_id") or DEFAULT_SOURCE_ID,
+                    "position": position if tracked else None,
                 }
                 row["measurements"] = {
                     name: float(record[name]) for name in self.fields[layer] if name in record
                 }
-                self._rows[layer].append(row)
+                if len(rows) == rows.maxlen and rows[0]["position"] is not None:
+                    positions.discard(rows[0]["position"])
+                rows.append(row)
+                if tracked:
+                    positions.add(position)
+                inserted += 1
+        return inserted
 
     def fetch_records(
         self,
@@ -112,28 +134,51 @@ class MockStorage:
 
     def _append_anomalies(self, anomalies):
         for anomaly in anomalies:
-            self.anomalies.append(
-                {
-                    "id": next(self._anomaly_ids),
-                    "timestamp": _utcnow(),
-                    "anomaly_layer": anomaly["layer"],
-                    "anomaly_details": anomaly["details"],
-                }
-            )
+            self._append_anomaly(anomaly["layer"], anomaly["details"])
+
+    def _append_anomaly(self, layer, details):
+        if len(self.anomalies) == self.anomalies.maxlen:
+            self._findings.pop(self.anomalies[0]["anomaly_details"].get("finding_id"), None)
+        entry = {
+            "id": next(self._anomaly_ids),
+            "timestamp": _utcnow(),
+            "anomaly_layer": layer,
+            "anomaly_details": details,
+        }
+        self.anomalies.append(entry)
+        if details.get("finding_id"):
+            self._findings[details["finding_id"]] = entry
 
     def save_cycle(
         self,
         anomalies: Iterable[Mapping[str, Any]],
         checkpoint: Mapping[str, Any],
         scope: str = "default",
-    ) -> None:
+        merge: MergeFunction | None = None,
+    ) -> list[StoredFinding]:
         """Store findings and the detection checkpoint together (see PostgresStorage)."""
         # Round-trip through JSON, as the database does, so callers cannot keep
         # references into stored state and non-serializable values fail here too.
         saved = json.loads(json.dumps(dict(checkpoint)))
+        items = [(a["layer"], json.loads(json.dumps(a["details"]))) for a in anomalies]
+        outcomes = []
         with self._lock:
-            self._append_anomalies(anomalies)
+            for layer, details in items:
+                entry = self._findings.get(details.get("finding_id") or "")
+                if entry is None:
+                    self._append_anomaly(layer, details)
+                    outcomes.append(StoredFinding("new", details))
+                    continue
+                stored = entry["anomaly_details"]
+                merged = merge(stored, details) if merge is not None else None
+                if merged is None:
+                    outcomes.append(StoredFinding("unchanged", stored))
+                    continue
+                entry["anomaly_layer"] = ",".join(merged["layers"])
+                entry["anomaly_details"] = merged
+                outcomes.append(StoredFinding("revised", merged, previous=stored))
             self.checkpoints[scope] = saved
+        return outcomes
 
     def detection_progress(self) -> dict[str, Any]:
         """See PostgresStorage.detection_progress."""
@@ -168,9 +213,17 @@ class MockStorage:
                 kept = [r for r in rows if r["timestamp"] >= cutoff]
                 deleted += len(rows) - len(kept)
                 self._rows[layer] = deque(kept, maxlen=self.max_rows)
-            kept = [a for a in self.anomalies if a["timestamp"] >= cutoff]
-            deleted += len(self.anomalies) - len(kept)
-            self.anomalies = deque(kept, maxlen=self.max_rows)
+                self._kafka_positions[layer] = {
+                    r["position"] for r in kept if r["position"] is not None
+                }
+            kept_anomalies = [a for a in self.anomalies if a["timestamp"] >= cutoff]
+            deleted += len(self.anomalies) - len(kept_anomalies)
+            self.anomalies = deque(kept_anomalies, maxlen=self.max_rows)
+            self._findings = {
+                a["anomaly_details"]["finding_id"]: a
+                for a in kept_anomalies
+                if a["anomaly_details"].get("finding_id")
+            }
         return deleted
 
     def migrate(self) -> list[str]:
