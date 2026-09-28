@@ -124,6 +124,46 @@ class MockStorage:
             columns=["id", "timestamp", "source_id", *fields],
         ).astype({name: float for name in fields})
 
+    def fetch_latest_per_source(
+        self,
+        layer: str,
+        depth: int,
+        after_id: int,
+        max_id: int,
+        before: datetime | None = None,
+        max_sources: int | None = None,
+    ) -> pd.DataFrame:
+        """See PostgresStorage.fetch_latest_per_source."""
+        check_layer(layer)
+        with self._lock:
+            rows = [
+                r
+                for r in self._rows[layer]
+                if after_id < r["id"] <= max_id and (before is None or r["timestamp"] < before)
+            ]
+        latest: dict[str, list[dict[str, Any]]] = {}
+        for row in sorted(rows, key=lambda r: (r["timestamp"], r["id"])):
+            latest.setdefault(row["source_id"], []).append(row)
+        sources = sorted(
+            latest, key=lambda s: (latest[s][-1]["timestamp"], latest[s][-1]["id"]), reverse=True
+        )
+        if max_sources is not None:
+            sources = sources[:max_sources]
+        fields = self.fields[layer]
+        return pd.DataFrame(
+            [
+                (
+                    r["id"],
+                    r["timestamp"],
+                    r["source_id"],
+                    *(r["measurements"].get(name, float("nan")) for name in fields),
+                )
+                for source in sorted(sources)
+                for r in latest[source][-depth:]
+            ],
+            columns=["id", "timestamp", "source_id", *fields],
+        ).astype({name: float for name in fields})
+
     def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None:
         """
         Store detection results.

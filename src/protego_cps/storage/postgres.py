@@ -182,6 +182,76 @@ class PostgresStorage:
         frame = pd.DataFrame(self._run(operation), columns=columns)
         return frame.astype({name: float for name in fields})
 
+    def fetch_latest_per_source(
+        self,
+        layer: str,
+        depth: int,
+        after_id: int,
+        max_id: int,
+        before: datetime | None = None,
+        max_sources: int | None = None,
+    ) -> pd.DataFrame:
+        """
+        The latest `depth` records of each source, by timestamp and then id.
+
+        Only records with after_id < id <= max_id and, if given, timestamp <
+        before are considered. With max_sources, only the sources with the most
+        recent such records are returned. Distinct sources are walked through the
+        (source_id, timestamp) index rather than by scanning the table.
+        :return: DataFrame with the same columns as fetch_records, ordered by
+            source, timestamp and id.
+        """
+        check_layer(layer)
+        fields = self.fields[layer]
+        columns = ["id", "timestamp", "source_id", *fields]
+        table = sql.SQL("{}.{}").format(sql.Identifier(SCHEMA), sql.Identifier(TABLES[layer]))
+        selected = [
+            sql.SQL("r.{}").format(sql.Identifier(c)) for c in ("id", "timestamp", "source_id")
+        ] + [
+            sql.SQL(
+                "CASE WHEN jsonb_typeof(r.measurements -> {key}) = 'number' "
+                "THEN (r.measurements ->> {key})::double precision END AS {alias}"
+            ).format(key=sql.Literal(name), alias=sql.Identifier(name))
+            for name in fields
+        ]
+        condition = sql.SQL(
+            "id > %(after)s AND id <= %(max_id)s"
+            + (" AND timestamp < %(before)s" if before is not None else "")
+        )
+        query = sql.SQL(
+            "WITH RECURSIVE sources AS ("
+            " (SELECT source_id FROM {table} ORDER BY source_id LIMIT 1)"
+            " UNION ALL"
+            " SELECT (SELECT t.source_id FROM {table} t WHERE t.source_id > s.source_id"
+            "         ORDER BY t.source_id LIMIT 1)"
+            " FROM sources s WHERE s.source_id IS NOT NULL"
+            "), latest AS ("
+            " SELECT s.source_id, l.timestamp FROM sources s CROSS JOIN LATERAL ("
+            "  SELECT timestamp FROM {table} WHERE source_id = s.source_id AND {condition}"
+            "  ORDER BY timestamp DESC, id DESC LIMIT 1) l"
+            " WHERE s.source_id IS NOT NULL"
+            " ORDER BY l.timestamp DESC, s.source_id LIMIT %(sources)s"
+            ")"
+            " SELECT {selected} FROM latest CROSS JOIN LATERAL ("
+            "  SELECT * FROM {table} WHERE source_id = latest.source_id AND {condition}"
+            "  ORDER BY timestamp DESC, id DESC LIMIT %(depth)s) r"
+            " ORDER BY r.source_id, r.timestamp, r.id"
+        ).format(table=table, condition=condition, selected=sql.SQL(", ").join(selected))
+        params = {
+            "after": int(after_id),
+            "max_id": int(max_id),
+            "before": before,
+            "sources": max_sources,
+            "depth": int(depth),
+        }
+
+        def operation(cur):
+            cur.execute(query, params)
+            return cur.fetchall()
+
+        frame = pd.DataFrame(self._run(operation), columns=columns)
+        return frame.astype({name: float for name in fields})
+
     def _insert_anomalies(self, cur, anomalies):
         rows = [(a["layer"], json.dumps(a["details"])) for a in anomalies]
         if not rows:
