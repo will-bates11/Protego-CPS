@@ -7,6 +7,7 @@ long-running process cannot grow without bound.
 """
 
 import itertools
+import json
 import threading
 from collections import deque
 from collections.abc import Iterable, Mapping
@@ -37,6 +38,7 @@ class MockStorage:
         }
         self._anomaly_ids = itertools.count(1)
         self.anomalies: deque[dict[str, Any]] = deque(maxlen=max_rows)
+        self.checkpoints: dict[str, dict[str, Any]] = {}
 
     def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> None:
         """
@@ -64,12 +66,14 @@ class MockStorage:
         until: datetime | None = None,
         after_id: int | None = None,
         limit: int | None = None,
+        max_id: int | None = None,
     ) -> pd.DataFrame:
         """
         Return a layer's records ordered by id.
         :param since: Include records with timestamp >= since.
         :param until: Include records with timestamp < until.
         :param after_id: Include records with id > after_id.
+        :param max_id: Include records with id <= max_id.
         :param limit: Maximum number of rows.
         """
         check_layer(layer)
@@ -80,6 +84,7 @@ class MockStorage:
                 if (since is None or r["timestamp"] >= since)
                 and (until is None or r["timestamp"] < until)
                 and (after_id is None or r["id"] > after_id)
+                and (max_id is None or r["id"] <= max_id)
             ]
         if limit is not None:
             rows = rows[:limit]
@@ -103,15 +108,54 @@ class MockStorage:
         :param anomalies: Dicts with "layer" and "details" (JSON-serializable).
         """
         with self._lock:
-            for anomaly in anomalies:
-                self.anomalies.append(
-                    {
-                        "id": next(self._anomaly_ids),
-                        "timestamp": _utcnow(),
-                        "anomaly_layer": anomaly["layer"],
-                        "anomaly_details": anomaly["details"],
-                    }
-                )
+            self._append_anomalies(anomalies)
+
+    def _append_anomalies(self, anomalies):
+        for anomaly in anomalies:
+            self.anomalies.append(
+                {
+                    "id": next(self._anomaly_ids),
+                    "timestamp": _utcnow(),
+                    "anomaly_layer": anomaly["layer"],
+                    "anomaly_details": anomaly["details"],
+                }
+            )
+
+    def save_cycle(
+        self,
+        anomalies: Iterable[Mapping[str, Any]],
+        checkpoint: Mapping[str, Any],
+        scope: str = "default",
+    ) -> None:
+        """Store findings and the detection checkpoint together (see PostgresStorage)."""
+        # Round-trip through JSON, as the database does, so callers cannot keep
+        # references into stored state and non-serializable values fail here too.
+        saved = json.loads(json.dumps(dict(checkpoint)))
+        with self._lock:
+            self._append_anomalies(anomalies)
+            self.checkpoints[scope] = saved
+
+    def detection_progress(self) -> dict[str, Any]:
+        """See PostgresStorage.detection_progress."""
+        with self._lock:
+            starts = [
+                pd.Timestamp(a["anomaly_details"]["window_start"])
+                for a in self.anomalies
+                if isinstance(a["anomaly_details"], dict)
+                and a["anomaly_details"].get("window_start")
+            ]
+            return {
+                "latest_window_start": max(starts).isoformat() if starts else None,
+                "max_ids": {
+                    layer: max((r["id"] for r in rows), default=0)
+                    for layer, rows in self._rows.items()
+                },
+            }
+
+    def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None:
+        with self._lock:
+            saved = self.checkpoints.get(scope)
+            return None if saved is None else json.loads(json.dumps(saved))
 
     def delete_before(self, cutoff: datetime) -> int:
         """

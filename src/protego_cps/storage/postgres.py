@@ -110,8 +110,13 @@ class PostgresStorage:
         until: datetime | None = None,
         after_id: int | None = None,
         limit: int | None = None,
+        max_id: int | None = None,
     ) -> pd.DataFrame:
-        """Return a layer's records ordered by id, filtered by time window and/or id."""
+        """
+        Return a layer's records ordered by id, filtered by time window and/or id.
+        :param after_id: Include records with id > after_id.
+        :param max_id: Include records with id <= max_id.
+        """
         check_layer(layer)
         fields = self.fields[layer]
         columns = ["id", "timestamp", "source_id", *fields]
@@ -136,6 +141,9 @@ class PostgresStorage:
         if after_id is not None:
             conditions.append(sql.SQL("{} > %s").format(sql.Identifier("id")))
             params.append(int(after_id))
+        if max_id is not None:
+            conditions.append(sql.SQL("{} <= %s").format(sql.Identifier("id")))
+            params.append(int(max_id))
         where = (
             sql.SQL(" WHERE ") + sql.SQL(" AND ").join(conditions) if conditions else sql.SQL("")
         )
@@ -157,9 +165,9 @@ class PostgresStorage:
         frame = pd.DataFrame(self._run(operation), columns=columns)
         return frame.astype({name: float for name in fields})
 
-    def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None:
-        """Store detection results in cps_data.anomalies."""
-        if not anomalies:
+    def _insert_anomalies(self, cur, anomalies):
+        rows = [(a["layer"], json.dumps(a["details"])) for a in anomalies]
+        if not rows:
             return
         query = sql.SQL("INSERT INTO {}.{} ({}, {}) VALUES %s").format(
             sql.Identifier(SCHEMA),
@@ -167,12 +175,97 @@ class PostgresStorage:
             sql.Identifier("anomaly_layer"),
             sql.Identifier("anomaly_details"),
         )
-        rows = [(a["layer"], json.dumps(a["details"])) for a in anomalies]
+        execute_values(cur, query.as_string(cur), rows, template="(%s, %s::jsonb)")
+
+    def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None:
+        """Store detection results in cps_data.anomalies."""
+        anomalies = list(anomalies)
+        if not anomalies:
+            return
+        self._run(lambda cur: self._insert_anomalies(cur, anomalies))
+
+    def save_cycle(
+        self,
+        anomalies: Iterable[Mapping[str, Any]],
+        checkpoint: Mapping[str, Any],
+        scope: str = "default",
+    ) -> None:
+        """
+        Store a detection cycle's findings and the detection checkpoint in one transaction.
+        :param checkpoint: {"watermarks": {layer: id}, "horizon": ISO string or None,
+            "state": JSON-serializable dict}.
+        """
+        anomalies = list(anomalies)
+        watermarks = json.dumps(checkpoint["watermarks"])
+        state = json.dumps(checkpoint.get("state") or {})
+        query = sql.SQL(
+            "INSERT INTO {schema}.{table} (scope, watermarks, horizon, state, updated_at) "
+            "VALUES (%s, %s::jsonb, %s, %s::jsonb, (now() AT TIME ZONE 'UTC')) "
+            "ON CONFLICT (scope) DO UPDATE SET watermarks = EXCLUDED.watermarks, "
+            "horizon = EXCLUDED.horizon, state = EXCLUDED.state, "
+            "updated_at = EXCLUDED.updated_at"
+        ).format(schema=sql.Identifier(SCHEMA), table=sql.Identifier("detection_checkpoint"))
 
         def operation(cur):
-            execute_values(cur, query.as_string(cur), rows, template="(%s, %s::jsonb)")
+            self._insert_anomalies(cur, anomalies)
+            cur.execute(query, [scope, watermarks, checkpoint.get("horizon"), state])
 
         self._run(operation)
+
+    def detection_progress(self) -> dict[str, Any]:
+        """
+        What a detection service without a checkpoint has evidently done already.
+        :return: {"latest_window_start": ISO string of the latest stored finding's
+            window, or None; "max_ids": {layer: highest stored record id}}
+        """
+        latest = sql.SQL(
+            "SELECT max(({details} ->> 'window_start')::timestamp) FROM {schema}.{table}"
+        ).format(
+            details=sql.Identifier("anomaly_details"),
+            schema=sql.Identifier(SCHEMA),
+            table=sql.Identifier("anomalies"),
+        )
+        max_ids = {
+            layer: sql.SQL("SELECT coalesce(max({}), 0) FROM {}.{}").format(
+                sql.Identifier("id"), sql.Identifier(SCHEMA), sql.Identifier(TABLES[layer])
+            )
+            for layer in TABLES
+        }
+
+        def operation(cur):
+            cur.execute(latest)
+            window = cur.fetchone()[0]
+            ids = {}
+            for layer, query in max_ids.items():
+                cur.execute(query)
+                ids[layer] = int(cur.fetchone()[0])
+            return window, ids
+
+        window, ids = self._run(operation)
+        return {
+            "latest_window_start": window.isoformat() if window is not None else None,
+            "max_ids": ids,
+        }
+
+    def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None:
+        """:return: The saved checkpoint for a scope, or None if there is none."""
+        query = sql.SQL("SELECT watermarks, horizon, state FROM {}.{} WHERE scope = %s").format(
+            sql.Identifier(SCHEMA), sql.Identifier("detection_checkpoint")
+        )
+
+        def operation(cur):
+            cur.execute(query, [scope])
+            return cur.fetchone()
+
+        row = self._run(operation)
+        if row is None:
+            return None
+        watermarks, horizon, state = row
+        return {
+            "watermarks": watermarks,
+            "horizon": horizon.isoformat() if horizon is not None else None,
+            "state": state or {},
+        }
 
     def delete_before(self, cutoff: datetime) -> int:
         """

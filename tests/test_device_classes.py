@@ -329,6 +329,8 @@ def test_class_models_detect_what_the_shared_model_misses(storage, model_dir, tr
     shared_findings = shared_only.run_until_caught_up(flush=True)
     assert not any(f["correlated"] for f in shared_findings)
 
+    # Compare on the same records: start the second service without the first's checkpoint.
+    storage.checkpoints.clear()
     per_class = _service(storage, model_dir, CLASSES, clock)
     findings = per_class.run_until_caught_up(flush=True)
     correlated = [f for f in findings if f["correlated"]]

@@ -1,8 +1,9 @@
 """
 Storage backends for layer records and detection results.
 
-Both backends implement the same methods: insert_records, fetch_records,
-insert_anomalies, count and close. get_storage() returns the process-wide
+Both backends implement the same methods (see Storage), including the
+detection checkpoint: save_cycle stores a cycle's findings and the checkpoint
+in one transaction, and load_checkpoint reads it back. get_storage() returns the process-wide
 backend selected by DB_MOCK.
 """
 
@@ -26,9 +27,21 @@ class Storage(Protocol):
         until: datetime | None = None,
         after_id: int | None = None,
         limit: int | None = None,
+        max_id: int | None = None,
     ) -> pd.DataFrame: ...
 
     def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None: ...
+
+    def save_cycle(
+        self,
+        anomalies: Iterable[Mapping[str, Any]],
+        checkpoint: Mapping[str, Any],
+        scope: str = "default",
+    ) -> None: ...
+
+    def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None: ...
+
+    def detection_progress(self) -> dict[str, Any]: ...
 
     def delete_before(self, cutoff: datetime) -> int: ...
 
