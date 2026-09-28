@@ -2,8 +2,9 @@
 Health checks for monitoring and container orchestration.
 
 By default checks the database, Kafka broker connectivity and the runtime
-directories. With --service it instead asks the running detection service
-(`protego-cps detect`) for its readiness through the status endpoint.
+directories. With --service it instead asks the running detection or
+ingestion service (`protego-cps detect` or `protego-cps ingest`) for its
+readiness through the status endpoint.
 Exit status 0 means healthy.
 """
 
@@ -90,7 +91,7 @@ def check_logs():
 
 
 def check_service():
-    """Ask the running detection service for readiness. :return: (ok, detail)"""
+    """Ask the running detection or ingestion service for readiness. :return: (ok, detail)"""
     if not STATUS["port"]:
         return False, "STATUS_PORT is 0, so the service has no status endpoint"
     # A wildcard bind address is reached through loopback from inside the container.
@@ -137,7 +138,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--service",
         action="store_true",
-        help="check the running detection service's /readyz endpoint instead",
+        help="check the running service's /readyz endpoint instead",
     )
     return parser.parse_args(argv)
 

@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import os
+import signal
 import subprocess
 import sys
 import tomllib
@@ -375,6 +376,139 @@ def test_run_detect_exit_codes(storage, monkeypatch):
 
     monkeypatch.setattr(main, "detect_forever", cancelled)
     assert asyncio.run(main._run_detect(ingest=False)) == 0
+
+
+# ingest
+
+
+def test_ingest_parses_layers():
+    assert main.parse_args(["ingest"]).layer is None
+    args = main.parse_args(["ingest", "--layer", "sensor", "--layer", "network"])
+    assert args.layer == ["sensor", "network"]
+    with pytest.raises(SystemExit) as info:
+        main.parse_args(["ingest", "--layer", "plc"])
+    assert info.value.code == 2
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["ingest"], ("sensor", "network", "application")),
+        (
+            ["ingest", "--layer", "network", "--layer", "sensor", "--layer", "network"],
+            ("network", "sensor"),
+        ),
+    ],
+)
+def test_ingest_runs_selected_layers_without_signing_key(monkeypatch, argv, expected):
+    monkeypatch.setattr(main, "MODEL_SIGNING_KEY", None)
+    monkeypatch.setitem(main.STATUS, "port", 0)
+    seen = []
+
+    async def cancelled(_storage, layers):
+        seen.append(layers)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(main, "ingest_forever", cancelled)
+    assert main.main(argv) == 0
+    assert seen == [expected]
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_run_ingest_exit_codes(monkeypatch):
+    monkeypatch.setitem(main.STATUS, "port", 0)
+
+    async def fail(*_args, **_kwargs):
+        raise ExceptionGroup("tasks failed", [KafkaConnectionError("unreachable")])
+
+    monkeypatch.setattr(main, "ingest_forever", fail)
+    assert asyncio.run(main._run_ingest(("sensor",))) == 1
+
+    async def interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(main, "ingest_forever", interrupted)
+    assert main.main(["ingest"]) == 0
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_ingest_stops_cleanly_on_sigterm(monkeypatch):
+    monkeypatch.setitem(main.STATUS, "port", 0)
+    stopped = []
+
+    async def forever(_storage, _layers):
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.05, os.kill, os.getpid(), signal.SIGTERM)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(True)
+
+    monkeypatch.setattr(main, "ingest_forever", forever)
+    assert main.main(["ingest"]) == 0
+    assert stopped == [True]
+
+
+def test_ingest_forever_consumes_only_selected_layers(storage, monkeypatch):
+    topics = []
+
+    class OneShotConsumer:
+        def __init__(self, topic):
+            topics.append(topic)
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+        async def commit(self):
+            pass
+
+        async def getmany(self, timeout_ms, max_records):
+            raise asyncio.CancelledError
+
+    from protego_cps import kafka_client
+
+    monkeypatch.setattr(kafka_client, "create_consumer", OneShotConsumer)
+    # Each consumer ends as if cancelled, which ends the task group.
+    asyncio.run(main.ingest_forever(storage, ("sensor", "application")))
+    assert sorted(topics) == ["app_data", "sensor_data"]
+
+
+def test_ingest_forever_stops_when_a_consumer_fails(storage, monkeypatch):
+    class Unreachable:
+        def __init__(self, topic):
+            pass
+
+        async def start(self):
+            raise KafkaConnectionError("unreachable")
+
+        async def stop(self):
+            pass
+
+    from protego_cps import kafka_client
+
+    monkeypatch.setattr(kafka_client, "create_consumer", Unreachable)
+    with pytest.raises(ExceptionGroup) as info:
+        asyncio.run(main.ingest_forever(storage, ("sensor",)))
+    assert isinstance(info.value.exceptions[0], KafkaConnectionError)
+
+
+@pytest.mark.parametrize("layer", ["sensor", "network", "application"])
+def test_layer_ingestion_module_reports_configuration_errors(layer):
+    module = f"protego_cps.ingestion.ingest_{layer}_data"
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "KAFKA_", "MODEL_"))}
+    clean["DB_PASSWORD"] = "secure_password"
+    result = subprocess.run(
+        [sys.executable, "-m", module], env=clean, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 2
+    assert result.stderr.strip() == (
+        "Configuration error: DB_PASSWORD is set to a placeholder value; choose a real password"
+    )
 
 
 # migrate and prune

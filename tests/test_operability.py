@@ -85,6 +85,18 @@ def test_readiness_without_ingest_ignores_consumers():
     assert not any(name.startswith("consumer_") for name in status.checks())
 
 
+def test_ingest_only_status_checks_selected_consumers():
+    clock = Clock(1000.0)
+    status = ServiceStatus(10, ingest=True, detect=False, layers=("sensor",), clock=clock)
+    assert set(status.checks()) == {"consumer_sensor"}
+    assert not status.ready()
+    metrics.CONSUMER_UP.set(1, layer="sensor")
+    assert status.ready()
+    # No detection loop runs, so liveness does not depend on detection cycles.
+    clock.now = 10_000.0
+    assert status.live() and status.ready()
+
+
 @pytest.fixture
 def status_server():
     status = ServiceStatus(10, ingest=False, clock=Clock(1000.0))

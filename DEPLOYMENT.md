@@ -217,21 +217,37 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 
 Until all three models exist the service keeps ingesting and logs that it is waiting for `protego-cps train`. If a consumer or a detection cycle fails, the service exits with status 1 so the supervisor restarts it.
 
+### Running ingestion separately
+
+`protego-cps ingest` consumes Kafka and stores records without detecting, until SIGTERM or SIGINT (exit status 0). `--layer sensor|network|application`, repeatable, limits it to some layers; the default is all three. It needs no `MODEL_SIGNING_KEY`, applies migrations like the other commands when `DB_AUTO_MIGRATE` is on, and exits with status 1 when a consumer fails so that the supervisor restarts it. Pair it with exactly one `protego-cps detect --no-ingest`.
+
+```bash
+# Detection only
+protego-cps detect --no-ingest
+# Two ingestion processes for the sensor topic (give it at least 2 partitions)
+# and one for the other layers; each needs its own STATUS_PORT on a shared host
+STATUS_PORT=8001 protego-cps ingest --layer sensor
+STATUS_PORT=8002 protego-cps ingest --layer sensor
+STATUS_PORT=8003 protego-cps ingest --layer network --layer application
+```
+
+`python -m protego_cps.ingestion.ingest_sensor_data` (and `ingest_network_data`, `ingest_application_data`) is equivalent to `protego-cps ingest --layer <layer>`.
+
 `protego-cps train` trains every layer on the records stored in the last `TRAIN_WINDOW_HOURS` and fails without writing anything if any layer has fewer than `TRAIN_MIN_RECORDS`. Train on a period believed to be free of attacks: the threshold assumes the training data is normal.
 
 Each stored finding has `anomaly_layer` set to the layers involved (for example `sensor,network`) and `anomaly_details` holding the finding as JSON (window, severity, correlated flag, and per-layer counts, lowest scores and record ids).
 
 ## Monitoring
 
-`protego-cps detect` serves status endpoints on `STATUS_BIND:STATUS_PORT` (default `127.0.0.1:8000`; `STATUS_PORT=0` disables them). They have no authentication and expose no record content. Keep them on loopback, or bind to a private interface reachable only by your monitoring system.
+`protego-cps detect` and `protego-cps ingest` serve status endpoints on `STATUS_BIND:STATUS_PORT` (default `127.0.0.1:8000`; `STATUS_PORT=0` disables them). They have no authentication and expose no record content. Keep them on loopback, or bind to a private interface reachable only by your monitoring system.
 
 | Endpoint | Meaning |
 |----------|---------|
-| `/healthz` | 200 while the detection loop has completed a cycle within the last `max(3 x DETECT_INTERVAL_SECONDS, 60s)`; otherwise 503 |
-| `/readyz` | 200 when live, every layer has a verified model and every consumer is running; otherwise 503 with a JSON list of the failing checks |
+| `/healthz` | Detection: 200 while the detection loop has completed a cycle within the last `max(3 x DETECT_INTERVAL_SECONDS, 60s)`; otherwise 503. Ingestion: 200 while the process runs (it exits when a consumer fails) |
+| `/readyz` | 200 when live, every layer has a verified model (detection only) and every consumer the process runs is up; otherwise 503 with a JSON list of the failing checks |
 | `/metrics` | Prometheus text format |
 
-`protego-cps-health --service` checks `/readyz` and is the image's `HEALTHCHECK`, so the detection container reports unhealthy until models are trained. Without `--service`, `protego-cps-health` checks database connectivity, a Kafka metadata request (skip with `--skip-kafka`) and the runtime directories, and reports mock mode explicitly.
+`protego-cps-health --service` checks `/readyz` and is the image's `HEALTHCHECK`, so a detection container reports unhealthy until models are trained, and an ingestion container until its consumers are up. Without `--service`, `protego-cps-health` checks database connectivity, a Kafka metadata request (skip with `--skip-kafka`) and the runtime directories, and reports mock mode explicitly.
 
 Metrics (all prefixed `protego_`):
 
@@ -339,7 +355,7 @@ Trained models are stored with joblib, which uses Python pickle; loading a pickl
 ### Availability and Scaling
 
 1. **One detection service per database.** Each `protego-cps detect` instance scores every newly stored record, so a second instance would duplicate every finding and alert. Run exactly one, under a supervisor that restarts it (the compose stack uses `restart: unless-stopped`; the service exits with status 1 on consumer or storage failures so it gets restarted).
-2. **Ingestion throughput** (experimental): `protego-cps detect --no-ingest` runs detection without consuming Kafka, so ingestion can run in other processes. The only separate ingestion entry points today are the per-layer modules (`python -m protego_cps.ingestion.ingest_sensor_data`, and `ingest_network_data` and `ingest_application_data`); they share the consumer group, so Kafka divides a topic's partitions between them, but they do not configure logging, apply migrations or serve a status endpoint. A supported `ingest` command is tracked in #33. Otherwise, raise `INGEST_BATCH_SIZE` for higher message rates.
+2. **Ingestion throughput**: run ingestion separately from detection. Start the detection instance with `protego-cps detect --no-ingest` and one or more `protego-cps ingest` processes (see "Running ingestion separately"). Ingestion processes share the consumer group, so Kafka divides each topic's partitions between them: give each topic at least as many partitions as processes consuming it, since processes beyond the partition count stay idle. Raising `INGEST_BATCH_SIZE` also increases throughput.
 3. **Kafka**: run at least three brokers with replication for fault tolerance. The consumers use one consumer group, so multiple partitions per topic are consumed correctly.
 4. **PostgreSQL**: use a replicated primary with backups (see "Backup"), and set `RETENTION_DAYS` so tables do not grow without bound.
 
