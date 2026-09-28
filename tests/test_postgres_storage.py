@@ -146,7 +146,8 @@ def pg(pg_storage):
     def truncate(cur):
         cur.execute(
             "TRUNCATE cps_data.sensor_data, cps_data.network_data, "
-            "cps_data.application_data, cps_data.anomalies RESTART IDENTITY"
+            "cps_data.application_data, cps_data.anomalies, "
+            "cps_data.detection_checkpoint RESTART IDENTITY"
         )
 
     pg_storage._run(truncate)
@@ -364,6 +365,67 @@ def test_configured_fields_round_trip(pg):
         assert df["temp"].isna().iloc[0] and df["flow"].iloc[0] == 1.0
     finally:
         custom.close()
+
+
+def _anomaly_count(store):
+    def read(cur):
+        cur.execute("SELECT count(*) FROM cps_data.anomalies")
+        return cur.fetchone()[0]
+
+    return store._run(read)
+
+
+@pytest.mark.integration
+def test_fetch_max_id(pg):
+    pg.insert_records("sensor", [{"sensor_1": i, "sensor_2": i, "sensor_3": i} for i in range(5)])
+    assert pg.fetch_records("sensor", after_id=1, max_id=3)["id"].tolist() == [2, 3]
+
+
+@pytest.mark.integration
+def test_checkpoint_round_trip_and_upsert(pg):
+    assert pg.load_checkpoint() is None
+    first = {
+        "watermarks": {"sensor": 5, "network": 0, "application": 2},
+        "horizon": "2026-01-01T12:00:00",
+        "state": {"chains": {"plc-7": [{"window_start": "2026-01-01T12:00:15"}]}},
+    }
+    pg.save_cycle([{"layer": "sensor", "details": {"severity": "low"}}], first)
+    assert pg.load_checkpoint() == first
+    second = {**first, "watermarks": {"sensor": 9}, "horizon": None, "state": {}}
+    pg.save_cycle([], second)
+    assert pg.load_checkpoint() == second
+    assert pg.load_checkpoint("shard-1") is None
+    assert _anomaly_count(pg) == 1
+
+
+@pytest.mark.integration
+def test_detection_progress(pg):
+    assert pg.detection_progress() == {
+        "latest_window_start": None,
+        "max_ids": {"sensor": 0, "network": 0, "application": 0},
+    }
+    pg.insert_records("sensor", [{"sensor_1": 1, "sensor_2": 2, "sensor_3": 3}] * 3)
+    pg.insert_anomalies(
+        [
+            {"layer": "sensor", "details": {"window_start": "2026-01-01T12:01:00"}},
+            {"layer": "sensor", "details": {"window_start": "2026-01-01T12:00:00"}},
+        ]
+    )
+    progress = pg.detection_progress()
+    assert progress["latest_window_start"] == "2026-01-01T12:01:00"
+    assert progress["max_ids"]["sensor"] == 3
+
+
+@pytest.mark.integration
+def test_checkpoint_and_findings_commit_together(pg):
+    before = {"watermarks": {"sensor": 1}, "horizon": None, "state": {}}
+    pg.save_cycle([], before)
+    after = {"watermarks": {"sensor": 2}, "horizon": None, "state": {}}
+    # anomaly_layer is NOT NULL, so the findings insert fails.
+    with pytest.raises(psycopg2.IntegrityError):
+        pg.save_cycle([{"layer": None, "details": {}}], after)
+    assert pg.load_checkpoint() == before
+    assert _anomaly_count(pg) == 0
 
 
 @pytest.mark.integration

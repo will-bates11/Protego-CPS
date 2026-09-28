@@ -220,6 +220,10 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 
 Until all three models exist the service keeps ingesting and logs that it is waiting for `protego-cps train`. If a consumer or a detection cycle fails, the service exits with status 1 so the supervisor restarts it.
 
+The service saves its progress in `cps_data.detection_checkpoint` in the same transaction as each cycle's findings: the last scored record id per layer, the start of the last evaluated window, and (with sliding windows) findings still held back. After a restart or crash it resumes from there. Records are not scored twice, and findings and alerts are not repeated. Windows that were still open are rebuilt by scoring their records again, so an attack spanning the restart is still reported once with all its layers. A crash between scoring and storing loses nothing, because the checkpoint only advances with the findings. A crash after storing but before an alert is published loses that alert (the finding is in the database). If `CORRELATION_WINDOW_SECONDS` or `CORRELATION_MODE` changed across the restart, held findings are reported at once and windows around the change may be evaluated with partial data. History features still restart from scratch (#38).
+
+Upgrading from a version without checkpoints: if findings are stored but there is no checkpoint, the service starts after the latest stored finding's window and treats records already stored as scored, instead of reporting everything since training again. Records that were stored but not yet scored when the old version stopped are skipped; to avoid that, stop ingestion before the detection service when upgrading.
+
 ### Running ingestion separately
 
 `protego-cps ingest` consumes Kafka and stores records without detecting, until SIGTERM or SIGINT (exit status 0). `--layer sensor|network|application`, repeatable, limits it to some layers; the default is all three. It needs no `MODEL_SIGNING_KEY`, applies migrations like the other commands when `DB_AUTO_MIGRATE` is on, and exits with status 1 when a consumer fails so that the supervisor restarts it. Pair it with exactly one `protego-cps detect --no-ingest`.
@@ -298,7 +302,7 @@ Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY`, are sto
 
 The database schema is defined by numbered SQL migrations shipped with the application (`src/protego_cps/storage/migrations/`). `protego-cps migrate` applies any that are missing and records them in `cps_data.schema_migrations`. Each migration runs in its own transaction under a PostgreSQL advisory lock, so services starting at the same time apply it exactly once. Databases created by the earlier `database_setup.sql` script are adopted: the baseline migration only creates what is missing.
 
-By default `protego-cps detect` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, set `DB_AUTO_MIGRATE=false` for the services, give their user only `SELECT, INSERT, DELETE` on the `cps_data` tables and `USAGE` on the schema and sequences, and run `protego-cps migrate` as the owning user during deployments.
+By default `protego-cps detect` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, set `DB_AUTO_MIGRATE=false` for the services, give their user only `SELECT, INSERT, DELETE` on the `cps_data` tables, `UPDATE` on `cps_data.detection_checkpoint` (the detection service updates its checkpoint), and `USAGE` on the schema and sequences, and run `protego-cps migrate` as the owning user during deployments.
 
 ## Retention
 
@@ -442,7 +446,7 @@ Trained models are stored with joblib, which uses Python pickle; loading a pickl
 1. **Secrets**: generate a unique `DB_PASSWORD`, `MODEL_SIGNING_KEY` and Kafka credentials per deployment, and supply them through `*_FILE` variables from a secrets manager rather than plain environment variables where possible. Placeholder passwords are rejected.
 2. **Kafka TLS and authentication**: set `KAFKA_SECURITY_PROTOCOL=SASL_SSL` (or `SSL`) with the matching `KAFKA_SSL_*` and `KAFKA_SASL_*` settings; see the TLS compose override above.
 3. **PostgreSQL TLS**: the driver (libpq) reads the standard `PGSSLMODE` and `PGSSLROOTCERT` environment variables. Set `PGSSLMODE=verify-full` and `PGSSLROOTCERT` to the server's CA file to require an encrypted, verified connection.
-4. **Least privilege**: run the services with `DB_AUTO_MIGRATE=false` and a database user limited to `SELECT, INSERT, DELETE` on the `cps_data` tables, and apply migrations separately (see "Schema migrations").
+4. **Least privilege**: run the services with `DB_AUTO_MIGRATE=false` and a database user limited to `SELECT, INSERT, DELETE` on the `cps_data` tables (plus `UPDATE` on `cps_data.detection_checkpoint`), and apply migrations separately (see "Schema migrations").
 5. **Network isolation**: keep Kafka, PostgreSQL and the status endpoints on private networks.
 6. **Container image**: the image runs as an unprivileged user (uid 10001), contains only the installed application with hash-pinned dependencies, and its `HEALTHCHECK` runs `protego-cps-health --service`. `make docker` builds it and verifies these properties.
 7. **Model files**: only the trainer should be able to write `MODEL_DIR`; the detection service needs read access only (the compose stack mounts it read-only).

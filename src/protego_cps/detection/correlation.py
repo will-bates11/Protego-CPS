@@ -273,6 +273,14 @@ class FindingMerger:
             self._chains[finding["source_id"]] = [finding]
         return emitted
 
+    def state(self) -> dict[str, list[dict[str, Any]]]:
+        """The chains still held back, per source (JSON-serializable)."""
+        return {source: list(chain) for source, chain in self._chains.items()}
+
+    def restore(self, chains: Mapping[str, list[dict[str, Any]]]) -> None:
+        """Replace the held chains, for example from a saved checkpoint."""
+        self._chains = {str(source): list(chain) for source, chain in chains.items() if chain}
+
     def flush(self, horizon: pd.Timestamp | None = None) -> list[dict[str, Any]]:
         """
         Emit chains that no later window can extend.

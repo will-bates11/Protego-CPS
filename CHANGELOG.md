@@ -34,6 +34,10 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 - The container image runs as an unprivileged user on Python 3.14.
 - The Windows scripts verify the Kafka download's SHA-512 checksum and set up Kafka 4 without ZooKeeper.
 
+### Fixed
+
+- Restarting the detection service no longer scores every record since training again and repeats their findings and alerts: progress is checkpointed with each cycle's findings, and windows open at shutdown are rebuilt (#36).
+
 ### Security
 
 - Model files are verified with HMAC-SHA256 before they are unpickled.

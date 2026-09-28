@@ -11,6 +11,13 @@ source belongs to a class with a verified model is scored by that model and
 correlated with its calibration; every other record uses the shared layer
 model. The shared models are required; class models are optional.
 
+Progress is saved in a checkpoint (last scored record id per layer, the
+start of the last evaluated window, and sliding-window findings still held
+back) in the same transaction as each cycle's findings. A restarted service
+resumes from it: records are not scored twice, findings are not stored or
+published twice, and windows that were still open are rebuilt by scoring
+their records again.
+
 Correlation windows can span cycles, so anomalous records and per-window
 record counts wait in a buffer until their window has closed (window end plus
 a grace period of one window, by wall-clock time) and are only then
@@ -56,6 +63,9 @@ BUSY_WINDOW_RECORDS = 120
 def _utcnow():
     return datetime.now(UTC).replace(tzinfo=None)
 
+
+# Checkpoint row used by a single detection service.
+CHECKPOINT_SCOPE = "default"
 
 # Sources whose latest records are kept to continue history features.
 MAX_HISTORY_SOURCES = 10_000
@@ -110,6 +120,12 @@ class DetectionService:
         # Keyed by (layer, device class or None).
         self._model_mtimes: dict[tuple[str, str | None], int] = {}
         self.watermarks = {layer: 0 for layer in LAYERS}
+        # Highest training record id per layer; such records are never scored.
+        self._trained_until = {layer: 0 for layer in LAYERS}
+        self._restored = False
+        self._saved_checkpoint: dict[str, Any] | None = None
+        # Findings recovered from a checkpoint saved with other window settings.
+        self._carried: list[dict[str, Any]] = []
         self._pending: dict[str, list[pd.DataFrame]] = {layer: [] for layer in LAYERS}
         # Record counts per (source_id, bucket start), for buckets an open window needs.
         # Buckets are one hop long; a window is SLIDING_STEPS buckets when sliding.
@@ -185,6 +201,7 @@ class DetectionService:
             return None
         # Never score records the model was trained on.
         trained_until = bundle.get("train_last_id") or 0
+        self._trained_until[layer] = max(self._trained_until[layer], trained_until)
         self.watermarks[layer] = max(self.watermarks[layer], trained_until)
         logger.info(
             "Loaded %s model trained at %s on %s records",
@@ -280,27 +297,143 @@ class DetectionService:
                 continue
             self.watermarks[layer] = int(records["id"].max())
             more = more or len(records) >= self.max_records
-            scored = self._score(layer, records)
+            self._absorb(layer, records)
+        return more
+
+    def _absorb(self, layer, records, count=True):
+        """Score records and add them to the correlation buffers."""
+        scored = self._score(layer, records)
+        if count:
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
-            # Correlation needs every window's record count, not only its anomalies.
-            self._totals[layer].update(window_totals(scored, self.hop))
-            busiest = self._busiest_window(layer)
-            if busiest > BUSY_WINDOW_RECORDS and not self._busy_warned:
-                logger.warning(
-                    "%s has %d records in one %ss correlation window; above about %d, "
-                    "correlated false alarms rise. Consider a shorter "
-                    "CORRELATION_WINDOW_SECONDS.",
+        # Correlation needs every window's record count, not only its anomalies.
+        self._totals[layer].update(window_totals(scored, self.hop))
+        busiest = self._busiest_window(layer)
+        if busiest > BUSY_WINDOW_RECORDS and not self._busy_warned:
+            logger.warning(
+                "%s has %d records in one %ss correlation window; above about %d, "
+                "correlated false alarms rise. Consider a shorter "
+                "CORRELATION_WINDOW_SECONDS.",
+                layer,
+                busiest,
+                self.window_seconds,
+                BUSY_WINDOW_RECORDS,
+            )
+            self._busy_warned = True
+        anomalies = scored[scored["is_anomaly"]]
+        if not anomalies.empty:
+            self._pending[layer].append(anomalies)
+
+    # Checkpoint
+
+    def _checkpoint(self):
+        return {
+            "watermarks": dict(self.watermarks),
+            "horizon": self._horizon.isoformat() if self._horizon is not None else None,
+            "state": {
+                "window_seconds": self.window_seconds,
+                "hop_seconds": self.hop,
+                "chains": self._merger.state(),
+            },
+        }
+
+    def _checkpoint_from_findings(self):
+        """
+        A starting point for a database with findings but no checkpoint.
+
+        Versions before checkpoints stored findings without recording their
+        progress. Starting from the training records would report everything
+        since training again, so start after the latest stored finding's
+        window instead, treating the records already stored as scored. No
+        finding exists after that window, so nothing is reported twice; records
+        stored but not yet scored when the earlier version stopped are skipped.
+        """
+        progress = self.storage.detection_progress()
+        latest = progress.get("latest_window_start")
+        if latest is None:
+            return None
+        horizon = pd.Timestamp(latest).floor(pd.Timedelta(seconds=self.hop))
+        logger.warning(
+            "No detection checkpoint, but findings are stored (latest window %s); resuming "
+            "after it instead of scoring everything since training again",
+            latest,
+        )
+        return {
+            "watermarks": dict(progress.get("max_ids", {})),
+            "horizon": horizon.isoformat(),
+            "state": {"window_seconds": self.window_seconds, "hop_seconds": self.hop},
+        }
+
+    def _restore(self):
+        """
+        Resume from the saved checkpoint, once the models are loaded.
+
+        Watermarks never go below the models' training records. Records of
+        windows that were still open (buckets after the saved horizon, up to
+        the saved watermark) are scored again to rebuild the buffers; windows
+        up to the horizon were evaluated and are not evaluated again.
+        """
+        self._restored = True
+        saved = self.storage.load_checkpoint(CHECKPOINT_SCOPE)
+        if saved is None:
+            saved = self._checkpoint_from_findings()
+        if saved is None:
+            return
+        self._saved_checkpoint = saved
+        for layer in LAYERS:
+            stored = int(saved.get("watermarks", {}).get(layer, 0))
+            self.watermarks[layer] = max(self.watermarks[layer], stored)
+        state = saved.get("state") or {}
+        chains = state.get("chains") or {}
+        horizon = pd.Timestamp(saved["horizon"]) if saved.get("horizon") else None
+        same_windows = (
+            state.get("window_seconds") == self.window_seconds
+            and state.get("hop_seconds") == self.hop
+        )
+        if same_windows:
+            self._merger.restore(chains)
+        else:
+            logger.warning(
+                "Correlation window settings changed since the last run (%ss every %ss, now "
+                "%ss every %ss); findings held back are reported now and windows around the "
+                "change may be evaluated with partial data",
+                state.get("window_seconds"),
+                state.get("hop_seconds"),
+                self.window_seconds,
+                self.hop,
+            )
+            if chains:
+                old = FindingMerger(state["window_seconds"], state["hop_seconds"])
+                old.restore(chains)
+                self._carried = old.flush()
+            if horizon is not None:
+                horizon = horizon.floor(pd.Timedelta(seconds=self.hop))
+        self._horizon = horizon
+
+        since = horizon + pd.Timedelta(seconds=self.hop) if horizon is not None else None
+        rebuilt = 0
+        for layer in LAYERS:
+            after = self._trained_until[layer]
+            while after < self.watermarks[layer]:
+                records = self.storage.fetch_records(
                     layer,
-                    busiest,
-                    self.window_seconds,
-                    BUSY_WINDOW_RECORDS,
+                    since=since,
+                    after_id=after,
+                    max_id=self.watermarks[layer],
+                    limit=self.max_records,
                 )
-                self._busy_warned = True
-            anomalies = scored[scored["is_anomaly"]]
-            if not anomalies.empty:
-                self._pending[layer].append(anomalies)
-        return more
+                if records.empty:
+                    break
+                after = int(records["id"].max())
+                rebuilt += len(records)
+                self._absorb(layer, records, count=False)
+        logger.info(
+            "Resumed from checkpoint: watermarks %s, last evaluated window %s, "
+            "%d records of open windows scored again",
+            self.watermarks,
+            horizon.isoformat() if horizon is not None else "none",
+            rebuilt,
+        )
 
     def _busiest_window(self, layer):
         """Most records one source has in one window, among buffered windows."""
@@ -408,7 +541,22 @@ class DetectionService:
             keep = window_starts(frame["timestamp"], self.hop) > horizon
             remaining = frame[keep.to_numpy(dtype=bool)]
             self._pending[layer] = [remaining] if not remaining.empty else []
-        if horizon is not None:
+        if horizon is None:
+            # Everything buffered was evaluated; windows can only start at or before
+            # the last bucket that held records.
+            buckets = [
+                start
+                for layer in LAYERS
+                for start in (
+                    list(window_starts(frames[layer]["timestamp"], self.hop))
+                    if layer in frames
+                    else []
+                )
+            ] + [k[1] for layer in LAYERS for k in totals[layer]]
+            if buckets:
+                latest = max(pd.Timestamp(b) for b in buckets)
+                self._horizon = latest if previous is None else max(previous, latest)
+        else:
             self._horizon = horizon if previous is None else max(previous, horizon)
         findings.sort(key=lambda f: (f["window_start"], f["source_id"]))
         if findings:
@@ -444,7 +592,9 @@ class DetectionService:
         return self.bundles.get(layer)
 
     def _emit(self, findings):
-        if not findings:
+        """Store findings with the checkpoint, then count and log them."""
+        checkpoint = self._checkpoint()
+        if not findings and checkpoint == self._saved_checkpoint:
             return findings
         detected_at = self.clock().isoformat()
         for f in findings:
@@ -458,9 +608,12 @@ class DetectionService:
                 for layer, bundle in bundles.items()
                 if bundle is not None
             }
-        self.storage.insert_anomalies(
-            [{"layer": ",".join(f["layers"]), "details": f} for f in findings]
+        self.storage.save_cycle(
+            [{"layer": ",".join(f["layers"]), "details": f} for f in findings],
+            checkpoint,
+            CHECKPOINT_SCOPE,
         )
+        self._saved_checkpoint = checkpoint
         for f in findings:
             metrics.FINDINGS.inc(severity=f["severity"], correlated=str(f["correlated"]).lower())
             log = logger.warning if f["correlated"] else logger.info
@@ -479,8 +632,12 @@ class DetectionService:
         """
         if not self.load_models():
             return [], False
+        if not self._restored:
+            self._restore()
         more = self._score_new_records()
-        return self._emit(self._closed_findings(flush=False)), more
+        findings = self._carried + self._closed_findings(flush=False)
+        self._carried = []
+        return self._emit(findings), more
 
     def run_until_caught_up(self, flush: bool = False) -> list[dict[str, Any]]:
         """
