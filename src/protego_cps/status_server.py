@@ -1,10 +1,12 @@
 """
-HTTP status endpoints for the detection service.
+HTTP status endpoints for the detection and ingestion services.
 
-- /healthz: liveness. 200 while the detection loop has completed a cycle
-  recently, 503 otherwise.
-- /readyz: readiness. 200 when live, every layer has a verified model and
-  (when ingesting) every consumer is running; the JSON body lists each check.
+- /healthz: liveness. For the detection service, 200 while the detection
+  loop has completed a cycle recently, 503 otherwise. An ingestion-only
+  service is live while it serves; it exits when a consumer fails.
+- /readyz: readiness. 200 when live, every layer has a verified model
+  (detection only) and every consumer it runs is up; the JSON body lists
+  each check.
 - /metrics: Prometheus text format.
 
 The listener has no authentication and serves no record content. It binds
@@ -24,9 +26,18 @@ logger = logging.getLogger(__name__)
 
 
 class ServiceStatus:
-    def __init__(self, interval_seconds, ingest, clock=time.time):
+    """
+    :param interval_seconds: Detection interval, used for liveness.
+    :param ingest: Whether this process runs Kafka consumers.
+    :param detect: Whether this process runs the detection loop.
+    :param layers: The layers whose consumers this process runs.
+    """
+
+    def __init__(self, interval_seconds, ingest, clock=time.time, detect=True, layers=LAYERS):
         self.interval = interval_seconds
         self.ingest = ingest
+        self.detect = detect
+        self.layers = tuple(layers)
         self.clock = clock
         self.started = clock()
 
@@ -35,14 +46,19 @@ class ServiceStatus:
         return max(3 * self.interval, 60.0)
 
     def live(self):
+        if not self.detect:
+            return True
         last = metrics.LAST_CYCLE.value() or self.started
         return self.clock() - last <= self._stale_after()
 
     def checks(self):
-        checks = {"detection_loop": self.live()}
-        for layer in LAYERS:
-            checks[f"model_{layer}"] = metrics.MODEL_LOADED.value(layer=layer) == 1
-            if self.ingest:
+        checks = {}
+        if self.detect:
+            checks["detection_loop"] = self.live()
+            for layer in LAYERS:
+                checks[f"model_{layer}"] = metrics.MODEL_LOADED.value(layer=layer) == 1
+        if self.ingest:
+            for layer in self.layers:
                 checks[f"consumer_{layer}"] = metrics.CONSUMER_UP.value(layer=layer) == 1
         return checks
 

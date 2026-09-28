@@ -1,5 +1,5 @@
 """
-protego-cps command line: detect, train, migrate, prune, demo and evaluate.
+protego-cps command line: detect, ingest, train, migrate, prune, demo and evaluate.
 """
 
 import argparse
@@ -171,49 +171,66 @@ async def detect_forever(storage, ingest=True, service=None, publisher=None):
         group.create_task(detection_loop())
 
 
-async def _run_detect(ingest):
+async def _serve(name, status, run):
+    """
+    Run a long-lived service until SIGINT or SIGTERM, or until one of its tasks fails.
+    :param name: Service name for log messages, for example "Detection service".
+    :param status: ServiceStatus served on the status endpoints (if STATUS_PORT is set).
+    :param run: Coroutine function taking the prepared storage backend.
+    :return: EXIT_OK when stopped, EXIT_FAILURE when a task fails or startup fails.
+    """
     task = asyncio.current_task()
     if task is None:
-        raise RuntimeError("_run_detect must run inside a task")
+        raise RuntimeError("_serve must run inside a task")
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, task.cancel)
         except NotImplementedError:
             # Windows event loops have no signal handlers; Ctrl+C raises
-            # KeyboardInterrupt instead, handled in cmd_detect.
+            # KeyboardInterrupt instead, handled by the command functions.
             break
-    logger.info("Starting detection service (ingest=%s)", ingest)
     server = None
-    publisher = None
     try:
         if STATUS["port"]:
-            status = ServiceStatus(SERVICE["detect_interval_seconds"], ingest)
             server = start_status_server(status, STATUS["bind"], STATUS["port"])
         storage = await asyncio.to_thread(_prepare_storage)
-        if ALERTS["topic"]:
-            publisher = AlertPublisher(ALERTS["topic"], ALERTS["min_severity"])
-            await publisher.start()
-        await detect_forever(storage, ingest=ingest, publisher=publisher)
+        await run(storage)
     except asyncio.CancelledError:
-        logger.info("Detection service stopped")
+        logger.info("%s stopped", name)
         return EXIT_OK
     except ExceptionGroup as group:
         # A failed consumer or detection cycle stops the service so that the
         # supervisor (for example the container runtime) restarts it.
         for error in group.exceptions:
-            logger.error("Detection service failed: %s: %s", type(error).__name__, error)
+            logger.error("%s failed: %s: %s", name, type(error).__name__, error)
         return EXIT_FAILURE
     except OSError as e:
-        logger.error("Detection service could not start: %s", e)
+        logger.error("%s could not start: %s", name, e)
         return EXIT_FAILURE
     finally:
-        if publisher is not None:
-            await publisher.stop()
         if server is not None:
             server.shutdown()
             server.server_close()
     return EXIT_OK
+
+
+async def _run_detect(ingest):
+    logger.info("Starting detection service (ingest=%s)", ingest)
+    status = ServiceStatus(SERVICE["detect_interval_seconds"], ingest)
+
+    async def run(storage):
+        publisher = None
+        try:
+            if ALERTS["topic"]:
+                publisher = AlertPublisher(ALERTS["topic"], ALERTS["min_severity"])
+                await publisher.start()
+            await detect_forever(storage, ingest=ingest, publisher=publisher)
+        finally:
+            if publisher is not None:
+                await publisher.stop()
+
+    return await _serve("Detection service", status, run)
 
 
 def cmd_detect(args):
@@ -221,6 +238,38 @@ def cmd_detect(args):
         return asyncio.run(_run_detect(ingest=not args.no_ingest))
     except KeyboardInterrupt:
         logger.info("Detection service stopped")
+        return EXIT_OK
+
+
+# ingest
+
+
+async def ingest_forever(storage, layers=LAYERS):
+    """Run one Kafka consumer per layer until cancelled or a consumer fails."""
+    async with asyncio.TaskGroup() as group:
+        for layer in layers:
+            group.create_task(consume_layer(layer, storage=storage))
+
+
+async def _run_ingest(layers):
+    logger.info("Starting ingestion service (%s)", ", ".join(layers))
+    status = ServiceStatus(
+        SERVICE["detect_interval_seconds"], ingest=True, detect=False, layers=layers
+    )
+
+    async def run(storage):
+        await ingest_forever(storage, layers)
+
+    return await _serve("Ingestion service", status, run)
+
+
+def cmd_ingest(args):
+    # Keep the order of first mention and drop repeats.
+    layers = tuple(dict.fromkeys(args.layer)) if args.layer else LAYERS
+    try:
+        return asyncio.run(_run_ingest(layers))
+    except KeyboardInterrupt:
+        logger.info("Ingestion service stopped")
         return EXIT_OK
 
 
@@ -323,6 +372,7 @@ def cmd_evaluate(args):
 
 COMMANDS = {
     "detect": cmd_detect,
+    "ingest": cmd_ingest,
     "train": cmd_train,
     "migrate": cmd_migrate,
     "prune": cmd_prune,
@@ -358,7 +408,16 @@ def parse_args(argv=None):
     detect.add_argument(
         "--no-ingest",
         action="store_true",
-        help="only detect on stored records; another process consumes Kafka",
+        help="only detect on stored records; run `protego-cps ingest` to consume Kafka",
+    )
+    ingest = commands.add_parser(
+        "ingest", help="consume Kafka and store records until stopped, without detection"
+    )
+    ingest.add_argument(
+        "--layer",
+        action="append",
+        choices=LAYERS,
+        help="consume only this layer's topic; repeat for several (default: all layers)",
     )
     commands.add_parser("train", help="train all layer models on recent stored records")
     commands.add_parser("migrate", help="apply pending database schema migrations")

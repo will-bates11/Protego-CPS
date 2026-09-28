@@ -101,13 +101,14 @@ Installing the package provides these commands:
 
 | Command | Purpose |
 |---------|---------|
-| `protego-cps detect` | Ingest from Kafka and detect continuously until stopped |
+| `protego-cps detect` | Ingest from Kafka and detect continuously until stopped; `--no-ingest` detects only |
+| `protego-cps ingest` | Ingest from Kafka without detecting, for running ingestion separately; `--layer` selects layers |
 | `protego-cps train` | Train all layer models on recently stored records |
 | `protego-cps migrate` | Apply pending database schema migrations |
 | `protego-cps prune --days N` | Delete records and findings older than N days |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
 | `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report |
-| `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection service's readiness |
+| `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
 
@@ -188,7 +189,6 @@ Implemented: everything described above and in [DEPLOYMENT.md](DEPLOYMENT.md), c
 
 Experimental:
 
-- Running ingestion in separate processes from detection (`protego-cps detect --no-ingest`); see "Availability and Scaling" in [DEPLOYMENT.md](DEPLOYMENT.md) and #33.
 - The Windows batch and PowerShell scripts in `scripts/`. `setup_kafka.ps1` has been exercised with PowerShell 7 on Linux; the `.bat` files have not been run on Windows by the maintainers.
 
 Known limitations:
@@ -198,15 +198,15 @@ Known limitations:
 - **Tumbling windows**: an attack that straddles a window boundary can be split across two windows and reported as two weaker findings.
 - **Window size matters**: the rule that lets one very strong anomaly make a layer count raises the correlated false alarm rate as windows grow. With the default settings it stays below 1% at about 60 records per layer per window and reaches about 8% at 300. The service logs a warning when windows hold more than 120 records; shorten `CORRELATION_WINDOW_SECONDS` in that case.
 - **Isolation Forest scores saturate** for extreme values, so the lowest score in a finding indicates that a record was anomalous, not by how much.
-- **Single detection instance**: running two `protego-cps detect` instances against one database duplicates every finding and alert.
+- **Single detection instance**: running two `protego-cps detect` instances against one database duplicates every finding and alert. Ingestion scales separately with `protego-cps ingest`.
 - **Training assumes normal data**: training on a period that contains an attack teaches the model that the attack is normal.
 - **Evaluation is synthetic**: `protego-cps evaluate` measures detection on generated scenarios; results on real plant data will differ.
 
 ## Planned
 
-- Per-source models (#32) and a supported separate ingestion command (#33)
-- Sliding or session windows for correlation
-- Configurable feature sets per layer
+- Per-source models (#32)
+- Sliding or session windows for correlation (#34)
+- Configurable features per layer, including history-based features (#35)
 
 ## Contributing and Security
 

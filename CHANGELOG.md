@@ -8,7 +8,8 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 
 ### Added
 
-- Installable `protego_cps` package with the `protego-cps` command (`detect`, `train`, `migrate`, `prune`, `demo`, `evaluate`) and the `protego-cps-health`, `protego-cps-validate` and `protego-cps-generate` commands.
+- Installable `protego_cps` package with the `protego-cps` command (`detect`, `ingest`, `train`, `migrate`, `prune`, `demo`, `evaluate`) and the `protego-cps-health`, `protego-cps-validate` and `protego-cps-generate` commands.
+- `protego-cps ingest` for running ingestion in separate processes from detection (`protego-cps detect --no-ingest`), with its own status endpoints.
 - Detection service that ingests from Kafka, scores new records with the current models and reloads models when they are retrained, without scoring the records a model was trained on.
 - Per-layer scikit-learn pipelines (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) with thresholds calibrated on held-out data, saved as signed model bundles.
 - Cross-layer correlation per source in tumbling windows, using the number of anomalies each layer's false positive rate explains; findings graded low, medium or high.
