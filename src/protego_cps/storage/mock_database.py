@@ -16,6 +16,7 @@ from typing import Any
 
 import pandas as pd
 
+from protego_cps import incidents
 from protego_cps.findings import StoredFinding
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, check_layer
 from protego_cps.storage import KAFKA_COLUMNS, MergeFunction
@@ -43,6 +44,8 @@ class MockStorage:
         self.checkpoints: dict[str, dict[str, Any]] = {}
         # finding_id -> stored anomaly entry.
         self._findings: dict[str, dict[str, Any]] = {}
+        # incident_id -> incident (see protego_cps.incidents).
+        self.incidents: dict[str, dict[str, Any]] = {}
         # (finding_id, exporter) -> {"revision", "status"}
         self.deliveries: dict[tuple[str, str], dict[str, Any]] = {}
         # Kafka coordinates of the stored records, per layer.
@@ -183,6 +186,8 @@ class MockStorage:
             evicted = self.anomalies[0]["anomaly_details"].get("finding_id")
             self._findings.pop(evicted, None)
             self.deliveries = {k: v for k, v in self.deliveries.items() if k[0] != evicted}
+            self.anomalies.popleft()
+            self._drop_orphan_incidents()
         now = _utcnow()
         entry = {
             "id": next(self._anomaly_ids),
@@ -195,6 +200,7 @@ class MockStorage:
                 else None
             ),
             "alert_at": now,
+            "incident_id": details.get("incident_id"),
         }
         self.anomalies.append(entry)
         if details.get("finding_id"):
@@ -206,34 +212,70 @@ class MockStorage:
         checkpoint: Mapping[str, Any],
         scope: str = "default",
         merge: MergeFunction | None = None,
+        incident_gap_seconds: float | None = None,
     ) -> list[StoredFinding]:
         """Store findings and the detection checkpoint together (see PostgresStorage)."""
         # Round-trip through JSON, as the database does, so callers cannot keep
         # references into stored state and non-serializable values fail here too.
         saved = json.loads(json.dumps(dict(checkpoint)))
         items = [(a["layer"], json.loads(json.dumps(a["details"]))) for a in anomalies]
+        gap = (
+            pd.Timedelta(seconds=incident_gap_seconds) if incident_gap_seconds is not None else None
+        )
         outcomes = []
         with self._lock:
             for layer, details in items:
-                entry = self._findings.get(details.get("finding_id") or "")
-                if entry is None:
-                    self._append_anomaly(layer, details)
-                    outcomes.append(StoredFinding("new", details))
-                    continue
-                stored = entry["anomaly_details"]
-                merged = merge(stored, details) if merge is not None else None
-                if merged is None:
-                    outcomes.append(StoredFinding("unchanged", stored))
-                    continue
-                entry["anomaly_layer"] = ",".join(merged["layers"])
-                entry["anomaly_details"] = merged
-                alert_revision = merged.get("alert_revision", merged["revision"])
-                if alert_revision != entry["alert_revision"]:
-                    entry["alert_at"] = _utcnow()
-                entry["alert_revision"] = alert_revision
-                outcomes.append(StoredFinding("revised", merged, previous=stored))
+                outcomes.append(self._store_finding(layer, details, merge, gap))
             self.checkpoints[scope] = saved
         return outcomes
+
+    def _store_finding(self, layer, details, merge, gap):
+        entry = self._findings.get(details.get("finding_id") or "")
+        if entry is None:
+            if gap is None or not details.get("finding_id"):
+                self._append_anomaly(layer, details)
+                return StoredFinding("new", details)
+            source = [
+                i for i in self.incidents.values() if i["source_id"] == incidents.source_of(details)
+            ]
+            grouping = incidents.group_new(details, incidents.choose(source, details, gap))
+            incidents.label(details, grouping, None)
+            self._append_anomaly(layer, details)
+            self.incidents[grouping.incident["incident_id"]] = grouping.incident
+            return StoredFinding("new", details, incident="opened" if grouping.opened else "joined")
+        stored = entry["anomaly_details"]
+        merged = merge(stored, details) if merge is not None else None
+        if merged is None:
+            return StoredFinding("unchanged", stored)
+        incident = self.incidents.get(stored.get("incident_id") or "") if gap is not None else None
+        if incident is not None:
+            grouping = incidents.group_revision(merged, incident)
+            incidents.label(merged, grouping, stored)
+            self.incidents[incident["incident_id"]] = grouping.incident
+        entry["anomaly_layer"] = ",".join(merged["layers"])
+        entry["anomaly_details"] = merged
+        alert_revision = merged.get("alert_revision", merged["revision"])
+        if alert_revision != entry["alert_revision"]:
+            entry["alert_at"] = _utcnow()
+        entry["alert_revision"] = alert_revision
+        return StoredFinding("revised", merged, previous=stored)
+
+    def _drop_orphan_incidents(self):
+        """Incidents go with the last of their findings."""
+        referenced = {a.get("incident_id") for a in self.anomalies}
+        self.incidents = {k: v for k, v in self.incidents.items() if k in referenced}
+
+    def list_incidents(self, source_id: str | None = None) -> list[dict[str, Any]]:
+        """Stored incidents, optionally of one source, by first window."""
+        with self._lock:
+            chosen = [
+                dict(i)
+                for i in self.incidents.values()
+                if source_id is None or i["source_id"] == source_id
+            ]
+        return sorted(
+            chosen, key=lambda i: (pd.Timestamp(i["first_window_start"]), i["incident_id"])
+        )
 
     # Alert outbox (see PostgresStorage)
 
@@ -335,6 +377,7 @@ class MockStorage:
             }
             # Deliveries of deleted findings go with them (ON DELETE CASCADE).
             self.deliveries = {k: v for k, v in self.deliveries.items() if k[0] in self._findings}
+            self._drop_orphan_incidents()
         return deleted
 
     def migrate(self) -> list[str]:
@@ -351,6 +394,7 @@ class MockStorage:
             for rows in self._rows.values():
                 rows.clear()
             self.anomalies.clear()
+            self.incidents.clear()
 
     def close(self) -> None:
         pass

@@ -169,6 +169,11 @@ FINDING_REVISIONS = counter(
     "Stored findings revised by later evidence; escalated when severity rose.",
     ["escalated"],
 )
+INCIDENTS = counter(
+    "protego_incidents_total",
+    "Findings grouped into incidents: opened a new incident, or joined an open one.",
+    ["event"],
+)
 DETECTION_BACKLOG = gauge(
     "protego_detection_backlog",
     "1 while detection is catching up on stored records of a layer.",

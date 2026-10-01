@@ -292,6 +292,7 @@ def _service(storage, trusted_keys, model_dir=None):
         backlog_max_seconds=SERVICE["detect_backlog_max_seconds"],
         device_classes=DEVICE_CLASSES,
         features=FEATURES,
+        incident_gap_windows=ALERTS["incident_gap_windows"],
     )
 
 

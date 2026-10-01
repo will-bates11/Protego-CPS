@@ -16,7 +16,10 @@ row per id and merges new evidence into it:
   nothing.
 - alert_revision is the latest revision worth alerting on: the first one, or
   a later one that raised severity or made the finding correlated. Exporters
-  deliver a finding when their last delivered revision is below it.
+  deliver a finding when their last delivered revision is below it. When
+  findings are grouped into incidents, storage replaces this with the
+  incident's rule (see protego_cps.incidents), and a finding that is not
+  alerted on has none.
 
 The id deliberately leaves out the layers and the model versions: a late
 anomaly in another layer, or a retrained model, revises the incident
@@ -107,7 +110,10 @@ def merge_findings(
     if escalated(existing, merged):
         merged["alert_revision"] = merged["revision"]
     else:
-        merged["alert_revision"] = int(existing.get("alert_revision", existing.get("revision", 1)))
+        # None when the finding joined an incident without an alert (see
+        # protego_cps.incidents) and grouping has since been turned off.
+        previous = existing.get("alert_revision", existing.get("revision", 1))
+        merged["alert_revision"] = None if previous is None else int(previous)
     return merged
 
 
@@ -126,8 +132,21 @@ class StoredFinding:
         "unchanged" (the stored finding already held this evidence).
     :ivar finding: The finding as stored.
     :ivar previous: The stored finding before a revision.
+    :ivar incident: For a new finding grouped into incidents, "opened" when it
+        opened one and "joined" when it joined one (see protego_cps.incidents).
     """
 
     status: str
     finding: dict[str, Any]
     previous: dict[str, Any] | None = None
+    incident: str | None = None
+
+    @property
+    def alerted(self) -> bool:
+        """Whether this revision of the finding is to be alerted on."""
+        alert_revision = self.finding.get("alert_revision")
+        return (
+            self.status != "unchanged"
+            and alert_revision is not None
+            and int(alert_revision) == int(self.finding.get("revision", 1))
+        )

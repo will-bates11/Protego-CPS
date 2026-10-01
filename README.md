@@ -16,7 +16,7 @@ Protego CPS detects anomalies across the layers of a cyber-physical system (sens
 1. **Ingestion**: one Kafka consumer per layer validates each message and stores records in batches (PostgreSQL, or memory with `DB_MOCK=true`).
 2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) on recent records and saves it as a signed model.
 3. **Detection** (`protego-cps detect`): continuously scores newly stored records with the current models.
-4. **Correlation**: groups each source's anomalies into time windows (fixed by default, or sliding). A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`, and optionally published as alerts.
+4. **Correlation**: groups each source's anomalies into time windows (fixed by default, or sliding). A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`. A source's findings close together in time form one incident, which is alerted on when it opens and when it escalates, rather than once per window; alerts are optionally published to Kafka.
 5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios, and on public CPS datasets (HAI, BATADAL, SWaT, WADI).
 
 ## Quick Start
