@@ -230,8 +230,29 @@ def test_batadal_loader(tmp_path):
     assert dataset.interval_seconds == 3600 and dataset.window_seconds == 12 * 3600
     assert int(dataset.test["attack"].sum()) == 8
     assert dataset.train["timestamp"].iloc[1] == pd.Timestamp("2014-01-06 01:00")
-    with pytest.raises(DatasetError, match="not available yet"):
-        batadal.load(str(tmp_path), fetch=True)
+    assert set(dataset.files) == {batadal.TRAIN_FILE, batadal.TEST_FILE}
+
+
+def test_batadal_reads_the_organisers_copies_with_pinned_checksums(tmp_path, monkeypatch):
+    directory = tmp_path / "batadal"
+    directory.mkdir()
+    times = pd.date_range("2014-01-06", periods=30, freq="h").strftime("%d/%m/%y %H")
+    frame = pd.DataFrame({"DATETIME": times, "L_T1": np.linspace(1, 2, 30), "ATT_FLAG": 0})
+    frame.to_csv(directory / "dataset03.csv", index=False)
+    frame.assign(ATT_FLAG=[0] * 25 + [1] * 5).to_csv(directory / "dataset04.csv", index=False)
+    pinned = {
+        name: (_sha(directory / name), (directory / name).stat().st_size)
+        for name in ("dataset03.csv", "dataset04.csv")
+    }
+    monkeypatch.setattr(batadal, "MIRROR_FILES", pinned)
+    dataset = batadal.load(str(tmp_path))
+    assert int(dataset.test["attack"].sum()) == 5
+    assert dataset.files == {name: sha for name, (sha, _) in pinned.items()}
+    (directory / "dataset04.csv").write_text("DATETIME,L_T1,ATT_FLAG\n")
+    with pytest.raises(DatasetError, match="SHA-256"):
+        batadal.load(str(tmp_path))
+    with pytest.raises(DatasetError, match="Pass --download"):
+        batadal.load(str(tmp_path / "missing"))
 
 
 def test_swat_loader(tmp_path):
@@ -365,5 +386,5 @@ def test_evaluate_command_on_a_dataset(hai_fixture, capsys):
 @pytest.mark.usefixtures("restore_root_logging")
 def test_evaluate_command_reports_dataset_problems(tmp_path, capsys):
     assert main.main(["evaluate", "--dataset", "batadal", "--path", str(tmp_path)]) == 2
-    assert "batadal.net" in capsys.readouterr().err
+    assert "Pass --download" in capsys.readouterr().err
     assert main.main(["evaluate", "--dataset", "hai", "--history"]) == 2

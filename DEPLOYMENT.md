@@ -530,7 +530,7 @@ These datasets hold process readings only, so everything runs on the sensor laye
 | Dataset | Access | Command |
 |---------|--------|---------|
 | HAI 21.03, 22.04 ([icsdataset/hai](https://github.com/icsdataset/hai), CC BY-SA 4.0) | Downloaded by the command; every file's SHA-256 is pinned in `protego_cps/datasets/hai.py` and checked on every run | `protego-cps evaluate --dataset hai --version 21.03 --download` |
-| BATADAL ([batadal.net](https://www.batadal.net/data.html)) | Copy `BATADAL_dataset03.csv` (training) and `BATADAL_dataset04.csv` (test, seven labelled attacks) into `datasets/batadal/`. Downloading is not available yet: no checksums are pinned | `protego-cps evaluate --dataset batadal` |
+| BATADAL ([batadal.net](https://www.batadal.net/data.html)) | Downloaded by the command from the copies published by one of the competition's organisers with the AEED code ([rtaormina/aeed](https://github.com/rtaormina/aeed), `data/dataset03.csv` for training, `dataset04.csv` for testing with seven labelled attacks), with pinned SHA-256 values. Files copied from batadal.net under their own names (`BATADAL_dataset03.csv`, `BATADAL_dataset04.csv`) are used instead when present | `protego-cps evaluate --dataset batadal --download` |
 | SWaT A1 (2015), WADI A2 (2019) | On request from iTrust, SUTD, under terms that forbid redistribution; place the CSV files in `datasets/swat/` or `datasets/wadi/` (file names in the loaders). Do not publish results without iTrust's permission; the command prints this reminder | `protego-cps evaluate --dataset swat` |
 
 Files go to `datasets/` under the working directory (`--path` to change it); the directory is ignored by git and nothing from a dataset is ever committed. `--train-max-records` sets the training records per model (default `TRAIN_MAX_RECORDS`, spread evenly over the training split), and `--window-seconds` the window (default 60 for HAI, SWaT and WADI, which record once a second, and 12 hours for BATADAL, which records hourly). A run on HAI took about three minutes and at most 4.6 GB of memory on a four-core machine.
@@ -546,13 +546,19 @@ Results at the default settings (`DETECTOR_CONTAMINATION` 0.01, 200 trees, 200,0
 | | history | 68 | 17% (10) | 8% | 109 s | 20 | 0.27 / 0.07 / 0.6% |
 | | per_stage | 34, 16, 7, 11 | 67% (39) | 52% | 57 s | 214 | 0.16 / 0.25 / 4.3% |
 
+| BATADAL (hourly, 12-hour windows) | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarms in 174 test days | Record precision / recall / FPR |
+|-----|---------------|------|------------------|-----------|--------------------------|----------------------|---------------------------------|
+| 7 attacks | per_record | 36 | 29% (2) | 15% | 47 h | 6 | 0.28 / 0.03 / 1.2% |
+| | history | 36 | 86% (6) | 18% | 33 h | 7 | 0.75 / 0.28 / 1.3% |
+| | per_stage | 12, 15, 7, 2 | 100% (7) | 49% | 17 h | 29 | 0.56 / 0.45 / 4.8% |
+
 What this shows:
 
 - On real data the defaults raise tens of false alarms a day, far more than an operator can triage, and the per-reading false positive rate in the test period is above the 1% that calibration targets. Treat the current release as a research baseline, not a deployable detector for such plants. #54 tracks the work, with these numbers as the baseline.
 - History features help clearly on HAI 21.03 (74% of attacks against 15% by chance, with fewer false alarms).
 - HAI 22.04's attacks are built to keep every value plausible. Per-reading features detect none of them, and history features barely beat chance.
 - Per-stage models detect more attacks, but mostly because they raise many more alarms: their detection rates are close to the chance baseline.
-- BATADAL results are not recorded yet: its site could not be reached from the environment where the harness was built.
+- On BATADAL, a slower process with hourly readings, history features detect six of the seven attacks with seven false alarms in 174 days. That is about 2% of the attack-free 12-hour windows, so false alarms per day are not comparable with HAI's one-minute windows. Detection takes more than a day, because each window spans 12 hours and attacks build up over days.
 
 ## Model integrity
 
