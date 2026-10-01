@@ -29,7 +29,7 @@ from protego_cps.model_signing import (
     TrustedKeys,
     verify_manifest,
 )
-from protego_cps.processing.detectors import MaxDeviation
+from protego_cps.processing.detectors import MaxDeviation, RelationResiduals
 from protego_cps.processing.features import derive_features, fit_layer
 
 logger = logging.getLogger(__name__)
@@ -364,13 +364,19 @@ def _check_pipeline(path, pipeline, metadata):
         steps: dict[str, Any] = dict(pipeline.named_steps) if isinstance(pipeline, Pipeline) else {}
         features: Any = steps.get("features")
         detector = detectors.get(str((metadata.get("detection") or {}).get("detector")))
+        relations = (metadata.get("features") or {}).get("relations")
+        expected = ["features", "impute", "scale", "detector"]
+        if relations == "linear":
+            expected[2:2] = ["relations"]
+        first = steps["relations"] if relations == "linear" else steps["scale"]
         consistent = (
-            list(steps) == ["features", "impute", "scale", "detector"]
+            list(steps) == expected
+            and (relations is None or type(steps["relations"]) is RelationResiduals)
             and features.func is derive_features
             and features.kw_args == {"layer": metadata["layer"], "spec": metadata["features"]}
             and detector is not None
             and type(steps["detector"]) is detector
-            and steps["scale"].n_features_in_ == len(metadata["feature_names"])
+            and first.n_features_in_ == len(metadata["feature_names"])
         )
     except (AttributeError, KeyError, TypeError):
         consistent = False

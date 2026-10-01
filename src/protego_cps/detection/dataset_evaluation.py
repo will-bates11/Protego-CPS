@@ -8,7 +8,7 @@ only, so everything runs on the sensor layer and correlation looks for
 significant single-layer windows (min_layers 1). Cross-layer correlation, which
 the synthetic benchmark measures, is not exercised; the report says so.
 
-Three configurations are compared:
+Four configurations are compared:
 
 - per_record: one model over every tag that varies in training, features of
   each reading on its own;
@@ -17,7 +17,11 @@ Three configurations are compared:
 - per_stage: one model per process stage, each over that stage's tags, with
   history features. Stages have different tags, and device classes share their
   layer's fields, so stages are separate feature definitions, as separate
-  deployments would be, rather than device classes.
+  deployments would be, rather than device classes;
+- relations: one model per stage over that stage's tags, each tag replaced
+  by how far it is from what the stage's other tags imply ("relations":
+  "linear"), so attacks that keep values plausible but break how the tags
+  relate are seen.
 
 Metrics are reported per reading (a reading is flagged when any model flagged
 it) and per attack: the share of attacks with a finding while they ran or
@@ -43,7 +47,7 @@ from protego_cps.processing.features import add_history, fit_layer, score_record
 logger = logging.getLogger(__name__)
 
 LAYER = "sensor"
-CONFIGURATIONS = ("per_record", "history", "per_stage")
+CONFIGURATIONS = ("per_record", "history", "per_stage", "relations")
 SINGLE_LAYER_NOTE = (
     "This dataset holds process readings only. All models run on the sensor layer and "
     "findings need one significant layer (min_layers 1); cross-layer correlation is not "
@@ -56,7 +60,9 @@ def varying(train: pd.DataFrame, columns: list[str]) -> list[str]:
     return [c for c in columns if train[c].nunique(dropna=True) > 1]
 
 
-def _definition(fields: list[str], history_records: int | None) -> LayerFeatures:
+def _definition(
+    fields: list[str], history_records: int | None, relations: bool = False
+) -> LayerFeatures:
     """A sensor-layer feature definition, validated as a FEATURES_FILE would be."""
     spec: dict[str, Any] = {"fields": fields}
     if history_records:
@@ -64,6 +70,8 @@ def _definition(fields: list[str], history_records: int | None) -> LayerFeatures
             {"type": "rolling_mean", "records": history_records},
             {"type": "rolling_std", "records": history_records},
         ]
+    if relations:
+        spec["relations"] = "linear"
     return parse_features(json.dumps({LAYER: spec}))[LAYER]
 
 
@@ -76,12 +84,15 @@ def model_definitions(
         return {"plant": _definition(varying(dataset.train, tags), None)}
     if configuration == "history":
         return {"plant": _definition(varying(dataset.train, tags), history_records)}
-    if configuration == "per_stage":
+    if configuration in ("per_stage", "relations"):
         definitions = {}
         for stage, columns in sorted(dataset.stages.items()):
             fields = varying(dataset.train, columns)
             if fields:
-                definitions[stage] = _definition(fields, history_records)
+                if configuration == "relations":
+                    definitions[stage] = _definition(fields, None, relations=True)
+                else:
+                    definitions[stage] = _definition(fields, history_records)
         return definitions
     raise ValueError(f"Unknown configuration {configuration!r}")
 
