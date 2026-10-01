@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import io
 import json
 import logging
 import os
@@ -9,31 +8,42 @@ import tempfile
 from datetime import UTC, datetime
 from typing import Any
 
-import joblib
 import pandas as pd
 import sklearn
+from sklearn.ensemble import IsolationForest
+from sklearn.pipeline import Pipeline
+from sklearn.svm import OneClassSVM
 
 from protego_cps.device_classes import CLASS_NAME
 from protego_cps.feature_config import DEFAULTS, LayerFeatures
 from protego_cps.layers import LAYERS, check_layer
+from protego_cps.model_format import (
+    decode_floats,
+    dump_pipeline,
+    encode_floats,
+    load_pipeline,
+)
 from protego_cps.model_signing import (
     ModelIntegrityError,
     Signer,
     TrustedKeys,
     verify_manifest,
 )
-from protego_cps.processing.features import build_pipeline, calibrate
+from protego_cps.processing.features import build_pipeline, calibrate, derive_features
 
 logger = logging.getLogger(__name__)
 
-# Models are serialized with pickle (via joblib), and loading a pickle runs
-# code embedded in it. Every model file is therefore paired with a manifest
-# signed with the trainer's Ed25519 private key, holding the SHA-256 of the
-# model file and the bundle's metadata. The detection service holds only the
-# public keys: it checks the signature, the hash and the metadata, and only
-# then unpickles the bytes it verified. Anyone who can write the model
-# directory, including a compromised detection service, but does not hold the
-# private key cannot get code executed or swap in a model that never flags
+# A model is a fitted scikit-learn pipeline in skops format (see
+# protego_cps.model_format), which is loaded without pickle and only from an
+# exact list of types, so a model file cannot run code. It is paired with a
+# manifest signed with the trainer's Ed25519 private key, holding the SHA-256
+# of the model file and everything else about the model as JSON: layer, device
+# class, feature definition, calibration and training provenance. The
+# detection service holds only the public keys: it checks the signature, the
+# hash and the metadata before building the pipeline from the bytes it
+# verified, and then checks the pipeline against the metadata. Anyone who can
+# write the model directory, including a compromised detection service, but
+# does not hold the private key cannot swap in a model that never flags
 # anything.
 MANIFEST_SUFFIX = ".manifest.json"
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -72,20 +82,22 @@ def write_manifest(model_path: str, data: bytes, signer: Signer, metadata: dict[
 
 
 def save_model(
-    model: Any,
+    pipeline: Any,
     model_path: str,
     *,
     signer: Signer | None,
     metadata: dict[str, Any] | None = None,
 ) -> None:
     """
-    Serialize a model and write it with a signed manifest.
-    :param model: Fitted estimator or bundle.
+    Serialize a fitted pipeline in skops format and write it with a signed manifest.
+    :param pipeline: The fitted pipeline.
     :param model_path: Destination path for the model file.
     :param signer: The trainer's private key.
-    :param metadata: Signed with the manifest and checked before unpickling.
-    :raises ModelIntegrityError: Without a signer.
-    :raises ValueError: If the metadata holds floats or values JSON cannot hold.
+    :param metadata: Everything else about the model; signed with the manifest
+        and checked before the pipeline is built. Floats are encoded exactly.
+    :raises ModelIntegrityError: Without a signer, or if the pipeline holds types
+        outside the allowed list.
+    :raises ValueError: If the metadata holds values JSON cannot hold.
     """
     if signer is None:
         raise ModelIntegrityError(
@@ -95,13 +107,12 @@ def save_model(
     if directory:
         os.makedirs(directory, exist_ok=True)
 
-    buffer = io.BytesIO()
-    joblib.dump(model, buffer)
-    data = buffer.getvalue()
+    data = dump_pipeline(pipeline)
+    encoded = encode_floats(dict(metadata or {}))
     # Model first, manifest second: a reader that sees a new model with an old
     # manifest fails verification rather than loading an unverified file.
     _atomic_write(model_path, data)
-    write_manifest(model_path, data, signer, dict(metadata or {}))
+    write_manifest(model_path, data, signer, encoded)
     logger.info("Model saved to %s (key %s)", model_path, signer.key_id)
 
 
@@ -132,7 +143,7 @@ def read_manifest(model_path: str) -> Any:
 
 def verify_model_file(model_path: str, trusted_keys: TrustedKeys) -> tuple[bytes, dict[str, Any]]:
     """
-    Verify a model file against its manifest without unpickling it.
+    Verify a model file against its manifest without building anything from it.
     :return: The verified model bytes and the manifest.
     :raises FileNotFoundError: If the model file doesn't exist.
     :raises ModelIntegrityError: If the manifest is missing, unsigned by a trusted
@@ -175,21 +186,21 @@ def verify_model_file(model_path: str, trusted_keys: TrustedKeys) -> tuple[bytes
 
 def load_model(model_path: str, *, trusted_keys: TrustedKeys) -> Any:
     """
-    Load a model after verifying its manifest.
+    Load a pipeline after verifying its manifest.
     :raises FileNotFoundError: If the model file doesn't exist.
-    :raises ModelIntegrityError: See verify_model_file.
+    :raises ModelIntegrityError: See verify_model_file and model_format.load_pipeline.
     """
     data, _ = verify_model_file(model_path, trusted_keys)
     logger.info("Loading model from %s", model_path)
-    # Unpickle the bytes that were verified, not a second read of the file.
-    return joblib.load(io.BytesIO(data))
+    # Build from the bytes that were verified, not a second read of the file.
+    return load_pipeline(data)
 
 
 class ModelMismatchError(Exception):
     """
     A verified model does not match the current layer or feature definition.
-    :ivar reason: "metadata_mismatch" when found in the signed manifest, before
-        unpickling; "bundle_mismatch" when the unpickled bundle disagrees with it.
+    :ivar reason: "metadata_mismatch" when found in the signed manifest, before the
+        pipeline is built; "bundle_mismatch" when the built pipeline disagrees with it.
     """
 
     def __init__(self, message: str, reason: str = "metadata_mismatch"):
@@ -197,37 +208,40 @@ class ModelMismatchError(Exception):
         self.reason = reason
 
 
-# Format 2 added the calibration used by volume-aware correlation.
-BUNDLE_FORMAT = 2
-# Bundle fields signed in the manifest, so the detection service can check
-# them before unpickling. None of them may be a float.
-METADATA_FIELDS = (
-    "format",
-    "layer",
-    "device_class",
-    "feature_names",
-    "trained_at",
-    "train_rows",
-    "train_first_id",
-    "train_last_id",
-    "train_start",
-    "train_end",
-    "sklearn_version",
-)
+# Format 2 added the calibration used by volume-aware correlation; format 3
+# keeps only the pipeline in the model file (skops) and the rest in the manifest.
+BUNDLE_FORMAT = 3
+MODEL_SUFFIX = ".skops"
+# Model files of earlier versions: pickles, converted by `protego-cps models convert`.
+LEGACY_SUFFIX = ".pkl"
 
 
 def bundle_metadata(bundle: dict[str, Any]) -> dict[str, Any]:
-    return {key: bundle.get(key) for key in METADATA_FIELDS}
+    """Everything in a bundle but the pipeline: what the manifest signs."""
+    return {key: value for key, value in bundle.items() if key not in ("pipeline", "key_id")}
 
 
 def model_path(model_dir: str, layer: str, device_class: str | None = None) -> str:
     """Path of a layer's shared model, or of its model for one device class."""
     if device_class is None:
-        return os.path.join(model_dir, f"{layer}_model.pkl")
-    return os.path.join(model_dir, f"{layer}__{device_class}_model.pkl")
+        return os.path.join(model_dir, f"{layer}_model{MODEL_SUFFIX}")
+    return os.path.join(model_dir, f"{layer}__{device_class}_model{MODEL_SUFFIX}")
 
 
-_CLASS_MODEL_FILE = re.compile(rf"({'|'.join(LAYERS)})__({CLASS_NAME.pattern})_model\.pkl")
+_LAYER = "|".join(LAYERS)
+_CLASS_MODEL_FILE = re.compile(rf"({_LAYER})__({CLASS_NAME.pattern})_model\.skops")
+_LEGACY_MODEL_FILE = re.compile(rf"({_LAYER})(__{CLASS_NAME.pattern})?_model\.pkl")
+
+
+def legacy_model_files(model_dir: str) -> list[str]:
+    """Pickle model files left by earlier versions, which are never loaded."""
+    try:
+        names = os.listdir(model_dir)
+    except FileNotFoundError:
+        return []
+    return sorted(
+        os.path.join(model_dir, name) for name in names if _LEGACY_MODEL_FILE.fullmatch(name)
+    )
 
 
 def class_model_files(model_dir: str) -> dict[tuple[str, str], str]:
@@ -306,7 +320,7 @@ def train_layer(
         "train_end": _iso(records["timestamp"].max()) if "timestamp" in records else None,
         "sklearn_version": sklearn.__version__,
     }
-    save_model(bundle, model_path, signer=signer, metadata=bundle_metadata(bundle))
+    save_model(pipeline, model_path, signer=signer, metadata=bundle_metadata(bundle))
     return bundle
 
 
@@ -340,6 +354,32 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
         )
 
 
+def _check_pipeline(path, pipeline, metadata):
+    """The built pipeline must be the one the signed metadata describes."""
+    detectors: dict[str, Any] = {
+        "isolation_forest": IsolationForest,
+        "one_class_svm": OneClassSVM,
+    }
+    try:
+        steps: dict[str, Any] = dict(pipeline.named_steps) if isinstance(pipeline, Pipeline) else {}
+        features: Any = steps.get("features")
+        detector = detectors.get(str((metadata.get("detection") or {}).get("detector")))
+        consistent = (
+            list(steps) == ["features", "impute", "scale", "detector"]
+            and features.func is derive_features
+            and features.kw_args == {"layer": metadata["layer"], "spec": metadata["features"]}
+            and detector is not None
+            and type(steps["detector"]) is detector
+            and steps["scale"].n_features_in_ == len(metadata["feature_names"])
+        )
+    except (AttributeError, KeyError, TypeError):
+        consistent = False
+    if not consistent:
+        raise ModelMismatchError(
+            f"{path} does not match its signed metadata; refusing to use it", "bundle_mismatch"
+        )
+
+
 def load_layer_model(
     layer: str,
     model_path: str,
@@ -349,31 +389,31 @@ def load_layer_model(
     features: LayerFeatures | None = None,
 ) -> dict[str, Any]:
     """
-    Verify, check and load a layer's bundle.
+    Verify, check and load a layer's model.
 
     The layer, device class, format and features are checked in the signed
-    manifest before the model is unpickled, and the unpickled bundle must
-    match the signed metadata.
-    :param device_class: The class the bundle must be for, or None for a shared model.
-    :param features: The feature definition the bundle must have been trained with;
+    manifest before the pipeline is built, and the built pipeline must match
+    the signed metadata.
+    :param device_class: The class the model must be for, or None for a shared model.
+    :param features: The feature definition the model must have been trained with;
         the built-in one when None.
-    :return: The bundle, with "key_id" set to the key that signed it.
+    :return: The bundle: the signed metadata, "pipeline", and "key_id" set to the
+        key that signed it.
     :raises ModelIntegrityError: If verification fails (see verify_model_file).
-    :raises ModelMismatchError: If the bundle is for another layer, device class,
+    :raises ModelMismatchError: If the model is for another layer, device class,
         format or feature set.
     """
     check_layer(layer)
     data, manifest = verify_model_file(model_path, trusted_keys)
-    metadata = manifest.get("bundle")
+    try:
+        metadata = decode_floats(manifest.get("bundle"))
+    except ValueError as e:
+        raise ModelMismatchError(f"{model_path} has malformed signed metadata: {e}") from None
     if not isinstance(metadata, dict):
         raise ModelMismatchError(f"{model_path} has no signed bundle metadata; retrain")
     expected = list((features or DEFAULTS[layer]).feature_names(layer))
     _check_bundle(model_path, metadata, layer, device_class, expected, "metadata_mismatch")
     logger.info("Loading model from %s", model_path)
-    bundle = joblib.load(io.BytesIO(data))
-    if not isinstance(bundle, dict) or bundle_metadata(bundle) != bundle_metadata(metadata):
-        raise ModelMismatchError(
-            f"{model_path} does not match its signed metadata; refusing to use it",
-            "bundle_mismatch",
-        )
-    return {**bundle, "key_id": manifest["key_id"]}
+    pipeline = load_pipeline(data)
+    _check_pipeline(model_path, pipeline, metadata)
+    return {**metadata, "pipeline": pipeline, "key_id": manifest["key_id"]}

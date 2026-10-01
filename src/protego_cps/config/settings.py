@@ -50,7 +50,7 @@ class Settings:
     features: dict = field(default_factory=dict)
     # Paths of the model key files (see model_keys()).
     model_keys: dict = field(default_factory=dict)
-    # The version 1 HMAC secret (MODEL_SIGNING_KEY), used only by `models resign`,
+    # The version 1 HMAC secret (MODEL_SIGNING_KEY), used only by `models convert`,
     # which checks it with legacy_hmac_key(). Excluded from repr so it never
     # appears in logs or tracebacks.
     legacy_hmac_key: bytes | None = field(default=None, repr=False)
