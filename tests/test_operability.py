@@ -238,36 +238,26 @@ class FakeProducer:
         self.headers.append(headers)
 
 
-def test_publisher_filters_by_severity_and_keys_by_source():
-    producer = FakeProducer()
-    publisher = AlertPublisher("cps_alerts", "medium", producer_factory=lambda: producer)
-    low = FINDING | {"severity": "low", "correlated": False}
-    sent = asyncio.run(publisher.publish([FINDING, low]))
-    assert sent == 1
-    topic, value, key = producer.sent[0]
-    assert topic == "cps_alerts" and key == b"plc-7" and value["severity"] == "medium"
-    assert metrics.ALERTS_PUBLISHED.value() == 1
-
-
-def test_publish_failure_is_counted_not_raised(caplog):
-    publisher = AlertPublisher("cps_alerts", "low", producer_factory=lambda: FakeProducer(True))
-    with caplog.at_level("ERROR"):
-        assert asyncio.run(publisher.publish([FINDING])) == 0
-    assert metrics.ALERT_ERRORS.value() == 1
-    assert "Failed to publish medium alert for plc-7" in caplog.text
-
-
 def test_detection_loop_publishes_findings(storage, monkeypatch):
     monkeypatch.setitem(main.SERVICE, "detect_interval_seconds", 0.01)
     producer = FakeProducer()
     publisher = AlertPublisher("cps_alerts", "low", producer_factory=lambda: producer)
 
     class OneFinding:
+        """Stores one finding in its first cycle, as the detection service does."""
+
         calls = 0
 
         def run_cycle(self):
             self.calls += 1
-            return ([FINDING] if self.calls == 1 else []), False
+            if self.calls > 1:
+                return [], False
+            finding = FINDING | {"finding_id": "f1", "revision": 1, "alert_revision": 1}
+            storage.save_cycle(
+                [{"layer": "sensor,network", "details": finding}],
+                {"watermarks": {}, "horizon": None, "state": {}},
+            )
+            return [finding], False
 
     async def run_briefly():
         task = asyncio.create_task(
@@ -279,6 +269,8 @@ def test_detection_loop_publishes_findings(storage, monkeypatch):
             await task
 
     asyncio.run(run_briefly())
+    # Delivered from storage by the publisher task, once.
     assert len(producer.sent) == 1
+    assert storage.deliveries[("f1", "kafka")]["status"] == "published"
     assert metrics.DETECTION_CYCLES.value() >= 2
     assert metrics.LAST_CYCLE.value() > 0

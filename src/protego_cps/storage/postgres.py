@@ -302,15 +302,19 @@ class PostgresStorage:
             "updated_at = EXCLUDED.updated_at"
         ).format(schema=schema, table=sql.Identifier("detection_checkpoint"))
         insert = sql.SQL(
-            "INSERT INTO {}.{} (anomaly_layer, anomaly_details, finding_id, revision) "
-            "VALUES (%s, %s::jsonb, %s, %s) ON CONFLICT (finding_id) DO NOTHING RETURNING id"
+            "INSERT INTO {}.{} (anomaly_layer, anomaly_details, finding_id, revision, "
+            "alert_revision, alert_at) VALUES (%s, %s::jsonb, %s, %s, %s, "
+            "(now() AT TIME ZONE 'UTC')) ON CONFLICT (finding_id) DO NOTHING RETURNING id"
         ).format(schema, table)
         lock = sql.SQL(
             "SELECT id, anomaly_details FROM {}.{} WHERE finding_id = %s FOR UPDATE"
         ).format(schema, table)
         update = sql.SQL(
-            "UPDATE {}.{} SET anomaly_layer = %s, anomaly_details = %s::jsonb, revision = %s, "
-            "revised_at = (now() AT TIME ZONE 'UTC') WHERE id = %s"
+            "UPDATE {}.{} SET anomaly_layer = %(layers)s, anomaly_details = %(details)s::jsonb, "
+            "revision = %(revision)s, revised_at = (now() AT TIME ZONE 'UTC'), "
+            "alert_at = CASE WHEN alert_revision IS DISTINCT FROM %(alert_revision)s "
+            "THEN (now() AT TIME ZONE 'UTC') ELSE alert_at END, "
+            "alert_revision = %(alert_revision)s WHERE id = %(id)s"
         ).format(schema, table)
 
         def operation(cur):
@@ -324,7 +328,16 @@ class PostgresStorage:
                     outcomes.append(StoredFinding("new", details))
                     continue
                 revision = int(details.get("revision", 1))
-                cur.execute(insert, [anomaly["layer"], json.dumps(details), identity, revision])
+                cur.execute(
+                    insert,
+                    [
+                        anomaly["layer"],
+                        json.dumps(details),
+                        identity,
+                        revision,
+                        details.get("alert_revision", revision),
+                    ],
+                )
                 if cur.fetchone() is not None:
                     outcomes.append(StoredFinding("new", details))
                     continue
@@ -336,13 +349,99 @@ class PostgresStorage:
                     continue
                 cur.execute(
                     update,
-                    [",".join(merged["layers"]), json.dumps(merged), merged["revision"], row_id],
+                    {
+                        "layers": ",".join(merged["layers"]),
+                        "details": json.dumps(merged),
+                        "revision": merged["revision"],
+                        "alert_revision": merged.get("alert_revision", merged["revision"]),
+                        "id": row_id,
+                    },
                 )
                 outcomes.append(StoredFinding("revised", merged, previous=stored))
             cur.execute(upsert_checkpoint, [scope, watermarks, checkpoint.get("horizon"), state])
             return outcomes
 
         return self._run(operation)
+
+    # Alert outbox (see migration 0006)
+
+    _PENDING = (
+        "FROM {schema}.anomalies a LEFT JOIN {schema}.alert_deliveries d "
+        "ON d.finding_id = a.finding_id AND d.exporter = %(exporter)s "
+        "WHERE a.finding_id IS NOT NULL AND a.alert_revision IS NOT NULL "
+        "AND a.anomaly_details ->> 'severity' = ANY(%(severities)s) "
+        "AND (d.revision IS NULL OR d.revision < a.alert_revision)"
+    )
+
+    def _pending(self, template):
+        return sql.SQL(template.replace("{pending}", self._PENDING)).format(
+            schema=sql.Identifier(SCHEMA)
+        )
+
+    def pending_alerts(
+        self, exporter: str, severities: Iterable[str], limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """
+        Findings the exporter has not delivered at their alertable revision, oldest first.
+        :param severities: Severities the exporter delivers.
+        :return: The findings as stored (their current revision).
+        """
+        query = self._pending(
+            "SELECT a.anomaly_details {pending} ORDER BY a.alert_at, a.id LIMIT %(limit)s"
+        )
+        params = {"exporter": exporter, "severities": list(severities), "limit": int(limit)}
+
+        def operation(cur):
+            cur.execute(query, params)
+            return [row[0] for row in cur.fetchall()]
+
+        return self._run(operation)
+
+    def mark_alert_delivered(
+        self, exporter: str, finding_id: str, revision: int, status: str = "published"
+    ) -> None:
+        """Record that an exporter delivered (or gave up on) a finding at a revision."""
+        query = sql.SQL(
+            "INSERT INTO {}.alert_deliveries (finding_id, exporter, revision, status) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT (finding_id, exporter) DO UPDATE SET "
+            "revision = GREATEST(alert_deliveries.revision, EXCLUDED.revision), "
+            "status = EXCLUDED.status, delivered_at = (now() AT TIME ZONE 'UTC')"
+        ).format(sql.Identifier(SCHEMA))
+        self._run(lambda cur: cur.execute(query, [finding_id, exporter, int(revision), status]))
+
+    def expire_alerts(self, exporter: str, severities: Iterable[str], before: datetime) -> int:
+        """
+        Give up on pending alerts whose alertable revision was stored before `before`.
+        :return: Number of alerts expired.
+        """
+        query = self._pending(
+            "INSERT INTO {schema}.alert_deliveries (finding_id, exporter, revision, status) "
+            "SELECT a.finding_id, %(exporter)s, a.alert_revision, 'expired' {pending} "
+            "AND a.alert_at < %(before)s "
+            "ON CONFLICT (finding_id, exporter) DO UPDATE SET revision = EXCLUDED.revision, "
+            "status = 'expired', delivered_at = (now() AT TIME ZONE 'UTC')"
+        )
+        params = {"exporter": exporter, "severities": list(severities), "before": before}
+
+        def operation(cur):
+            cur.execute(query, params)
+            return cur.rowcount
+
+        return self._run(operation)
+
+    def alert_backlog(
+        self, exporter: str, severities: Iterable[str]
+    ) -> tuple[int, datetime | None]:
+        """:return: (number of pending alerts, when the oldest was stored)."""
+        query = self._pending("SELECT count(*), min(a.alert_at) {pending}")
+        params = {"exporter": exporter, "severities": list(severities)}
+
+        def operation(cur):
+            cur.execute(query, params)
+            return cur.fetchone()
+
+        count, oldest = self._run(operation)
+        return int(count), oldest
 
     def detection_progress(self) -> dict[str, Any]:
         """

@@ -43,6 +43,8 @@ class MockStorage:
         self.checkpoints: dict[str, dict[str, Any]] = {}
         # finding_id -> stored anomaly entry.
         self._findings: dict[str, dict[str, Any]] = {}
+        # (finding_id, exporter) -> {"revision", "status"}
+        self.deliveries: dict[tuple[str, str], dict[str, Any]] = {}
         # Kafka coordinates of the stored records, per layer.
         self._kafka_positions: dict[str, set[tuple[Any, ...]]] = {layer: set() for layer in FIELDS}
 
@@ -178,12 +180,21 @@ class MockStorage:
 
     def _append_anomaly(self, layer, details):
         if len(self.anomalies) == self.anomalies.maxlen:
-            self._findings.pop(self.anomalies[0]["anomaly_details"].get("finding_id"), None)
+            evicted = self.anomalies[0]["anomaly_details"].get("finding_id")
+            self._findings.pop(evicted, None)
+            self.deliveries = {k: v for k, v in self.deliveries.items() if k[0] != evicted}
+        now = _utcnow()
         entry = {
             "id": next(self._anomaly_ids),
-            "timestamp": _utcnow(),
+            "timestamp": now,
             "anomaly_layer": layer,
             "anomaly_details": details,
+            "alert_revision": (
+                details.get("alert_revision", details.get("revision", 1))
+                if details.get("finding_id")
+                else None
+            ),
+            "alert_at": now,
         }
         self.anomalies.append(entry)
         if details.get("finding_id"):
@@ -216,9 +227,67 @@ class MockStorage:
                     continue
                 entry["anomaly_layer"] = ",".join(merged["layers"])
                 entry["anomaly_details"] = merged
+                alert_revision = merged.get("alert_revision", merged["revision"])
+                if alert_revision != entry["alert_revision"]:
+                    entry["alert_at"] = _utcnow()
+                entry["alert_revision"] = alert_revision
                 outcomes.append(StoredFinding("revised", merged, previous=stored))
             self.checkpoints[scope] = saved
         return outcomes
+
+    # Alert outbox (see PostgresStorage)
+
+    def _pending_entries(self, exporter, severities):
+        allowed = set(severities)
+        pending = []
+        for entry in self.anomalies:
+            details = entry["anomaly_details"]
+            identity = details.get("finding_id")
+            if not identity or entry["alert_revision"] is None:
+                continue
+            if details.get("severity") not in allowed:
+                continue
+            delivered = self.deliveries.get((identity, exporter))
+            if delivered is None or delivered["revision"] < entry["alert_revision"]:
+                pending.append(entry)
+        return sorted(pending, key=lambda e: (e["alert_at"], e["id"]))
+
+    def pending_alerts(
+        self, exporter: str, severities: Iterable[str], limit: int = 100
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            entries = self._pending_entries(exporter, severities)[:limit]
+            return [json.loads(json.dumps(e["anomaly_details"])) for e in entries]
+
+    def mark_alert_delivered(
+        self, exporter: str, finding_id: str, revision: int, status: str = "published"
+    ) -> None:
+        with self._lock:
+            if finding_id not in self._findings:
+                # Like the foreign key in PostgreSQL: the finding must exist.
+                raise KeyError(f"No stored finding {finding_id}")
+            previous = self.deliveries.get((finding_id, exporter))
+            best = max(int(revision), previous["revision"] if previous else 0)
+            self.deliveries[(finding_id, exporter)] = {"revision": best, "status": status}
+
+    def expire_alerts(self, exporter: str, severities: Iterable[str], before: datetime) -> int:
+        with self._lock:
+            expired = [
+                e for e in self._pending_entries(exporter, severities) if e["alert_at"] < before
+            ]
+            for entry in expired:
+                self.deliveries[(entry["anomaly_details"]["finding_id"], exporter)] = {
+                    "revision": entry["alert_revision"],
+                    "status": "expired",
+                }
+            return len(expired)
+
+    def alert_backlog(
+        self, exporter: str, severities: Iterable[str]
+    ) -> tuple[int, datetime | None]:
+        with self._lock:
+            pending = self._pending_entries(exporter, severities)
+            return len(pending), (pending[0]["alert_at"] if pending else None)
 
     def detection_progress(self) -> dict[str, Any]:
         """See PostgresStorage.detection_progress."""
@@ -264,6 +333,8 @@ class MockStorage:
                 for a in kept_anomalies
                 if a["anomaly_details"].get("finding_id")
             }
+            # Deliveries of deleted findings go with them (ON DELETE CASCADE).
+            self.deliveries = {k: v for k, v in self.deliveries.items() if k[0] in self._findings}
         return deleted
 
     def migrate(self) -> list[str]:

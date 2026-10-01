@@ -664,6 +664,7 @@ class DetectionService:
                 f["source_id"], f["window_start"], f["window_end"], self.mode
             )
             f["revision"] = 1
+            f["alert_revision"] = 1
         outcomes = self.storage.save_cycle(
             [{"layer": ",".join(f["layers"]), "details": f} for f in findings],
             checkpoint,
