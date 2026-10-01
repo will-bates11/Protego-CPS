@@ -291,6 +291,11 @@ def _service(env):
     return {
         "detect_interval_seconds": _float(env, "DETECT_INTERVAL_SECONDS", 30.0, 1.0, 3600.0),
         "detect_max_records": _int(env, "DETECT_MAX_RECORDS", 10000, 1, 1_000_000),
+        # While catching up, windows wait for their records to be scored, for at
+        # most this long; 0 always closes windows by the clock.
+        "detect_backlog_max_seconds": _float(
+            env, "DETECT_BACKLOG_MAX_SECONDS", 600.0, 0.0, 7 * 86400.0
+        ),
         "train_window_hours": _float(env, "TRAIN_WINDOW_HOURS", 24.0, 0.01, 24.0 * 366),
         "train_min_records": _int(env, "TRAIN_MIN_RECORDS", 50, 1, 10_000_000),
         "train_max_records": _int(env, "TRAIN_MAX_RECORDS", 200_000, 1, 10_000_000),

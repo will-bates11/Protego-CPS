@@ -97,6 +97,8 @@ class DetectionService:
         clock=_utcnow,
         device_classes=None,
         features=None,
+        backlog_max_seconds=600.0,
+        monotonic=time.monotonic,
     ):
         self.storage = storage
         self.model_dir = model_dir
@@ -126,6 +128,14 @@ class DetectionService:
         # Highest training record id per layer; such records are never scored.
         self._trained_until = {layer: 0 for layer in LAYERS}
         self._restored = False
+        # Catching up: layers whose last fetch hit max_records, the latest event
+        # time scored per layer, and when the current backlog began (wall clock).
+        self._backlog = {layer: False for layer in LAYERS}
+        self._scored_until: dict[str, pd.Timestamp] = {}
+        self._backlog_since: float | None = None
+        self._backlog_warned = False
+        self.backlog_max_seconds = backlog_max_seconds
+        self._monotonic = monotonic
         self._saved_checkpoint: dict[str, Any] | None = None
         # Findings recovered from a checkpoint saved with other window settings.
         self._carried: list[dict[str, Any]] = []
@@ -297,15 +307,32 @@ class DetectionService:
                 layer, after_id=self.watermarks[layer], limit=self.max_records
             )
             if records.empty:
+                self._backlog[layer] = False
                 continue
             self.watermarks[layer] = int(records["id"].max())
-            more = more or len(records) >= self.max_records
+            full = len(records) >= self.max_records
+            self._backlog[layer] = full
+            more = more or full
             self._absorb(layer, records)
+        for layer in LAYERS:
+            metrics.DETECTION_BACKLOG.set(1 if self._backlog[layer] else 0, layer=layer)
+        if more:
+            if self._backlog_since is None:
+                self._backlog_since = self._monotonic()
+        else:
+            self._backlog_since = None
+            self._backlog_warned = False
+            for layer in LAYERS:
+                self._backlog[layer] = False
         return more
 
     def _absorb(self, layer, records, count=True):
         """Score records and add them to the correlation buffers."""
         scored = self._score(layer, records)
+        if not records.empty:
+            latest = pd.Timestamp(records["timestamp"].max())
+            known = self._scored_until.get(layer)
+            self._scored_until[layer] = latest if known is None else max(known, latest)
         if count:
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
@@ -489,6 +516,45 @@ class DetectionService:
             default=0,
         )
 
+    def _cutoff(self, window):
+        """
+        The time up to which records are assumed to have arrived (before the grace period).
+
+        Normally the clock. While catching up on stored records, windows past the
+        records scored so far would be judged on part of their records, so the
+        cutoff stops at the earliest latest-scored event time among the layers
+        still behind. Records are fetched by id, so this assumes they were
+        stored in roughly event-time order; records stamped earlier than what
+        was already scored are handled as late records. If a backlog lasts
+        longer than backlog_max_seconds (a
+        sustained overload, or a flood of backdated records holding a layer back),
+        the clock is used again so that findings are not delayed indefinitely.
+        """
+        clock_cutoff = self.clock() - window
+        behind = [
+            self._scored_until[layer]
+            for layer in LAYERS
+            if self._backlog[layer] and layer in self._scored_until
+        ]
+        if not behind or not self.backlog_max_seconds:
+            metrics.DETECTION_LAG.set(0)
+            return clock_cutoff
+        scored_cutoff = min(behind).to_pydatetime() - window
+        metrics.DETECTION_LAG.set(max((clock_cutoff - scored_cutoff).total_seconds(), 0.0))
+        now = self._monotonic()
+        lasting = now - (self._backlog_since if self._backlog_since is not None else now)
+        if lasting > self.backlog_max_seconds:
+            if not self._backlog_warned:
+                logger.warning(
+                    "Detection has been catching up for %.0fs (DETECT_BACKLOG_MAX_SECONDS); "
+                    "closing windows by the clock again, so some may be judged on part of "
+                    "their records",
+                    lasting,
+                )
+                self._backlog_warned = True
+            return clock_cutoff
+        return min(clock_cutoff, scored_cutoff)
+
     def _closed_findings(self, flush):
         """
         Correlate the windows that have closed and drop the data no open window needs.
@@ -506,7 +572,7 @@ class DetectionService:
         if flush:
             horizon = None
         else:
-            cutoff = self.clock() - window
+            cutoff = self._cutoff(window)
             horizon = pd.Timestamp(cutoff - window).floor(hop)
         previous = self._horizon
 
