@@ -59,6 +59,33 @@ class MaxDeviation(OutlierMixin, BaseEstimator):
 # make the relations unstable. HAI results barely change between 0.001 and
 # 0.03 (see DEPLOYMENT.md, "Evaluation on public datasets").
 RELATIONS_RIDGE = 0.01
+# Readings are on a decimal grid of at most this many decimals.
+MAX_DECIMALS = 9
+# A reading counts as coarser than training when its grid step is at least
+# this many times the field's typical step in training (three decimals lost),
+# and a record's readings count as rounded when more than COARSE_SHARE of its
+# non-zero fields are coarser. A resolution change comes from what reports the
+# readings (historian, gateway, export) and affects a source's fields
+# together, whereas single round values, such as setpoints, are exact.
+COARSER = 1000.0
+COARSE_SHARE = 0.5
+
+
+def reading_steps(values):
+    """
+    Per reading, the step of the coarsest decimal grid it lies on: 1 for 3.0,
+    0.01 for 2.98, 10**-MAX_DECIMALS at the finest. Zero lies on every grid,
+    so it gets the finest step and never counts as coarse.
+    """
+    values = np.asarray(values, dtype=float)
+    steps = np.full(values.shape, 10.0**-MAX_DECIMALS)
+    found = values == 0
+    tolerance = 1e-9 * np.maximum(1.0, np.abs(values))
+    for decimals in range(MAX_DECIMALS):
+        on_grid = ~found & (np.abs(np.round(values, decimals) - values) <= tolerance)
+        steps[on_grid] = 10.0**-decimals
+        found |= on_grid
+    return steps
 
 
 class RelationResiduals(TransformerMixin, BaseEstimator):
@@ -77,6 +104,14 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
     All predictions come from one regularized inverse covariance matrix: for
     standardized fields z, the error of field j is (P z)_j / P_jj, with
     P = inverse(covariance + ridge * I).
+
+    A field that the others predict almost exactly is watched very closely,
+    so readings reported more coarsely than in training (fewer decimals, as
+    after a historian change) would look anomalous through rounding alone.
+    When most of a record's non-zero readings are coarser than their fields' typical
+    resolution in training (see COARSER), each error is reduced by the most
+    that rounding those readings can explain, half a grid step each times its
+    weight in the error, and only the excess counts.
 
     :param fields: Column positions of the fields.
     :param ridge: Penalty relative to the standardized fields' variance.
@@ -105,10 +140,33 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
         covariance = standardized.T @ standardized / len(standardized)
         precision = np.linalg.inv(covariance + self.ridge * np.eye(len(covariance)))
         self.weights_ = precision / np.diag(precision)[:, None]
+        # Typical grid step of each field's non-zero training readings.
+        steps = reading_steps(values)
+        self.resolution_ = np.full(values.shape[1], 10.0**-MAX_DECIMALS)
+        for j in range(values.shape[1]):
+            nonzero = steps[values[:, j] != 0, j]
+            if nonzero.size:
+                self.resolution_[j] = float(np.median(nonzero))
         return self
+
+    def _rounding(self, values):
+        """Per record and field, the most of its error that coarse readings can explain."""
+        resolution = getattr(self, "resolution_", None)
+        if resolution is None:
+            # Fitted before resolution was recorded.
+            return np.zeros_like(values)
+        steps = reading_steps(values)
+        nonzero = values != 0
+        coarse = (steps >= resolution * COARSER) & nonzero
+        share = coarse.sum(axis=1) / np.maximum(nonzero.sum(axis=1), 1)
+        rounded = np.where(coarse & (share > COARSE_SHARE)[:, None], steps, 0.0)
+        # Field i enters field j's error with weight w_ji * spread_j / spread_i.
+        weight = np.abs(self.weights_) * self.spread_[:, None] / self.spread_[None, :]
+        return 0.5 * rounded @ weight.T
 
     def transform(self, X):
         values, others = self._split(X)
         standardized = (values - self.mean_) / self.spread_
         errors = (standardized @ self.weights_.T) * self.spread_
+        errors = np.sign(errors) * np.maximum(np.abs(errors) - self._rounding(values), 0.0)
         return np.hstack([errors, others])

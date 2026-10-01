@@ -10,12 +10,6 @@ published test dataset has no labels and is not used.
 Stages group the tags by kind (tanks, pumps, valve, junctions), not by the
 network's PLCs.
 
-dataset04 is published with two decimals, dataset03 with up to nine. Some
-junction pressures vary by less than 0.01, so a model of how tags relate
-would read the rounding alone as an anomaly. The training readings are
-therefore rounded to the test file's resolution, as if both came from the
-same historian.
-
 --download fetches the copies that Riccardo Taormina, one of the
 competition's organisers, publishes with the AEED code
 (https://github.com/rtaormina/aeed, data/dataset03.csv and dataset04.csv;
@@ -28,7 +22,6 @@ BATADAL_dataset04.csv) are read as well, and their checksums reported.
 
 import os
 
-import numpy as np
 import pandas as pd
 
 from protego_cps.datasets import Dataset, DatasetError
@@ -73,16 +66,6 @@ def _stage(tag):
     return "junctions" if tag.startswith("P_J") else "other"
 
 
-def resolution(frame: pd.DataFrame, most: int = 9) -> int:
-    """The fewest decimals that represent every reading in frame (at most `most`)."""
-    values = frame.to_numpy(dtype=float)
-    values = values[np.isfinite(values)]
-    for decimals in range(most):
-        if np.allclose(np.round(values, decimals), values, rtol=0.0, atol=1e-9):
-            return decimals
-    return most
-
-
 def load(directory: str, version: str | None = None, fetch: bool = False) -> Dataset:
     if (version or DEFAULT_VERSION) != DEFAULT_VERSION:
         raise ValueError(f"BATADAL has one version: {DEFAULT_VERSION}")
@@ -112,7 +95,6 @@ def load(directory: str, version: str | None = None, fetch: bool = False) -> Dat
     test = _read(paths[1], 0)
     tags = [c for c in train.columns if c not in ("timestamp", "segment")]
     check_same_tags(tags, test)
-    train[tags] = train[tags].round(resolution(test[tags]))
     names = field_names(tags)
     stages: dict[str, list[str]] = {}
     for tag in tags:
