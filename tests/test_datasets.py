@@ -217,6 +217,9 @@ def test_batadal_loader(tmp_path):
     frame.to_csv(directory / batadal.TRAIN_FILE, index=False)
     test = frame.copy()
     test["ATT_FLAG"] = [-999] * 20 + [1] * 8 + [-999] * 20
+    # The test file has two decimals; training readings are rounded to match.
+    numeric = ["L_T1", "F_PU1", "F_V2", "P_J280"]
+    test[numeric] = test[numeric].round(2)
     # The published test file has spaces before its column names.
     test.columns = [f" {c}" if c != "DATETIME" else c for c in test.columns]
     test.to_csv(directory / batadal.TEST_FILE, index=False)
@@ -231,6 +234,11 @@ def test_batadal_loader(tmp_path):
     assert int(dataset.test["attack"].sum()) == 8
     assert dataset.train["timestamp"].iloc[1] == pd.Timestamp("2014-01-06 01:00")
     assert set(dataset.files) == {batadal.TRAIN_FILE, batadal.TEST_FILE}
+    assert (dataset.train["l_t1"] == dataset.train["l_t1"].round(2)).all()
+    assert (dataset.train["l_t1"] - frame["L_T1"]).abs().max() <= 0.005 + 1e-9
+    assert batadal.resolution(pd.DataFrame({"a": [1.0, 2.5], "b": [0.25, np.nan]})) == 2
+    assert batadal.resolution(pd.DataFrame({"a": [1.0, 2.0]})) == 0
+    assert batadal.resolution(pd.DataFrame({"a": [1 / 3]})) == 9
 
 
 def test_batadal_reads_the_organisers_copies_with_pinned_checksums(tmp_path, monkeypatch):
@@ -350,13 +358,17 @@ def test_constant_tags_are_left_out_and_stages_get_their_own_models(hai_fixture)
         "p2": ("p2_sit01",),
     }
     assert stages["p1"].history == (("rolling_mean", 20), ("rolling_std", 20))
+    relations = model_definitions(dataset, "relations", 20)
+    assert {s: d.fields for s, d in relations.items()} == {s: d.fields for s, d in stages.items()}
+    assert relations["p1"].history == ()
+    assert relations["p1"].relations == "linear"
 
 
 def test_harness_detects_the_injected_attacks(hai_fixture):
     dataset = hai.load(str(hai_fixture))
     report = evaluate_dataset(dataset, DETECTION, {"alpha": "auto"}, train_max_records=4000)
     assert report["dataset"]["attacks"] == 3 and report["dataset"]["test_days"] > 0
-    assert set(report["configurations"]) == {"per_record", "history", "per_stage"}
+    assert set(report["configurations"]) == {"per_record", "history", "per_stage", "relations"}
     for name, result in report["configurations"].items():
         events = result["events"]
         assert events["attacks_detected"] == 3, name

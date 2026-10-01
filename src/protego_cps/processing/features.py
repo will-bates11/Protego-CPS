@@ -7,6 +7,12 @@ model, so detection applies exactly the same transformation:
 
     derive features by name -> impute missing values -> robust scaling -> detector
 
+With "relations": "linear" in the layer's feature definition, the fields
+are replaced by how far each is from what the others imply, before scaling
+(see RelationResiduals):
+
+    derive features -> impute -> relation errors -> robust scaling -> detector
+
 RobustScaler maps a constant column to zero instead of dividing by zero, and
 the imputer keeps every feature even when a column is entirely empty, so the
 model never sees NaN or infinite values.
@@ -24,7 +30,7 @@ from sklearn.svm import OneClassSVM
 
 from protego_cps.feature_config import BUILTIN_DERIVED, DEFAULTS, LayerFeatures
 from protego_cps.layers import FIELDS, check_layer
-from protego_cps.processing.detectors import MaxDeviation
+from protego_cps.processing.detectors import MaxDeviation, RelationResiduals
 
 DERIVED = BUILTIN_DERIVED
 
@@ -157,21 +163,24 @@ def build_pipeline(
     :param features: The layer's feature definition; the built-in one when None.
     """
     definition = _definition(layer, features)
-    return Pipeline(
-        [
-            (
-                "features",
-                FunctionTransformer(
-                    derive_features,
-                    kw_args={"layer": layer, "spec": definition.as_dict()},
-                    validate=False,
-                ),
+    steps: list[tuple[str, Any]] = [
+        (
+            "features",
+            FunctionTransformer(
+                derive_features,
+                kw_args={"layer": layer, "spec": definition.as_dict()},
+                validate=False,
             ),
-            ("impute", SimpleImputer(strategy="median", keep_empty_features=True)),
-            ("scale", RobustScaler()),
-            ("detector", build_detector(detection)),
-        ]
-    )
+        ),
+        ("impute", SimpleImputer(strategy="median", keep_empty_features=True)),
+    ]
+    if definition.relations == "linear":
+        # Before scaling, so the errors are in each field's own units and are
+        # then scaled by their own spread.
+        steps.append(("relations", RelationResiduals(fields=list(range(len(definition.fields))))))
+    steps.append(("scale", RobustScaler()))
+    steps.append(("detector", build_detector(detection)))
+    return Pipeline(steps)
 
 
 def score_records(pipeline: Pipeline, df: pd.DataFrame) -> pd.DataFrame:

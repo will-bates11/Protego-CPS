@@ -20,6 +20,11 @@ source's earlier records:
       "network": {"history": [{"type": "rolling_mean", "records": 30}]}
     }
 
+A layer can also set "relations": "linear": each field is then replaced by
+how far it is from what the layer's other fields imply, so a tag that keeps
+a plausible value but stops agreeing with the others is detected (see
+protego_cps.processing.detectors.RelationResiduals).
+
 - "fields": the numeric fields every message for the layer must carry. When
   omitted, the built-in fields and their built-in derived features are used;
   custom fields have no built-in derived features.
@@ -59,6 +64,7 @@ MAX_FIELDS = 128
 MAX_HISTORY = 16
 MIN_ROLLING, MAX_ROLLING = 2, 1000
 MAX_FILE_BYTES = 256 * 1024
+RELATIONS = ("linear",)
 
 
 @dataclass(frozen=True)
@@ -69,6 +75,8 @@ class LayerFeatures:
     builtin: bool = False
     # (type, records); records is 0 for delta and interval.
     history: tuple[tuple[str, int], ...] = ()
+    # "linear" to model each field by its error against the others; None for values.
+    relations: str | None = None
 
     def history_names(self) -> tuple[str, ...]:
         names: list[str] = []
@@ -94,12 +102,19 @@ class LayerFeatures:
         )
 
     def as_dict(self) -> dict[str, Any]:
-        """Plain form stored in model bundles and passed to the fitted pipeline."""
-        return {
+        """
+        Plain form stored in model bundles and passed to the fitted pipeline.
+        "relations" is only present when set, so models trained before it
+        existed keep matching their definitions.
+        """
+        data: dict[str, Any] = {
             "fields": list(self.fields),
             "builtin": self.builtin,
             "history": [list(item) for item in self.history],
         }
+        if self.relations is not None:
+            data["relations"] = self.relations
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "LayerFeatures":
@@ -107,6 +122,7 @@ class LayerFeatures:
             fields=tuple(data["fields"]),
             builtin=bool(data["builtin"]),
             history=tuple((str(kind), int(records)) for kind, records in data["history"]),
+            relations=data.get("relations"),
         )
 
 
@@ -117,8 +133,8 @@ DEFAULTS: dict[str, LayerFeatures] = {
 
 def _layer(layer: str, data: Any) -> LayerFeatures:
     if not isinstance(data, dict):
-        raise ValueError(f'{layer} must be an object with "fields" and/or "history"')
-    unknown = set(data) - {"fields", "history"}
+        raise ValueError(f'{layer} must be an object with "fields", "history" or "relations"')
+    unknown = set(data) - {"fields", "history", "relations"}
     if unknown:
         raise ValueError(f"{layer} has unknown keys: {', '.join(sorted(unknown))}")
 
@@ -171,7 +187,13 @@ def _layer(layer: str, data: Any) -> LayerFeatures:
             raise ValueError(f"{layer}.history lists {kind} twice")
         history.append((kind, records))
 
-    features = LayerFeatures(fields=fields, builtin=builtin, history=tuple(history))
+    relations = data.get("relations")
+    if relations is not None and relations not in RELATIONS:
+        raise ValueError(f"{layer}.relations must be {', '.join(RELATIONS)}")
+
+    features = LayerFeatures(
+        fields=fields, builtin=builtin, history=tuple(history), relations=relations
+    )
     names = features.feature_names(layer)
     if len(set(names)) != len(names):
         raise ValueError(f"{layer}: a field name clashes with a derived feature name")

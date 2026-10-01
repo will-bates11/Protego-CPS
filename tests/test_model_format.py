@@ -4,6 +4,7 @@ import ast
 import io
 import json
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +49,8 @@ HISTORY = LayerFeatures(
     history=(("delta", 0), ("rolling_mean", 5), ("rolling_std", 5), ("interval", 0)),
 )
 
+RELATIONS = replace(HISTORY, relations="linear")
+
 
 def _records(layer, rng, custom=False, empty_column=False):
     frame = pd.DataFrame(synthetic.normal_records(layer, 120, rng))
@@ -72,6 +75,7 @@ def _all_pipelines():
                 yield build_pipeline(layer, detection).fit(_records(layer, rng, empty_column=True))
             custom = _records("sensor", rng, custom=True)
             yield build_pipeline("sensor", detection, HISTORY).fit(custom)
+            yield build_pipeline("sensor", detection, RELATIONS).fit(custom)
 
 
 def _schema(data):
