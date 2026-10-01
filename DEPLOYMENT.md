@@ -428,7 +428,7 @@ By default each layer has its built-in fields (see the message format in the REA
 }
 ```
 
-- `fields`: the numeric fields every message for the layer must carry; messages without them are rejected. Names are lowercase letters, digits and `_`, starting with a letter, up to 63 characters (not `id`, `timestamp`, `source_id` and a few other reserved names), at most 32 per layer. Omit `fields` to keep the built-in fields and their derived values; custom fields have no derived values of their own.
+- `fields`: the numeric fields every message for the layer must carry; messages without them are rejected. Names are lowercase letters, digits and `_`, starting with a letter, up to 63 characters (not `id`, `timestamp`, `source_id` and a few other reserved names), at most 128 per layer. Omit `fields` to keep the built-in fields and their derived values; custom fields have no derived values of their own.
 - `history`, up to 16 entries: `delta` (change since the source's previous record), `rolling_mean` and `rolling_std` over the source's last `records` records (2 to 1000, including the current record), each computed per field, and `interval` (seconds since the source's previous record), once per layer.
 - Layers not in the file keep their defaults. The file is validated at startup (at most 256 KiB).
 
@@ -511,6 +511,48 @@ With `CORRELATION_MODE=sliding` a window of the same length starts every quarter
 Sliding windows cost more false alarms in busy windows because unrelated anomalies further apart can now share a window. Tumbling stays the default; choose sliding when attacks spread across layers over seconds matter more than a small rise in false alarms, and keep windows at about 60 records per layer or fewer. (Session windows, which open at an anomaly and close after a quiet gap, were not implemented: their length depends on the anomalies themselves, which biases the record-count test that keeps false alarms down.)
 
 Records that arrive after every window containing them has been reported are correlated on their own, as with tumbling windows.
+
+## Evaluation on public datasets
+
+`protego-cps evaluate --dataset NAME` replays a public CPS dataset through the same functions as the service: a feature definition validated like `FEATURES_FILE`, the layer pipeline, calibration, scoring and the window test. It trains on the dataset's attack-free split, evaluates on its labelled split, and prints a JSON report:
+
+- **records**: precision, recall and false positive rate per reading; with several models, a reading is flagged when any model flagged it.
+- **events**: the share of attacks with a finding while the attack ran or within one window after it; the time from an attack's start to the end of that first window, when the finding can be stored; and findings outside any attack per day of test data. `detection_rate_by_chance` is the share of attacks the same false alarms would hit at random times, so a detection rate is only meaningful well above it.
+
+Three configurations are compared, all with every tag that varies during training (constant tags carry nothing):
+
+- **per_record**: one model over all tags, each reading on its own.
+- **history**: the same, plus each tag's mean and standard deviation over the last 20 readings.
+- **per_stage**: one model per process stage, over that stage's tags, with history. The stages have different tags, and device classes share their layer's fields, so stages are separate feature definitions, as separate deployments would be (#53).
+
+These datasets hold process readings only, so everything runs on the sensor layer and a finding needs one significant layer. Cross-layer correlation, which distinguishes this project, is not measured by them; the synthetic evaluation remains the only measure of it.
+
+| Dataset | Access | Command |
+|---------|--------|---------|
+| HAI 21.03, 22.04 ([icsdataset/hai](https://github.com/icsdataset/hai), CC BY-SA 4.0) | Downloaded by the command; every file's SHA-256 is pinned in `protego_cps/datasets/hai.py` and checked on every run | `protego-cps evaluate --dataset hai --version 21.03 --download` |
+| BATADAL ([batadal.net](https://www.batadal.net/data.html)) | Copy `BATADAL_dataset03.csv` (training) and `BATADAL_dataset04.csv` (test, seven labelled attacks) into `datasets/batadal/`. Downloading is not available yet: no checksums are pinned | `protego-cps evaluate --dataset batadal` |
+| SWaT A1 (2015), WADI A2 (2019) | On request from iTrust, SUTD, under terms that forbid redistribution; place the CSV files in `datasets/swat/` or `datasets/wadi/` (file names in the loaders). Do not publish results without iTrust's permission; the command prints this reminder | `protego-cps evaluate --dataset swat` |
+
+Files go to `datasets/` under the working directory (`--path` to change it); the directory is ignored by git and nothing from a dataset is ever committed. `--train-max-records` sets the training records per model (default `TRAIN_MAX_RECORDS`, spread evenly over the training split), and `--window-seconds` the window (default 60 for HAI, SWaT and WADI, which record once a second, and 12 hours for BATADAL, which records hourly). A run on HAI took about three minutes and at most 4.6 GB of memory on a four-core machine.
+
+Results at the default settings (`DETECTOR_CONTAMINATION` 0.01, 200 trees, 200,000 training records per model, 60-second windows):
+
+| HAI | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarms per day | Record precision / recall / FPR |
+|-----|---------------|------|------------------|-----------|--------------------------|----------------------|---------------------------------|
+| 21.03: 50 attacks, 4.7 test days | per_record | 57 | 60% (30) | 23% | 59 s | 67 | 0.22 / 0.20 / 1.7% |
+| | history | 57 | 74% (37) | 15% | 59 s | 41 | 0.45 / 0.38 / 1.1% |
+| | per_stage | 30, 10, 5, 12 | 96% (48) | 66% | 59 s | 287 | 0.18 / 0.48 / 4.8% |
+| 22.04: 58 attacks, 4.2 test days | per_record | 68 | 0% | 7% | | 17 | 0.00 / 0.00 / 0.7% |
+| | history | 68 | 17% (10) | 8% | 109 s | 20 | 0.27 / 0.07 / 0.6% |
+| | per_stage | 34, 16, 7, 11 | 67% (39) | 52% | 57 s | 214 | 0.16 / 0.25 / 4.3% |
+
+What this shows:
+
+- On real data the defaults raise tens of false alarms a day, far more than an operator can triage, and the per-reading false positive rate in the test period is above the 1% that calibration targets. Treat the current release as a research baseline, not a deployable detector for such plants. #54 tracks the work, with these numbers as the baseline.
+- History features help clearly on HAI 21.03 (74% of attacks against 15% by chance, with fewer false alarms).
+- HAI 22.04's attacks are built to keep every value plausible. Per-reading features detect none of them, and history features barely beat chance.
+- Per-stage models detect more attacks, but mostly because they raise many more alarms: their detection rates are close to the chance baseline.
+- BATADAL results are not recorded yet: its site could not be reached from the environment where the harness was built.
 
 ## Model integrity
 

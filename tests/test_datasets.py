@@ -1,0 +1,369 @@
+"""Public CPS dataset loaders and the evaluation harness (issue #43), on generated fixtures."""
+
+import gzip
+import hashlib
+import io
+import json
+import os
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from protego_cps.cli import main
+from protego_cps.datasets import DatasetError, batadal, hai, swat, wadi
+from protego_cps.datasets.common import attack_events, download, field_names
+from protego_cps.detection.dataset_evaluation import (
+    evaluate_dataset,
+    event_metrics,
+    model_definitions,
+)
+
+DETECTION = {
+    "detector": "isolation_forest",
+    "contamination": 0.01,
+    "n_estimators": 30,
+    "nu": 0.01,
+    "random_state": 0,
+    "strong_quantile": 0.0002,
+}
+START = pd.Timestamp("2021-01-01 00:00:00")
+
+
+def _sha(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+# helpers
+
+
+def test_field_names_are_valid_and_unique():
+    names = field_names(["P1_B2004", "P2_24Vdc", "1_AIT_001_PV", " FIT101", "timestamp", "L-T1"])
+    assert names == {
+        "P1_B2004": "p1_b2004",
+        "P2_24Vdc": "p2_24vdc",
+        "1_AIT_001_PV": "t1_ait_001_pv",
+        " FIT101": "fit101",
+        "timestamp": "timestamp_tag",
+        "L-T1": "l_t1",
+    }
+    with pytest.raises(DatasetError, match="map to the field name"):
+        field_names(["A_B", "a-b"])
+
+
+def test_attack_events_stay_within_segments():
+    times = pd.date_range(START, periods=6, freq="s")
+    test = pd.DataFrame(
+        {
+            "timestamp": list(times) * 2,
+            "segment": [0] * 6 + [1] * 6,
+            "attack": [0, 1, 1, 0, 0, 1] + [1, 1, 0, 0, 1, 0],
+        }
+    ).astype({"attack": bool})
+    assert attack_events(test) == [
+        (times[1], times[2]),
+        (times[5], times[5]),
+        (times[0], times[1]),
+        (times[4], times[4]),
+    ]
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def test_download_verifies_the_pinned_checksum(tmp_path, monkeypatch):
+    data = b"tag,value\n" * 1000
+    monkeypatch.setattr("urllib.request.urlopen", lambda url, timeout: _Response(data))
+    target = tmp_path / "d" / "file.csv"
+    good = hashlib.sha256(data).hexdigest()
+    with pytest.raises(DatasetError, match="not the pinned"):
+        download("https://example.invalid/file.csv", str(target), "0" * 64, len(data))
+    assert not target.exists() and os.listdir(target.parent) == []
+    with pytest.raises(DatasetError, match="larger than"):
+        download("https://example.invalid/file.csv", str(target), good, len(data) - 1)
+    assert not target.exists()
+    download("https://example.invalid/file.csv", str(target), good, len(data))
+    assert target.read_bytes() == data
+    # Present already: verified, not downloaded again.
+    monkeypatch.setattr("urllib.request.urlopen", lambda url, timeout: pytest.fail("refetched"))
+    download("https://example.invalid/file.csv", str(target), good, len(data))
+    target.write_bytes(b"tampered")
+    with pytest.raises(DatasetError, match="pinned for it"):
+        download("https://example.invalid/file.csv", str(target), good, len(data))
+
+
+# HAI
+
+
+def _hai_frame(rows, rng, start, attacks=()):
+    """Two stages: P1 with a level, a flow and a constant; P2 with a speed."""
+    t = np.arange(rows)
+    level = 50 + 5 * np.sin(t / 60) + rng.normal(0, 0.2, rows)
+    flow = 10 + 0.5 * np.cos(t / 45) + rng.normal(0, 0.05, rows)
+    speed = 1500 + 20 * np.sin(t / 90) + rng.normal(0, 1, rows)
+    attack = np.zeros(rows, dtype=int)
+    for first, last in attacks:
+        level[first : last + 1] += 30
+        speed[first : last + 1] -= 400
+        attack[first : last + 1] = 1
+    return pd.DataFrame(
+        {
+            "time": pd.date_range(start, periods=rows, freq="s").strftime("%Y-%m-%d %H:%M:%S"),
+            "P1_LIT01": level.round(5),
+            "P1_FT01": flow.round(5),
+            "P1_CONST": 1.0,
+            "P2_SIT01": speed.round(5),
+            "attack": attack,
+            "attack_P1": attack,
+            "attack_P2": 0,
+            "attack_P3": 0,
+        }
+    )
+
+
+@pytest.fixture
+def hai_fixture(tmp_path, monkeypatch):
+    """A tiny HAI 21.03-format directory, with its checksums pinned."""
+    rng = np.random.default_rng(0)
+    directory = tmp_path / "data" / "hai-21.03"
+    directory.mkdir(parents=True)
+    files = {
+        "train1.csv.gz": _hai_frame(3000, rng, START),
+        "train2.csv.gz": _hai_frame(3000, rng, START + pd.Timedelta(days=1)),
+        "test1.csv.gz": _hai_frame(
+            3000, rng, START + pd.Timedelta(days=2), attacks=((600, 719), (1800, 1979))
+        ),
+        "test2.csv.gz": _hai_frame(
+            2400, rng, START + pd.Timedelta(days=3), attacks=((1200, 1319),)
+        ),
+    }
+    pinned = {}
+    for name, frame in files.items():
+        path = directory / name
+        with gzip.open(path, "wt") as f:
+            frame.to_csv(f, index=False)
+        pinned[name] = (_sha(path), path.stat().st_size)
+    base, time_column, label, _, _ = hai.VERSIONS["21.03"]
+    train = {k: v for k, v in pinned.items() if k.startswith("train")}
+    test = {k: v for k, v in pinned.items() if k.startswith("test")}
+    monkeypatch.setitem(hai.VERSIONS, "21.03", (base, time_column, label, train, test))
+    return tmp_path / "data"
+
+
+def test_hai_loader(hai_fixture):
+    dataset = hai.load(str(hai_fixture))
+    assert (dataset.name, dataset.version) == ("hai", "21.03")
+    assert list(dataset.train.columns) == [
+        "timestamp",
+        "segment",
+        "p1_lit01",
+        "p1_ft01",
+        "p1_const",
+        "p2_sit01",
+    ]
+    assert len(dataset.train) == 6000 and len(dataset.test) == 5400
+    assert dataset.stages == {"p1": ["p1_lit01", "p1_ft01", "p1_const"], "p2": ["p2_sit01"]}
+    assert int(dataset.test["attack"].sum()) == 120 + 180 + 120
+    assert set(dataset.test["segment"]) == {0, 1}
+    assert len(attack_events(dataset.test)) == 3
+    assert set(dataset.files) == {"train1.csv.gz", "train2.csv.gz", "test1.csv.gz", "test2.csv.gz"}
+
+
+def test_hai_refuses_a_file_that_does_not_match_its_checksum(hai_fixture):
+    path = hai_fixture / "hai-21.03" / "test2.csv.gz"
+    path.write_bytes(path.read_bytes()[:-10])
+    with pytest.raises(DatasetError, match="SHA-256"):
+        hai.load(str(hai_fixture))
+
+
+def test_hai_reports_missing_files(tmp_path):
+    with pytest.raises(DatasetError, match="Pass --download"):
+        hai.load(str(tmp_path))
+    with pytest.raises(ValueError, match="21.03, 22.04"):
+        hai.load(str(tmp_path), "19.01")
+
+
+def test_hai_pins_every_published_file():
+    for version, (_, _, _, train, test) in hai.VERSIONS.items():
+        assert train and test, version
+        for name, (sha, size) in {**train, **test}.items():
+            assert len(sha) == 64 and int(sha, 16) >= 0 and size > 1_000_000, name
+
+
+# BATADAL, SWaT and WADI formats
+
+
+def test_batadal_loader(tmp_path):
+    directory = tmp_path / "batadal"
+    directory.mkdir()
+    rng = np.random.default_rng(1)
+    times = pd.date_range("2014-01-06", periods=48, freq="h").strftime("%d/%m/%y %H")
+    frame = pd.DataFrame(
+        {
+            "DATETIME": times,
+            "L_T1": rng.normal(3, 0.1, 48),
+            "F_PU1": rng.normal(90, 1, 48),
+            "S_PU1": 1,
+            "F_V2": rng.normal(10, 1, 48),
+            "P_J280": rng.normal(30, 1, 48),
+            "ATT_FLAG": 0,
+        }
+    )
+    frame.to_csv(directory / batadal.TRAIN_FILE, index=False)
+    test = frame.copy()
+    test["ATT_FLAG"] = [-999] * 20 + [1] * 8 + [-999] * 20
+    # The published test file has spaces before its column names.
+    test.columns = [f" {c}" if c != "DATETIME" else c for c in test.columns]
+    test.to_csv(directory / batadal.TEST_FILE, index=False)
+    dataset = batadal.load(str(tmp_path))
+    assert dataset.stages == {
+        "junctions": ["p_j280"],
+        "pumps": ["f_pu1", "s_pu1"],
+        "tanks": ["l_t1"],
+        "valve": ["f_v2"],
+    }
+    assert dataset.interval_seconds == 3600 and dataset.window_seconds == 12 * 3600
+    assert int(dataset.test["attack"].sum()) == 8
+    assert dataset.train["timestamp"].iloc[1] == pd.Timestamp("2014-01-06 01:00")
+    with pytest.raises(DatasetError, match="not available yet"):
+        batadal.load(str(tmp_path), fetch=True)
+
+
+def test_swat_loader(tmp_path):
+    directory = tmp_path / "swat"
+    directory.mkdir()
+    times = pd.date_range("2015-12-28 10:00:00", periods=30, freq="s")
+    stamps = [" " + t.strftime("%d/%m/%Y %I:%M:%S %p") for t in times]
+    header = " Timestamp,FIT101,LIT101,MV101,AIT201,P601,Normal/Attack\n"
+    rows = [
+        f"{s},{2.4 + i / 100},{520 + i},2,{251 + i / 10},1,{label}\n"
+        for i, (s, label) in enumerate(
+            zip(
+                stamps,
+                ["Normal"] * 20 + ["Attack"] * 5 + ["A ttack"] * 2 + ["Normal"] * 3,
+                strict=True,
+            )
+        )
+    ]
+    # Spreadsheet exports often keep a title row above the header.
+    (directory / swat.TRAIN_FILE).write_text(",,,P1,,,\n" + header + "".join(rows[:20]))
+    (directory / swat.TEST_FILE).write_text(header + "".join(rows))
+    dataset = swat.load(str(tmp_path))
+    assert dataset.stages == {"p1": ["fit101", "lit101", "mv101"], "p2": ["ait201"], "p6": ["p601"]}
+    assert int(dataset.test["attack"].sum()) == 7
+    assert dataset.test["timestamp"].iloc[0] == pd.Timestamp("2015-12-28 10:00:00")
+    assert "iTrust" in dataset.notice
+    with pytest.raises(DatasetError, match="request it from iTrust"):
+        swat.load(str(tmp_path), fetch=True)
+
+
+def test_wadi_loader(tmp_path):
+    directory = tmp_path / "wadi"
+    directory.mkdir()
+    prefix = "\\\\WIN-25J4RO10SBF\\LOG_DATA\\SUTD_WADI\\LOG_DATA\\"
+    tags = ["1_AIT_001_PV", "2_FIT_001_PV", "3_LT_001_PV"]
+    times = pd.date_range("2017-10-09 18:00:00", periods=20, freq="s")
+    dates = [f"{t.month}/{t.day}/{t.year}" for t in times]
+    clock = [t.strftime("%I:%M:%S.000 %p").lstrip("0") for t in times]
+    rows = [
+        [i, d, c, 1.0 + i / 100, 0.5, 70 + i]
+        for i, (d, c) in enumerate(zip(dates, clock, strict=True))
+    ]
+    train = pd.DataFrame(rows, columns=["Row", "Date", "Time", *[prefix + t for t in tags]])
+    train.to_csv(directory / wadi.TRAIN_FILE, index=False)
+    label = "Attack LABLE (1:No Attack, -1:Attack)"
+    test = pd.DataFrame(rows, columns=["Row ", "Date ", "Time", *tags])
+    test[label] = [1] * 12 + [-1] * 5 + [1] * 3
+    with open(directory / wadi.TEST_FILE, "w") as f:
+        f.write(",,,,,,\n")
+        test.to_csv(f, index=False)
+    dataset = wadi.load(str(tmp_path))
+    assert dataset.stages == {
+        "s1": ["t1_ait_001_pv"],
+        "s2": ["t2_fit_001_pv"],
+        "s3": ["t3_lt_001_pv"],
+    }
+    assert int(dataset.test["attack"].sum()) == 5
+    assert dataset.train["timestamp"].iloc[0] == pd.Timestamp("2017-10-09 18:00:00")
+    assert "iTrust" in dataset.notice
+
+
+# harness
+
+
+def test_event_metrics():
+    t = pd.Timestamp("2021-01-01 00:00:00")
+    minute = pd.Timedelta(minutes=1)
+
+    def finding(start):
+        return {
+            "window_start": (t + start * minute).isoformat(),
+            "window_end": (t + (start + 1) * minute).isoformat(),
+        }
+
+    events = [(t + 10 * minute, t + 12 * minute), (t + 30 * minute, t + 31 * minute)]
+    # One finding inside the first attack, one in the grace window after the
+    # second, two false alarms.
+    findings = [finding(11), finding(32), finding(50), finding(70)]
+    metrics = event_metrics(findings, events, 60, 1.0)
+    assert metrics["attacks_detected"] == 2 and metrics["detection_rate"] == 1.0
+    assert metrics["median_seconds_to_detection"] == (120 + 180) / 2
+    assert metrics["false_alarms"] == 2 and metrics["false_alarms_per_day"] == 2.0
+    assert 0 < metrics["detection_rate_by_chance"] < 0.05
+    assert event_metrics([], events, 60, 1.0)["detection_rate"] == 0.0
+
+
+def test_constant_tags_are_left_out_and_stages_get_their_own_models(hai_fixture):
+    dataset = hai.load(str(hai_fixture))
+    plant = model_definitions(dataset, "per_record", 20)["plant"]
+    assert plant.fields == ("p1_lit01", "p1_ft01", "p2_sit01")
+    assert plant.history == ()
+    stages = model_definitions(dataset, "per_stage", 20)
+    assert {s: d.fields for s, d in stages.items()} == {
+        "p1": ("p1_lit01", "p1_ft01"),
+        "p2": ("p2_sit01",),
+    }
+    assert stages["p1"].history == (("rolling_mean", 20), ("rolling_std", 20))
+
+
+def test_harness_detects_the_injected_attacks(hai_fixture):
+    dataset = hai.load(str(hai_fixture))
+    report = evaluate_dataset(dataset, DETECTION, {"alpha": "auto"}, train_max_records=4000)
+    assert report["dataset"]["attacks"] == 3 and report["dataset"]["test_days"] > 0
+    assert set(report["configurations"]) == {"per_record", "history", "per_stage"}
+    for name, result in report["configurations"].items():
+        events = result["events"]
+        assert events["attacks_detected"] == 3, name
+        assert events["detection_rate"] > events["detection_rate_by_chance"], name
+        assert result["records"]["recall"] > 0.5, name
+    assert set(report["configurations"]["per_stage"]["models"]) == {"p1", "p2"}
+    assert "cross-layer correlation is not measured" in report["notes"][0]
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_evaluate_command_on_a_dataset(hai_fixture, capsys):
+    argv = [
+        "evaluate",
+        "--dataset",
+        "hai",
+        "--path",
+        str(hai_fixture),
+        "--train-max-records",
+        "3000",
+    ]
+    assert main.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["dataset"]["version"] == "21.03"
+    assert report["parameters"]["train_max_records"] == 3000
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_evaluate_command_reports_dataset_problems(tmp_path, capsys):
+    assert main.main(["evaluate", "--dataset", "batadal", "--path", str(tmp_path)]) == 2
+    assert "batadal.net" in capsys.readouterr().err
+    assert main.main(["evaluate", "--dataset", "hai", "--history"]) == 2

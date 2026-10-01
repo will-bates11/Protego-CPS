@@ -1,0 +1,292 @@
+"""
+Detection quality on public CPS datasets.
+
+The datasets are replayed through the same functions the service uses: a
+feature definition validated like FEATURES_FILE, the layer pipeline,
+calibration, scoring and correlation. Every dataset here holds process readings
+only, so everything runs on the sensor layer and correlation looks for
+significant single-layer windows (min_layers 1). Cross-layer correlation, which
+the synthetic benchmark measures, is not exercised; the report says so.
+
+Three configurations are compared:
+
+- per_record: one model over every tag that varies in training, features of
+  each reading on its own;
+- history: the same, plus each tag's rolling mean and standard deviation over
+  the source's last readings;
+- per_stage: one model per process stage, each over that stage's tags, with
+  history features. Stages have different tags, and device classes share their
+  layer's fields, so stages are separate feature definitions, as separate
+  deployments would be, rather than device classes.
+
+Metrics are reported per reading (a reading is flagged when any model flagged
+it) and per attack: the share of attacks with a finding while they ran or
+within one window after, the time from an attack's start to the end of the
+first such window (when the finding can be stored), and findings outside any
+attack per day of test data.
+"""
+
+import json
+import logging
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from protego_cps.datasets import Dataset
+from protego_cps.datasets.common import attack_events
+from protego_cps.detection.correlation import correlate
+from protego_cps.feature_config import LayerFeatures, parse_features
+from protego_cps.processing.features import add_history, build_pipeline, calibrate, score_records
+
+logger = logging.getLogger(__name__)
+
+LAYER = "sensor"
+CONFIGURATIONS = ("per_record", "history", "per_stage")
+SINGLE_LAYER_NOTE = (
+    "This dataset holds process readings only. All models run on the sensor layer and "
+    "findings need one significant layer (min_layers 1); cross-layer correlation is not "
+    "measured here."
+)
+
+
+def varying(train: pd.DataFrame, columns: list[str]) -> list[str]:
+    """Columns with more than one distinct value in training; constant tags carry nothing."""
+    return [c for c in columns if train[c].nunique(dropna=True) > 1]
+
+
+def _definition(fields: list[str], history_records: int | None) -> LayerFeatures:
+    """A sensor-layer feature definition, validated as a FEATURES_FILE would be."""
+    spec: dict[str, Any] = {"fields": fields}
+    if history_records:
+        spec["history"] = [
+            {"type": "rolling_mean", "records": history_records},
+            {"type": "rolling_std", "records": history_records},
+        ]
+    return parse_features(json.dumps({LAYER: spec}))[LAYER]
+
+
+def model_definitions(
+    dataset: Dataset, configuration: str, history_records: int
+) -> dict[str, LayerFeatures]:
+    """:return: Source name -> feature definition of the model scoring it."""
+    tags = [c for c in dataset.train.columns if c not in ("timestamp", "segment")]
+    if configuration == "per_record":
+        return {"plant": _definition(varying(dataset.train, tags), None)}
+    if configuration == "history":
+        return {"plant": _definition(varying(dataset.train, tags), history_records)}
+    if configuration == "per_stage":
+        definitions = {}
+        for stage, columns in sorted(dataset.stages.items()):
+            fields = varying(dataset.train, columns)
+            if fields:
+                definitions[stage] = _definition(fields, history_records)
+        return definitions
+    raise ValueError(f"Unknown configuration {configuration!r}")
+
+
+def _records(frame: pd.DataFrame, source: str, features: LayerFeatures) -> pd.DataFrame:
+    """One source's records, with history computed within each file (segment)."""
+    records = pd.DataFrame(
+        {
+            "id": np.arange(1, len(frame) + 1),
+            "timestamp": frame["timestamp"].to_numpy(),
+            "source_id": source + "@" + frame["segment"].astype(str).to_numpy(),
+        }
+    )
+    for field in features.fields:
+        records[field] = frame[field].to_numpy(dtype=float)
+    if features.history:
+        records = add_history(records, LAYER, features)
+    return records
+
+
+def _sample(records: pd.DataFrame, limit: int) -> pd.DataFrame:
+    """At most `limit` records, evenly spaced, so every period of training is represented."""
+    if len(records) <= limit:
+        return records
+    return records.iloc[np.linspace(0, len(records) - 1, limit).round().astype(int)]
+
+
+def _overlaps(finding, start, end):
+    return (
+        pd.Timestamp(finding["window_start"]) <= end and pd.Timestamp(finding["window_end"]) > start
+    )
+
+
+def event_metrics(findings, events, window_seconds, test_days):
+    """
+    Attacks detected, time to detection and false alarms, from findings.
+
+    detection_rate_by_chance is what the same false alarms would detect if
+    they fell at random times: with a share p of attack-free windows holding a
+    false alarm, an attack whose time (plus one window of grace) touches k
+    windows is hit by chance with probability 1 - (1 - p) ** k. Detection
+    rates close to it mean little.
+    """
+    grace = pd.Timedelta(seconds=window_seconds)
+    detected, delays = 0, []
+    for start, end in events:
+        hits = [f for f in findings if _overlaps(f, start, end + grace)]
+        if hits:
+            detected += 1
+            first_end = min(pd.Timestamp(f["window_end"]) for f in hits)
+            delays.append(max((first_end - start).total_seconds(), 0.0))
+    false = [f for f in findings if not any(_overlaps(f, s, e + grace) for s, e in events)]
+    false_alarms = len(false)
+    window = pd.Timedelta(seconds=window_seconds)
+    windows_total = test_days * 86400 / window_seconds
+    attack_windows = sum(((e + grace - s) / window) + 1 for s, e in events)
+    free_windows = max(windows_total - attack_windows, 1.0)
+    share = min(len({f["window_start"] for f in false}) / free_windows, 1.0)
+    chance = [1 - (1 - share) ** (np.ceil((e + grace - s) / window) + 1) for s, e in events]
+    return {
+        "attacks": len(events),
+        "attacks_detected": detected,
+        "detection_rate": round(detected / len(events), 4) if events else 0.0,
+        "median_seconds_to_detection": round(float(np.median(delays)), 1) if delays else None,
+        "mean_seconds_to_detection": round(float(np.mean(delays)), 1) if delays else None,
+        "detection_rate_by_chance": round(float(np.mean(chance)), 4) if chance else 0.0,
+        "false_alarms": false_alarms,
+        "false_alarms_per_day": round(false_alarms / test_days, 2) if test_days else None,
+    }
+
+
+def record_metrics(truth, flagged):
+    truth = np.asarray(truth, dtype=bool)
+    flagged = np.asarray(flagged, dtype=bool)
+    tp = int((truth & flagged).sum())
+    fp = int((~truth & flagged).sum())
+    fn = int((truth & ~flagged).sum())
+    tn = int((~truth & ~flagged).sum())
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    return {
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(2 * precision * recall / (precision + recall), 4)
+        if precision + recall
+        else 0.0,
+        "false_positive_rate": round(fp / (fp + tn), 4) if fp + tn else 0.0,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+    }
+
+
+def _test_days(test: pd.DataFrame, interval_seconds: float) -> float:
+    spans = test.groupby("segment")["timestamp"].agg(["min", "max"])
+    seconds = ((spans["max"] - spans["min"]).dt.total_seconds() + interval_seconds).sum()
+    return float(seconds) / 86400
+
+
+def evaluate_configuration(
+    dataset: Dataset,
+    configuration: str,
+    detection: dict[str, Any],
+    correlation: dict[str, Any],
+    window_seconds: int,
+    train_max_records: int,
+    history_records: int,
+) -> dict[str, Any]:
+    definitions = model_definitions(dataset, configuration, history_records)
+    test = dataset.test.reset_index(drop=True)
+    flagged = np.zeros(len(test), dtype=bool)
+    scored_parts, calibrations = [], {}
+    for source, features in definitions.items():
+        logger.info(
+            "%s/%s: training on %d tags (%d features)",
+            configuration,
+            source,
+            len(features.fields),
+            len(features.feature_names(LAYER)),
+        )
+        train = _sample(_records(dataset.train, source, features), train_max_records)
+        pipeline = build_pipeline(LAYER, detection, features).fit(train)
+        calibration = calibrate(LAYER, detection, train, pipeline, features)
+        records = _records(test, source, features)
+        scored = score_records(pipeline, records)
+        flagged |= scored["is_anomaly"].to_numpy(dtype=bool)
+        scored_parts.append(scored)
+        for segment_source in scored["source_id"].unique():
+            calibrations[segment_source] = calibration
+    scored_all = pd.concat(scored_parts, ignore_index=True)
+    scored_all["id"] = np.arange(1, len(scored_all) + 1)
+    findings = correlate(
+        {LAYER: scored_all},
+        window_seconds,
+        1,
+        calibration={LAYER: next(iter(calibrations.values()))},
+        alpha=correlation.get("alpha", "auto"),
+        source_calibration={LAYER: calibrations},
+        hop_seconds=window_seconds,
+    )
+    events = attack_events(test)
+    return {
+        "models": {
+            source: {
+                "tags": len(features.fields),
+                "features": len(features.feature_names(LAYER)),
+            }
+            for source, features in definitions.items()
+        },
+        "records": record_metrics(test["attack"], flagged),
+        "findings": len(findings),
+        "events": event_metrics(
+            findings, events, window_seconds, _test_days(test, dataset.interval_seconds)
+        ),
+    }
+
+
+def evaluate_dataset(
+    dataset: Dataset,
+    detection: dict[str, Any],
+    correlation: dict[str, Any],
+    window_seconds: int | None = None,
+    train_max_records: int = 200_000,
+    history_records: int = 20,
+    configurations: tuple[str, ...] = CONFIGURATIONS,
+) -> dict[str, Any]:
+    """
+    Train on the dataset's attack-free split and evaluate on its labelled split.
+    :param window_seconds: Correlation window; the dataset's default when None.
+    :param train_max_records: Training records per model, evenly spaced over the split.
+    :param history_records: Readings in the rolling history features.
+    """
+    window = window_seconds or dataset.window_seconds
+    report: dict[str, Any] = {
+        "dataset": {
+            "name": dataset.name,
+            "version": dataset.version,
+            "files": dataset.files,
+            "train_records": len(dataset.train),
+            "test_records": len(dataset.test),
+            "test_days": round(_test_days(dataset.test, dataset.interval_seconds), 2),
+            "attack_records": int(dataset.test["attack"].sum()),
+            "attacks": len(attack_events(dataset.test)),
+            "stages": {stage: len(tags) for stage, tags in sorted(dataset.stages.items())},
+        },
+        "configurations": {},
+        "parameters": {
+            "detection": dict(detection),
+            "window_seconds": window,
+            "train_max_records": train_max_records,
+            "history_records": history_records,
+            "min_layers": 1,
+        },
+        "notes": [SINGLE_LAYER_NOTE],
+    }
+    if dataset.notice:
+        report["notes"].append(dataset.notice)
+    for configuration in configurations:
+        report["configurations"][configuration] = evaluate_configuration(
+            dataset,
+            configuration,
+            detection,
+            correlation,
+            window,
+            train_max_records,
+            history_records,
+        )
+    return report

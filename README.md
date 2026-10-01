@@ -17,7 +17,7 @@ Protego CPS detects anomalies across the layers of a cyber-physical system (sens
 2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) on recent records and saves it as a signed model.
 3. **Detection** (`protego-cps detect`): continuously scores newly stored records with the current models.
 4. **Correlation**: groups each source's anomalies into time windows (fixed by default, or sliding). A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`, and optionally published as alerts.
-5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios.
+5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios, and on public CPS datasets (HAI, BATADAL, SWaT, WADI).
 
 ## Quick Start
 
@@ -107,7 +107,7 @@ Installing the package provides these commands:
 | `protego-cps migrate` | Apply pending database schema migrations |
 | `protego-cps prune --days N` | Delete records and findings older than N days |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
-| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features |
+| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features, `--dataset hai` evaluates on a public CPS dataset |
 | `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
@@ -201,7 +201,7 @@ Known limitations:
 - **Isolation Forest scores saturate** for extreme values, so the lowest score in a finding indicates that a record was anomalous, not by how much.
 - **Single detection instance**: running two `protego-cps detect` instances against one database duplicates every finding and alert. Ingestion scales separately with `protego-cps ingest`.
 - **Training assumes normal data**: training on a period that contains an attack teaches the model that the attack is normal.
-- **Evaluation is synthetic**: `protego-cps evaluate` measures detection on generated scenarios; results on real plant data will differ.
+- **Weak on real plant data so far**: on the public HAI dataset (see "Evaluation on public datasets" in [DEPLOYMENT.md](DEPLOYMENT.md)), the default settings detect 60 to 74% of the HAI 21.03 attacks but raise 41 to 67 false alarms a day, and detect few of the subtler HAI 22.04 attacks. The near-perfect synthetic results do not carry over; improving this is tracked in the issues.
 
 ## Planned
 

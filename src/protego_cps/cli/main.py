@@ -542,10 +542,37 @@ def cmd_demo(args):
 # evaluate
 
 
-def cmd_evaluate(args):
-    if sum((args.device_classes, args.windowing, args.history)) > 1:
-        print("Use only one of --device-classes, --windowing and --history", file=sys.stderr)
+def _evaluate_dataset(args):
+    from protego_cps.datasets import DatasetError, loaders
+    from protego_cps.detection.dataset_evaluation import evaluate_dataset
+
+    try:
+        dataset = loaders()[args.dataset].load(args.path, args.version, fetch=args.download)
+    except (DatasetError, ValueError) as e:
+        print(f"Dataset error: {e}", file=sys.stderr)
         return EXIT_CONFIG
+    if dataset.notice:
+        print(dataset.notice, file=sys.stderr)
+    report = evaluate_dataset(
+        dataset,
+        DETECTION,
+        CORRELATION,
+        window_seconds=args.window_seconds,
+        train_max_records=args.train_max_records or SERVICE["train_max_records"],
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return EXIT_OK
+
+
+def cmd_evaluate(args):
+    if sum((args.device_classes, args.windowing, args.history, bool(args.dataset))) > 1:
+        print(
+            "Use only one of --device-classes, --windowing, --history and --dataset",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+    if args.dataset:
+        return _evaluate_dataset(args)
     if args.device_classes:
         report = evaluate_device_classes(
             DETECTION, CORRELATION, seed=args.seed, windows=args.windows
@@ -724,6 +751,32 @@ def parse_args(argv=None):
         action="store_true",
         help="compare per-record sensor features with history features on slow drift "
         "and frozen sensor scenarios",
+    )
+    evaluate_parser.add_argument(
+        "--dataset",
+        choices=("hai", "batadal", "swat", "wadi"),
+        help="evaluate on a public CPS dataset instead of synthetic data",
+    )
+    evaluate_parser.add_argument(
+        "--path",
+        default="datasets",
+        help="directory holding the dataset's own directory (default: %(default)s)",
+    )
+    evaluate_parser.add_argument(
+        "--download",
+        action="store_true",
+        help="download the dataset first and verify its pinned checksums (HAI only)",
+    )
+    evaluate_parser.add_argument("--version", help="dataset version (HAI: 21.03 or 22.04)")
+    evaluate_parser.add_argument(
+        "--train-max-records",
+        type=_positive_int,
+        help="training records per model, evenly spaced (default: TRAIN_MAX_RECORDS)",
+    )
+    evaluate_parser.add_argument(
+        "--window-seconds",
+        type=_positive_int,
+        help="correlation window (default: per dataset, 60 for HAI)",
     )
     keygen = commands.add_parser("keygen", help="create an Ed25519 key pair for signing models")
     keygen.add_argument("--out", required=True, help="directory for the key files")
