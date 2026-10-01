@@ -16,7 +16,7 @@ from protego_cps import synthetic
 from protego_cps.detection.correlation import correlate, hop_seconds
 from protego_cps.feature_config import LayerFeatures
 from protego_cps.layers import FIELDS, LAYERS
-from protego_cps.processing.features import build_pipeline, calibrate, score_records
+from protego_cps.processing.features import fit_layer, score_records
 
 
 def _metrics(truth, predicted):
@@ -86,8 +86,7 @@ def evaluate(
     pipelines, calibration = {}, {}
     for layer in LAYERS:
         train = pd.DataFrame(synthetic.normal_records(layer, train_rows, rng))
-        pipelines[layer] = build_pipeline(layer, detection).fit(train)
-        calibration[layer] = calibrate(layer, detection, train, pipelines[layer])
+        pipelines[layer], calibration[layer] = fit_layer(layer, detection, train)
 
     records, incidents = synthetic.labelled_timeline(
         windows, records_per_window, window_seconds, single_rate, coordinated_rate, rng, start
@@ -196,15 +195,14 @@ def evaluate_device_classes(
             profile: pd.DataFrame(synthetic.normal_records(layer, train_rows, rng, profile))
             for profile in ("pump", "boiler")
         }
-        union = pd.concat(train.values(), ignore_index=True)
-        pipeline = build_pipeline(layer, detection).fit(union)
-        shared[layer] = (pipeline, calibrate(layer, detection, union, pipeline))
+        # Each profile is its own source, so each is held out in its own last 20%.
+        union = pd.concat(
+            [frame.assign(source_id=profile) for profile, frame in train.items()],
+            ignore_index=True,
+        )
+        shared[layer] = fit_layer(layer, detection, union)
         for profile, frame in train.items():
-            pipeline = build_pipeline(layer, detection).fit(frame)
-            class_models[(layer, profile)] = (
-                pipeline,
-                calibrate(layer, detection, frame, pipeline),
-            )
+            class_models[(layer, profile)] = fit_layer(layer, detection, frame)
 
     records, attacked = _device_class_timeline(
         windows, records_per_window, window_seconds, attack_rate, rng, start
@@ -374,8 +372,7 @@ def evaluate_windowing(
     pipelines, calibration = {}, {}
     for layer in LAYERS:
         train = pd.DataFrame(synthetic.normal_records(layer, train_rows, rng))
-        pipelines[layer] = build_pipeline(layer, detection).fit(train)
-        calibration[layer] = calibrate(layer, detection, train, pipelines[layer])
+        pipelines[layer], calibration[layer] = fit_layer(layer, detection, train)
 
     def frames_of(records):
         frames = {}
@@ -562,7 +559,7 @@ def evaluate_history(
     report: dict[str, Any] = {}
     history_features = features or HISTORY_FEATURES
     for name, definition in (("per_record", None), ("history", history_features)):
-        pipeline = build_pipeline("sensor", detection, definition).fit(train)
+        pipeline, _ = fit_layer("sensor", detection, train, definition)
         flagged = score_records(pipeline, timeline)["is_anomaly"].to_numpy(dtype=bool)
         # Readings whose history window still holds episode readings are left
         # out of the false positive rate.

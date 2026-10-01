@@ -37,7 +37,7 @@ from protego_cps.datasets import Dataset
 from protego_cps.datasets.common import attack_events
 from protego_cps.detection.correlation import correlate
 from protego_cps.feature_config import LayerFeatures, parse_features
-from protego_cps.processing.features import add_history, build_pipeline, calibrate, score_records
+from protego_cps.processing.features import add_history, fit_layer, score_records
 
 logger = logging.getLogger(__name__)
 
@@ -114,9 +114,39 @@ def _overlaps(finding, start, end):
     )
 
 
+def episodes(findings, window_seconds):
+    """
+    Group findings into episodes: a source's findings in consecutive windows,
+    or with one quiet window between them, are one episode, which an operator
+    handles once.
+    :return: One (source_id, first window start, last window end) per episode.
+    """
+    gap = pd.Timedelta(seconds=window_seconds)
+    by_source: dict[str, list[tuple[pd.Timestamp, pd.Timestamp]]] = {}
+    for finding in findings:
+        by_source.setdefault(finding.get("source_id", ""), []).append(
+            (pd.Timestamp(finding["window_start"]), pd.Timestamp(finding["window_end"]))
+        )
+    result = []
+    for source, windows in by_source.items():
+        windows.sort()
+        start, end = windows[0]
+        for next_start, next_end in windows[1:]:
+            if next_start <= end + gap:
+                end = max(end, next_end)
+                continue
+            result.append((source, start, end))
+            start, end = next_start, next_end
+        result.append((source, start, end))
+    return result
+
+
 def event_metrics(findings, events, window_seconds, test_days):
     """
     Attacks detected, time to detection and false alarms, from findings.
+
+    false_alarm_episodes counts false alarms as an operator meets them:
+    consecutive false findings of one source are one episode (see episodes).
 
     detection_rate_by_chance is what the same false alarms would detect if
     they fell at random times: with a share p of attack-free windows holding a
@@ -134,6 +164,7 @@ def event_metrics(findings, events, window_seconds, test_days):
             delays.append(max((first_end - start).total_seconds(), 0.0))
     false = [f for f in findings if not any(_overlaps(f, s, e + grace) for s, e in events)]
     false_alarms = len(false)
+    false_episodes = episodes(false, window_seconds)
     window = pd.Timedelta(seconds=window_seconds)
     windows_total = test_days * 86400 / window_seconds
     attack_windows = sum(((e + grace - s) / window) + 1 for s, e in events)
@@ -149,6 +180,10 @@ def event_metrics(findings, events, window_seconds, test_days):
         "detection_rate_by_chance": round(float(np.mean(chance)), 4) if chance else 0.0,
         "false_alarms": false_alarms,
         "false_alarms_per_day": round(false_alarms / test_days, 2) if test_days else None,
+        "false_alarm_episodes": len(false_episodes),
+        "false_alarm_episodes_per_day": (
+            round(len(false_episodes) / test_days, 2) if test_days else None
+        ),
     }
 
 
@@ -203,8 +238,7 @@ def evaluate_configuration(
             len(features.feature_names(LAYER)),
         )
         train = _sample(_records(dataset.train, source, features), train_max_records)
-        pipeline = build_pipeline(LAYER, detection, features).fit(train)
-        calibration = calibrate(LAYER, detection, train, pipeline, features)
+        pipeline, calibration = fit_layer(LAYER, detection, train, features)
         records = _records(test, source, features)
         scored = score_records(pipeline, records)
         flagged |= scored["is_anomaly"].to_numpy(dtype=bool)

@@ -40,12 +40,12 @@ def test_mock_mode_defaults():
     assert s.correlation == {
         "window_seconds": 60,
         "min_layers": 2,
-        "alpha": "auto",
+        "alpha": 1e-9,
         "mode": "tumbling",
     }
     assert s.detection == {
-        "detector": "isolation_forest",
-        "contamination": 0.01,
+        "detector": "deviation",
+        "contamination": 0.0003,
         "n_estimators": 200,
         "nu": 0.01,
         "random_state": 42,
@@ -357,3 +357,15 @@ def test_status_and_alert_overrides():
 def test_invalid_status_and_alert_settings(name, value):
     with pytest.raises(ConfigError, match=name):
         load(DB_MOCK="true", **{name: value})
+
+
+def test_detector_defaults_follow_the_detector():
+    forest = load(DB_MOCK="true", DETECTOR="isolation_forest")
+    assert forest.detection["contamination"] == 0.01 and forest.correlation["alpha"] == "auto"
+    deviation = load(DB_MOCK="true", DETECTOR_CONTAMINATION="", CORRELATION_ALPHA="")
+    assert deviation.detection["contamination"] == 0.0003
+    assert deviation.correlation["alpha"] == 1e-9
+    explicit = load(DB_MOCK="true", DETECTOR_CONTAMINATION="0.001", CORRELATION_ALPHA="auto")
+    assert explicit.detection["contamination"] == 0.001 and explicit.correlation["alpha"] == "auto"
+    with pytest.raises(ConfigError, match="cannot be auto"):
+        load(DB_MOCK="true", DETECTOR="deviation", DETECTOR_CONTAMINATION="auto")

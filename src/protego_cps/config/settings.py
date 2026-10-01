@@ -237,16 +237,24 @@ def _ingestion(env):
     }
 
 
-_DETECTORS = {"isolation_forest", "one_class_svm"}
+_DETECTORS = {"isolation_forest", "one_class_svm", "deviation"}
+
+
+# Defaults that depend on the detector (see DEPLOYMENT.md, "Detection models").
+_DEFAULT_CONTAMINATION = {"deviation": 0.0003}
+_DEFAULT_ALPHA = {"deviation": 1e-9}
 
 
 def _detection(env):
-    detector = _get(env, "DETECTOR", "isolation_forest").lower()
+    detector = _get(env, "DETECTOR", "deviation").lower()
     if detector not in _DETECTORS:
         raise ConfigError(f"DETECTOR must be one of {', '.join(sorted(_DETECTORS))}")
-    contamination = _get(env, "DETECTOR_CONTAMINATION", "0.01").lower()
+    default = _DEFAULT_CONTAMINATION.get(detector, 0.01)
+    contamination = (_get(env, "DETECTOR_CONTAMINATION") or str(default)).lower()
+    if contamination == "auto" and detector == "deviation":
+        raise ConfigError("DETECTOR_CONTAMINATION cannot be auto with DETECTOR=deviation")
     if contamination != "auto":
-        contamination = _float(env, "DETECTOR_CONTAMINATION", 0.01, 0.0001, 0.5)
+        contamination = _float(env, "DETECTOR_CONTAMINATION", default, 0.0001, 0.5)
     return {
         "detector": detector,
         # IsolationForest: the threshold is set so this share of the (assumed
@@ -263,21 +271,22 @@ def _detection(env):
     }
 
 
-def _alpha(env):
-    raw = _get(env, "CORRELATION_ALPHA", "auto").lower()
+def _alpha(env, detector):
+    default = _DEFAULT_ALPHA.get(detector, "auto")
+    raw = (_get(env, "CORRELATION_ALPHA") or str(default)).lower()
     if raw == "auto":
         return "auto"
-    return _float(env, "CORRELATION_ALPHA", None, 1e-9, 0.5)
+    return _float(env, "CORRELATION_ALPHA", default, 1e-12, 0.5)
 
 
-def _correlation(env):
+def _correlation(env, detector):
     return {
         "window_seconds": _int(env, "CORRELATION_WINDOW_SECONDS", 60, 1, 86400),
         "min_layers": _int(env, "CORRELATION_MIN_LAYERS", 2, 1, 3),
         # Significance level for "this layer has more anomalies in the window
         # than its false positive rate explains". "auto" uses each layer's
         # calibrated false positive rate.
-        "alpha": _alpha(env),
+        "alpha": _alpha(env, detector),
         # "tumbling": fixed windows; "sliding": windows starting every quarter window.
         "mode": _correlation_mode(env),
     }
@@ -393,14 +402,15 @@ def load_settings(env=None):
     :raises ConfigError: If any value is missing or invalid.
     """
     env = os.environ if env is None else env
+    detection = _detection(env)
     return Settings(
         database=_database(env),
         kafka=_kafka(env),
         logging=_logging(env),
         model_dir=_required(env, "MODEL_DIR", "models"),
         ingestion=_ingestion(env),
-        detection=_detection(env),
-        correlation=_correlation(env),
+        detection=detection,
+        correlation=_correlation(env, detection["detector"]),
         service=_service(env),
         status=_status(env),
         alerts=_alerts(env),
