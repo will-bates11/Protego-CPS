@@ -7,16 +7,20 @@ import pandas as pd
 import pytest
 from signing_helpers import SIGNER, TRUSTED
 
+from protego_cps import metrics, synthetic
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
     bundle_metadata,
     load_layer_model,
+    model_path,
     save_model,
     train_layer,
 )
-from protego_cps.feature_config import LayerFeatures, parse_features
+from protego_cps.detection.service import DetectionService
+from protego_cps.feature_config import DEFAULTS, LayerFeatures, parse_features
+from protego_cps.layers import LAYERS
 from protego_cps.processing.detectors import MAX_DECIMALS, RelationResiduals, reading_steps
-from protego_cps.processing.features import build_pipeline, fit_layer
+from protego_cps.processing.features import build_pipeline, fit_layer, score_records
 
 DETECTION = {
     "detector": "deviation",
@@ -256,3 +260,59 @@ def test_models_fitted_before_resolution_was_recorded_still_transform():
     del step.resolution_
     assert np.isfinite(step.transform(np.round(X, 1))).all()
     assert step.transform(X).shape == expected.shape
+
+
+def test_coarsely_reported_readings_are_counted_and_reported_once(storage, tmp_path, caplog):
+    sensor = replace(DEFAULTS["sensor"], relations="linear")
+    features = {**DEFAULTS, "sensor": sensor}
+    rng = np.random.default_rng(0)
+    start = pd.Timestamp("2026-01-01 12:00")
+    for layer in LAYERS:
+        records = pd.DataFrame(synthetic.normal_records(layer, 2000, rng))
+        records["timestamp"] = start - pd.Timedelta(hours=1)
+        train_layer(
+            layer,
+            records,
+            DETECTION,
+            model_path=model_path(str(tmp_path), layer),
+            signer=SIGNER,
+            features=features[layer],
+        )
+    fine = synthetic.normal_records("sensor", 20, rng)
+    coarse = [
+        {**r, **{f: round(r[f], 2) for f in ("sensor_1", "sensor_2", "sensor_3")}}
+        for r in synthetic.normal_records("sensor", 30, rng)
+    ]
+    for i, record in enumerate(fine + coarse):
+        record["timestamp"] = (start + pd.Timedelta(seconds=i)).to_pydatetime()
+    storage.insert_records("sensor", fine + coarse)
+    correlation = {"window_seconds": 60, "min_layers": 2, "alpha": "auto", "mode": "tumbling"}
+    service = DetectionService(
+        storage,
+        str(tmp_path),
+        TRUSTED,
+        correlation,
+        clock=lambda: start.to_pydatetime(),
+        features=features,
+    )
+    with caplog.at_level("WARNING"):
+        service.run_cycle()
+        assert metrics.RELATION_ROUNDED.value(layer="sensor") == 30
+        storage.insert_records(
+            "sensor",
+            [{**coarse[0], "timestamp": (start + pd.Timedelta(minutes=5)).to_pydatetime()}],
+        )
+        service.run_cycle()
+    assert metrics.RELATION_ROUNDED.value(layer="sensor") == 31
+    warnings = [r for r in caplog.records if "fewer decimals" in r.getMessage()]
+    assert len(warnings) == 1 and "30 sensor records" in warnings[0].getMessage()
+
+
+def test_scores_say_which_records_were_rounded():
+    train = _tight(3000, seed=4)
+    pipeline, _ = fit_layer("sensor", DETECTION, train, TIGHT)
+    probe = _tight(10, seed=5)
+    probe.loc[5:, list(TIGHT.fields)] = probe.loc[5:, list(TIGHT.fields)].round(2)
+    assert score_records(pipeline, probe)["rounded"].tolist() == [False] * 5 + [True] * 5
+    values, _ = fit_layer("sensor", DETECTION, train, replace(TIGHT, relations=None))
+    assert "rounded" not in score_records(values, probe)
