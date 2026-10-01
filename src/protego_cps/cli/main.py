@@ -39,6 +39,7 @@ from protego_cps.config.settings import (
 from protego_cps.detection.alerts import AlertPublisher
 from protego_cps.detection.anomaly_detection import (
     class_model_files,
+    legacy_model_files,
     model_path,
     remove_model,
     train_layer,
@@ -81,7 +82,7 @@ class TrainingDataError(Exception):
 
 def trainer_signer():
     """
-    Load the private key that train and models resign sign with.
+    Load the private key that train and models convert sign with.
     :raises ConfigError: If MODEL_SIGNING_KEY_FILE is unset, unreadable, too
         permissive or not an Ed25519 private key.
     """
@@ -240,6 +241,10 @@ def train_models(storage, signer, now=None, model_dir=None):
         if key not in class_frames:
             remove_model(path)
             logger.info("Removed %s model for device class %s", *key)
+    # Pickle models of earlier versions are never loaded; the new models replace them.
+    for path in legacy_model_files(model_dir):
+        remove_model(path)
+        logger.info("Removed %s, a pickle model replaced by the new skops models", path)
     return bundles
 
 
@@ -255,7 +260,7 @@ def cmd_train(args):
     if LEGACY_HMAC_KEY:
         logger.warning(
             "MODEL_SIGNING_KEY is set but no longer used to sign models; remove it once "
-            "`protego-cps models resign` has run"
+            "`protego-cps models convert` has run"
         )
     logger.info("Signing models with key %s", args.signer.key_id)
     try:
@@ -610,8 +615,8 @@ def cmd_keygen(args):
 # models
 
 
-def cmd_models_resign(args):
-    from protego_cps.detection.legacy_manifest import resign_models
+def cmd_models_convert(args):
+    from protego_cps.detection.legacy_models import convert_models
 
     if args.hmac_key_file:
         try:
@@ -621,19 +626,15 @@ def cmd_models_resign(args):
             raise ConfigError(f"Cannot read --hmac-key-file: {e.strerror}") from None
     else:
         secret = legacy_hmac_key(LEGACY_HMAC_KEY)
-    if not secret:
-        raise ConfigError(
-            "The version 1 secret is needed to verify models before re-signing them: pass "
-            "--hmac-key-file or set MODEL_SIGNING_KEY"
-        )
-    results = resign_models(MODEL_DIR, args.signer, secret)
+    trusted = TrustedKeys(args.trusted_keys) if args.trusted_keys else None
+    results = convert_models(MODEL_DIR, args.signer, secret, trusted)
     for result in results:
         detail = f": {result.detail}" if result.detail else ""
         print(f"{result.status} {result.path}{detail}")
     counts = Counter(result.status for result in results)
     print(
-        f"{counts['resigned']} re-signed with key {args.signer.key_id}, "
-        f"{counts['already_v2']} already version 2, {counts['failed']} not re-signed"
+        f"{counts['converted']} converted to skops and signed with key {args.signer.key_id}, "
+        f"{counts['failed']} not converted"
     )
     return EXIT_FAILURE if counts["failed"] else EXIT_OK
 
@@ -649,7 +650,7 @@ COMMANDS = {
     "demo": cmd_demo,
     "evaluate": cmd_evaluate,
     "keygen": cmd_keygen,
-    "models": cmd_models_resign,
+    "models": cmd_models_convert,
 }
 
 
@@ -742,13 +743,20 @@ def parse_args(argv=None):
     )
     models = commands.add_parser("models", help="manage model files")
     model_commands = models.add_subparsers(dest="models_command", required=True, metavar="ACTION")
-    resign = model_commands.add_parser(
-        "resign",
-        help="re-sign version 1 (HMAC) models in MODEL_DIR with MODEL_SIGNING_KEY_FILE, "
-        "after verifying them with the old secret",
+    convert = model_commands.add_parser(
+        "convert",
+        help="convert the pickle models in MODEL_DIR to skops models signed with "
+        "MODEL_SIGNING_KEY_FILE, after verifying them",
     )
-    resign.add_argument(
-        "--hmac-key-file", help="file holding the old MODEL_SIGNING_KEY (default: the variable)"
+    convert.add_argument(
+        "--hmac-key-file",
+        help="file holding the old MODEL_SIGNING_KEY, for version 1 (HMAC) manifests "
+        "(default: the variable)",
+    )
+    convert.add_argument(
+        "--trusted-keys",
+        metavar="FILE",
+        help="public keys version 2 manifests may be signed with, besides the signing key's own",
     )
     return parser.parse_args(argv)
 

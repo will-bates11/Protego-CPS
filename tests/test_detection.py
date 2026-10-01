@@ -41,7 +41,7 @@ def records():
 
 
 def test_model_path():
-    assert model_path("/m", "network") == os.path.join("/m", "network_model.pkl")
+    assert model_path("/m", "network") == os.path.join("/m", "network_model.skops")
 
 
 def test_train_and_load_layer_bundle(tmp_path, records):
@@ -73,35 +73,36 @@ def test_train_layer_requires_records(tmp_path, records):
             "sensor",
             records.iloc[0:0],
             DETECTION,
-            model_path=str(tmp_path / "m.pkl"),
+            model_path=str(tmp_path / "m.skops"),
             signer=SIGNER,
         )
 
 
 def test_load_rejects_bundle_for_other_layer(tmp_path, records):
-    path = str(tmp_path / "sensor_model.pkl")
+    path = str(tmp_path / "sensor_model.skops")
     train_layer("sensor", records, DETECTION, model_path=path, signer=SIGNER)
     with pytest.raises(ModelMismatchError, match="holds a sensor model, not network"):
         load_layer_model("network", path, trusted_keys=TRUSTED)
 
 
 @pytest.mark.parametrize(
-    "bundle",
+    "metadata",
     [
-        "not a dict",
-        {"format": 1, "layer": "sensor"},
-        {"format": 1, "layer": "sensor", "feature_names": ["sensor_1"]},
+        {},
+        {"format": 2, "layer": "sensor"},
+        {"format": 2, "layer": "sensor", "feature_names": ["sensor_1"]},
     ],
 )
-def test_load_rejects_outdated_bundles(tmp_path, bundle):
-    path = str(tmp_path / "sensor_model.pkl")
-    save_model(bundle, path, signer=SIGNER)
+def test_load_rejects_outdated_bundles(tmp_path, records, metadata):
+    path = str(tmp_path / "sensor_model.skops")
+    bundle = train_layer("sensor", records, DETECTION, model_path=path, signer=SIGNER)
+    save_model(bundle["pipeline"], path, signer=SIGNER, metadata=metadata)
     with pytest.raises(ModelMismatchError, match="retrain"):
         load_layer_model("sensor", path, trusted_keys=TRUSTED)
 
 
 def test_one_class_svm_bundle(tmp_path, records):
-    path = str(tmp_path / "sensor_model.pkl")
+    path = str(tmp_path / "sensor_model.skops")
     detection = DETECTION | {"detector": "one_class_svm"}
     bundle = train_layer("sensor", records, detection, model_path=path, signer=SIGNER)
     assert type(bundle["pipeline"][-1]).__name__ == "OneClassSVM"

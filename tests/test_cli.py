@@ -263,7 +263,7 @@ def test_invalid_log_level_is_a_configuration_error(monkeypatch, capsys):
     "command, setting",
     [
         (["train"], "MODEL_SIGNING_KEY_FILE"),
-        (["models", "resign"], "MODEL_SIGNING_KEY_FILE"),
+        (["models", "convert"], "MODEL_SIGNING_KEY_FILE"),
         (["detect"], "MODEL_TRUSTED_KEYS_FILE"),
     ],
 )
@@ -288,8 +288,8 @@ def test_train_models_writes_signed_models(runtime_dirs, storage):
     bundles = main.train_models(storage, SIGNER, now=now)
     assert set(bundles) == {"sensor", "network", "application"}
     for layer in bundles:
-        assert (model_dir / f"{layer}_model.pkl").exists()
-        assert (model_dir / f"{layer}_model.pkl.manifest.json").exists()
+        assert (model_dir / f"{layer}_model.skops").exists()
+        assert (model_dir / f"{layer}_model.skops.manifest.json").exists()
         assert bundles[layer]["train_rows"] == 200
 
 

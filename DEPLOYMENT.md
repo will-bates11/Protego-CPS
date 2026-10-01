@@ -225,10 +225,10 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `ALERT_TOPIC` | Kafka topic for alerts; empty disables publishing | none (compose: cps_alerts) |
 | `ALERT_MIN_SEVERITY` | Lowest severity published: low, medium or high | medium |
 | `ALERT_MAX_AGE_HOURS` | Alerts still undelivered this long after their finding (or revision) was stored are dropped instead of sent late; 0 keeps trying forever | 24 |
-| `MODEL_SIGNING_KEY_FILE` | Trainer only: PKCS#8 PEM Ed25519 private key that `train` and `models resign` sign models with (create it with `protego-cps keygen`). Must not be accessible to other users (POSIX). `detect` refuses to start when it is set. | none |
+| `MODEL_SIGNING_KEY_FILE` | Trainer only: PKCS#8 PEM Ed25519 private key that `train` and `models convert` sign models with (create it with `protego-cps keygen`). Must not be accessible to other users (POSIX). `detect` refuses to start when it is set. | none |
 | `MODEL_SIGNING_KEY_PASSPHRASE_FILE` | Trainer only: file holding the passphrase of an encrypted `MODEL_SIGNING_KEY_FILE` | none |
 | `MODEL_TRUSTED_KEYS_FILE` | Detection only: one or more PEM Ed25519 public keys that models must be signed with. Required by `detect`; re-read when it changes. | none |
-| `MODEL_SIGNING_KEY` | The version 1 HMAC secret, only read by `protego-cps models resign` when upgrading (see "Upgrading to Ed25519 model signing"). `detect` refuses to start when it is set. | none |
+| `MODEL_SIGNING_KEY` | The version 1 HMAC secret, only read by `protego-cps models convert` when upgrading (see "Upgrading to skops models and Ed25519 signing"). `detect` refuses to start when it is set. | none |
 
 ## Running detection
 
@@ -298,7 +298,7 @@ Metrics (all prefixed `protego_`):
 | `model_loaded` | layer, key_id | Shared model in use, and the key that signed it |
 | `model_trained_timestamp_seconds` | layer | Shared model age |
 | `class_model_loaded` | layer, device_class, key_id | Device class models in use |
-| `model_rejected_total` | layer, reason | Model files (shared or class) failing verification, or whose key was removed: investigate immediately. Reasons: `untrusted_key`, `bad_signature` (also any changed manifest field), `model_hash` (changed model bytes), `renamed`, `v1_manifest`, `unsupported_manifest`, `missing_manifest`, `unreadable_manifest`, `size_limit`, `metadata_mismatch` (signed layer, class, format or features differ from the configuration), `bundle_mismatch`, `missing_model`, `revoked` |
+| `model_rejected_total` | layer, reason | Model files (shared or class) failing verification, or whose key was removed: investigate immediately. Reasons: `untrusted_key`, `bad_signature` (also any changed manifest field), `model_hash` (changed model bytes), `renamed`, `v1_manifest`, `unsupported_manifest`, `missing_manifest`, `unreadable_manifest`, `size_limit`, `metadata_mismatch` (signed layer, class, format or features differ from the configuration), `untrusted_type` (the model file holds a type outside the allowed list), `unreadable_model`, `bundle_mismatch` (the pipeline differs from its signed metadata), `missing_model`, `revoked`, `pickle` (a pickle model of an earlier version, which is not loaded; see "Upgrading to skops models and Ed25519 signing") |
 | `records_scored_total`, `record_anomalies_total` | layer | Per-record anomaly rate |
 | `findings_total` | severity, correlated | New findings stored |
 | `finding_revisions_total` | escalated | Findings revised by later evidence; `escalated="true"` when severity rose |
@@ -402,14 +402,14 @@ With `DB_MOCK=true` records live in memory in the current process only and are l
 
 ## Detection models
 
-Each layer has one shared model file (`<layer>_model.pkl`), plus optional per-class model files (see "Device classes"), each holding a fitted scikit-learn pipeline:
+Each layer has one shared model file (`<layer>_model.skops`), plus optional per-class model files (see "Device classes"), each holding a fitted scikit-learn pipeline in skops format:
 
 1. Feature derivation by name from the layer's feature definition (see "Measurement fields and features"), for example the mean and spread of the three sensor readings.
 2. Median imputation of missing values.
 3. Robust scaling, fitted on the training data. A constant column scales to zero rather than producing NaN.
 4. The detector (`DETECTOR`).
 
-The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did. Without history features a record's score depends only on that record; with them, also on its source's earlier records. The file also records the layer, device class (none for shared models), feature definition and names, detector settings, and the id and time range of the training records. Loading a model for the wrong layer, or one trained with a different feature definition, is refused with a message listing both feature sets and asking to retrain.
+The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did. Without history features a record's score depends only on that record; with them, also on its source's earlier records. The signed manifest next to it records the layer, device class (none for shared models), feature definition and names, detector settings, calibration, and the id and time range of the training records. Loading a model for the wrong layer, or one trained with a different feature definition, is refused with a message listing both feature sets and asking to retrain.
 
 ## Measurement fields and features
 
@@ -458,7 +458,7 @@ Set `DEVICE_CLASSES_FILE` to a JSON file mapping each class to the `source_id`s 
 - Sources that match no class, including `unknown`, use the shared model.
 - The file is validated at startup like the other settings (at most 1 MiB, 100 classes and 10,000 patterns). Give the trainer and the detection service the same file.
 
-`protego-cps train` still trains the shared model for every layer, on all records. It then trains `<layer>__<class>_model.pkl` for each layer and class with at least `TRAIN_MIN_RECORDS` records in the training window. A class with fewer records is logged, and any earlier model for it is removed, so its sources use the shared model rather than a stale class model; the same happens to models of classes no longer in the file, and to all class models when the trainer runs without `DEVICE_CLASSES_FILE`. Class models are signed and verified like shared models, and a class model file cannot be renamed to serve another class or layer.
+`protego-cps train` still trains the shared model for every layer, on all records. It then trains `<layer>__<class>_model.skops` for each layer and class with at least `TRAIN_MIN_RECORDS` records in the training window. A class with fewer records is logged, and any earlier model for it is removed, so its sources use the shared model rather than a stale class model; the same happens to models of classes no longer in the file, and to all class models when the trainer runs without `DEVICE_CLASSES_FILE`. Class models are signed and verified like shared models, and a class model file cannot be renamed to serve another class or layer.
 
 The detection service scores each record with its class's model when one is loaded, and otherwise with the shared model. Correlation uses the false positive rate and strong-anomaly threshold of the model that scored the record. Readiness requires the shared models only. `protego_class_model_loaded{layer, device_class}` shows which class models are in use, and each finding records the source's `device_class`.
 
@@ -514,22 +514,30 @@ Records that arrive after every window containing them has been reported are cor
 
 ## Model integrity
 
-Trained models are stored with joblib, which uses Python pickle; loading a pickle can run arbitrary code. Each model file (`<name>.pkl`) is therefore written with a manifest (`<name>.pkl.manifest.json`) signed with the trainer's Ed25519 private key. The detection service holds only public keys (`MODEL_TRUSTED_KEYS_FILE`), so even a compromised detection service cannot create a model that it, or any other detector, would accept. The trainer and the detection service are separate trust domains.
+Two separate protections apply to every model:
 
-Before unpickling anything, the detection service checks, in order: that the manifest is version 2 and signed by a trusted key, that the signature is valid, that the file name matches (so signed models cannot be swapped between layers or classes by renaming), that the model file's SHA-256 matches, and that the signed bundle metadata (layer, device class, format and feature names) matches its configuration. Only then does it unpickle the bytes it verified, and it also checks the unpickled bundle against the signed metadata. Each rejection is logged with its reason and counted in `protego_model_rejected_total{reason}`.
+- **Loading a model cannot run code.** A model file (`<name>.skops`) holds only the fitted pipeline, in [skops](https://skops.readthedocs.io/) format, which is loaded without pickle. Before anything is built, every node of the file is checked against an exact list of allowed types: the scikit-learn classes of the pipeline (`Pipeline`, `FunctionTransformer`, `SimpleImputer`, `RobustScaler`, `IsolationForest` with its trees, `OneClassSVM`), numpy arrays and dtypes, plain containers, and one project function, `protego_cps.processing.features.derive_features`. Anything else is refused (`untrusted_type`), including types that skops itself would trust by default, and skops is given the same list as a second check. Everything else about the model is plain JSON in the manifest.
+- **Only the trainer can create models the detection service accepts.** Each model file has a manifest (`<name>.skops.manifest.json`) signed with the trainer's Ed25519 private key. The detection service holds only public keys (`MODEL_TRUSTED_KEYS_FILE`), so even a compromised detection service cannot create a model that it, or any other detector, would accept. The trainer and the detection service are separate trust domains.
+
+Before building the pipeline, the detection service checks, in order: that the manifest is version 2 and signed by a trusted key, that the signature is valid, that the file name matches (so signed models cannot be swapped between layers or classes by renaming), that the model file's SHA-256 matches, and that the signed metadata (layer, device class, format and feature names) matches its configuration. Only then does it build the pipeline from the bytes it verified, with the type check above, and it also checks that the pipeline is the one the metadata describes (its steps, layer, feature definition, detector type and number of features). Each rejection is logged with its reason and counted in `protego_model_rejected_total{reason}`.
 
 The manifest:
 
 ```json
-{"version": 2, "algorithm": "Ed25519", "key_id": "<32 hex>", "model_file": "sensor_model.pkl",
+{"version": 2, "algorithm": "Ed25519", "key_id": "<32 hex>", "model_file": "sensor_model.skops",
  "model_sha256": "<64 hex>", "sklearn_version": "...",
- "bundle": {"format": 2, "layer": "sensor", "device_class": null, "feature_names": ["..."],
-            "trained_at": "...", "train_rows": 200, "train_first_id": 1, "train_last_id": 200,
+ "bundle": {"format": 3, "layer": "sensor", "device_class": null,
+            "features": {"fields": ["sensor_1", "sensor_2", "sensor_3"], "builtin": true, "history": []},
+            "feature_names": ["..."],
+            "detection": {"detector": "isolation_forest", "contamination": {"$float": "0.01"}, "...": "..."},
+            "calibration": {"fp_rate": {"$float": "0.0105"}, "strong_threshold": {"$float": "-0.1532"},
+                            "holdout_records": 400},
+            "trained_at": "...", "train_rows": 2000, "train_first_id": 1, "train_last_id": 2000,
             "train_start": "...", "train_end": "...", "sklearn_version": "..."},
  "signature": "<base64>"}
 ```
 
-The signature covers the ASCII string `protego-cps.model-manifest.v2`, a newline, and the canonical JSON of every field except `signature`: keys sorted, no insignificant whitespace, UTF-8, and no floating-point numbers (signed values that are floats are written as strings), so there is exactly one byte encoding to sign. A key's `key_id` is the first 16 bytes of SHA-256 over its raw 32-byte public key, in hex. Loaded models log the key that signed them, and `protego_model_loaded` carries it as the `key_id` label.
+The signature covers the ASCII string `protego-cps.model-manifest.v2`, a newline, and the canonical JSON of every field except `signature`: keys sorted, no insignificant whitespace, UTF-8, and no floating-point numbers, so there is exactly one byte encoding to sign. Floats are written as `{"$float": "<repr>"}`, which restores every finite float exactly. A key's `key_id` is the first 16 bytes of SHA-256 over its raw 32-byte public key, in hex. Loaded models log the key that signed them, and `protego_model_loaded` carries it as the `key_id` label.
 
 Keys:
 
@@ -545,7 +553,7 @@ Rotation, without downtime:
 2. Switch the trainer to the new private key (`MODEL_SIGNING_KEY_FILE`; compose: `MODEL_SIGNING_KEY_NAME=<new name>` in `.env`) and retrain.
 3. Remove the old public key from the trusted keys file. Removal is also revocation: models it signed are rejected at the next cycle, so retrain first. If a private key may have leaked, remove its public key at once and retrain; detection waits for models in the meantime.
 
-Models remain pickles, so a compromised trainer, or a stolen private key, can still run code in the detection service. A non-executable model format is tracked separately (#48).
+A compromised trainer, or a stolen private key, can still sign a model that detects nothing or flags everything, but not one that runs code in the detection service.
 
 ## Production Best Practices
 
@@ -599,7 +607,7 @@ The message names the variable that is missing or invalid (exit status 2). Secre
 
 `protego-cps-health --service` (or `/readyz`) lists the failing checks:
 
-- `model_<layer>`: no verified model yet. Run `protego-cps train` (compose: `docker compose --profile train run --rm trainer`). If a model exists but is rejected, the log and `protego_model_rejected_total{reason}` say why: for example `untrusted_key` when the trainer signs with a key missing from `MODEL_TRUSTED_KEYS_FILE`, `v1_manifest` for models from before Ed25519 signing (see "Upgrading to Ed25519 model signing"), or `metadata_mismatch` when the models were trained with another feature definition.
+- `model_<layer>`: no verified model yet. Run `protego-cps train` (compose: `docker compose --profile train run --rm trainer`). If a model exists but is rejected, the log and `protego_model_rejected_total{reason}` say why: for example `untrusted_key` when the trainer signs with a key missing from `MODEL_TRUSTED_KEYS_FILE`, `pickle` for models of earlier versions (see "Upgrading to skops models and Ed25519 signing"), or `metadata_mismatch` when the models were trained with another feature definition.
 - `consumer_<layer>`: the Kafka consumer is not running; check broker connectivity and credentials with `protego-cps-health`.
 - `detection_loop`: no detection cycle completed recently; check the service logs.
 
@@ -662,26 +670,28 @@ docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USE
 docker compose up -d
 ```
 
-### Upgrading to Ed25519 model signing
+### Upgrading to skops models and Ed25519 signing
 
-Earlier versions signed models with the shared `MODEL_SIGNING_KEY` (HMAC-SHA256, manifest version 1). The detection service now accepts only version 2 manifests signed with Ed25519, and refuses to start while `MODEL_SIGNING_KEY` is set, so that the shared secret leaves it. Re-sign the existing models where the trainer runs, before starting the new detection service; it verifies each version 1 manifest with the old secret first and writes a version 2 manifest for the same model bytes, leaving models that do not verify alone:
+Earlier versions stored models as pickles, with manifests signed by the shared `MODEL_SIGNING_KEY` (HMAC-SHA256, manifest version 1) or, briefly, by an Ed25519 key. The detection service now loads only skops models signed with Ed25519, never unpickles anything, and refuses to start while `MODEL_SIGNING_KEY` is set, so that the shared secret leaves it. Pickle models are not used: the service logs why (`protego_model_rejected_total{reason="pickle"}`) and waits for models.
+
+Either retrain after creating the key pair, or convert the existing models where the trainer runs, before starting the new detection service. `protego-cps models convert` verifies each pickle model (version 1 manifests with the old secret, version 2 with the trainer's own key or `--trusted-keys FILE`), and only then unpickles it and writes the same fitted pipeline as a skops model with a new signed manifest. It loads the new model back as the detection service would, then removes the pickle. Models that do not verify are reported and left alone; the converted models score records exactly as the pickles did.
 
 ```bash
-# Compose: build, create the key pair, then re-sign with the old secret from .env
+# Compose: build, create the key pair, then convert with the old secret from .env
 docker compose build
 docker compose run --rm keygen
 docker compose --profile train run --rm -e MODEL_SIGNING_KEY="$(grep ^MODEL_SIGNING_KEY= .env | cut -d= -f2-)" \
-  trainer protego-cps models resign
+  trainer protego-cps models convert
 # Remove MODEL_SIGNING_KEY from .env, then start the stack
 docker compose up -d
 
 # Manual installation
 protego-cps keygen --out /etc/protego/signing --trust /etc/protego/trusted_keys.pem
 MODEL_SIGNING_KEY_FILE=/etc/protego/signing/model_signing_key.pem \
-  protego-cps models resign --hmac-key-file /path/to/old_model_signing_key
+  protego-cps models convert --hmac-key-file /path/to/old_model_signing_key
 ```
 
-`models resign` prints one line per model (`resigned`, `already_v2` or `failed` with the reason) and exits with status 1 if any model was not re-signed; retrain those instead. Retraining (`protego-cps train`) after creating the key pair works too. `MODEL_SIGNING_KEY_FILE` now names the Ed25519 private key; if it still points at the old secret, the trainer says so. `models resign` will be removed in the release after this one.
+`models convert` prints one line per model (`converted` or `failed` with the reason) and exits with status 1 if any model was not converted; retrain those instead. Training also removes any pickle models it replaces. `MODEL_SIGNING_KEY_FILE` now names the Ed25519 private key; if it still points at the old secret, the trainer says so. `models convert` is the only code that unpickles a model and is never loaded by the detection service; it will be removed in the release after this one.
 
 ### Updates
 

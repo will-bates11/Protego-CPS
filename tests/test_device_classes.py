@@ -16,6 +16,7 @@ from protego_cps.detection import alerts
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
     class_model_files,
+    legacy_model_files,
     load_layer_model,
     model_path,
     remove_model,
@@ -146,25 +147,32 @@ def _records(layer, n, profile="pump", source="pump-1", seed=0, start=datetime(2
 
 
 def test_class_model_paths_and_discovery(tmp_path):
-    assert model_path("/m", "sensor", "pump") == os.path.join("/m", "sensor__pump_model.pkl")
+    assert model_path("/m", "sensor", "pump") == os.path.join("/m", "sensor__pump_model.skops")
     for name in (
-        "sensor__pump_model.pkl",
-        "network__boiler-2_model.pkl",
-        "sensor_model.pkl",
-        "sensor__Pump_model.pkl",
-        "other__pump_model.pkl",
-        "sensor__pump_model.pkl.manifest.json",
+        "sensor__pump_model.skops",
+        "network__boiler-2_model.skops",
+        "sensor_model.skops",
+        "sensor__Pump_model.skops",
+        "other__pump_model.skops",
+        "sensor__pump_model.skops.manifest.json",
     ):
         (tmp_path / name).write_text("")
     assert class_model_files(str(tmp_path)) == {
-        ("sensor", "pump"): str(tmp_path / "sensor__pump_model.pkl"),
-        ("network", "boiler-2"): str(tmp_path / "network__boiler-2_model.pkl"),
+        ("sensor", "pump"): str(tmp_path / "sensor__pump_model.skops"),
+        ("network", "boiler-2"): str(tmp_path / "network__boiler-2_model.skops"),
     }
     assert class_model_files(str(tmp_path / "missing")) == {}
-    remove_model(str(tmp_path / "sensor__pump_model.pkl"))
-    assert not (tmp_path / "sensor__pump_model.pkl").exists()
-    assert not (tmp_path / "sensor__pump_model.pkl.manifest.json").exists()
-    remove_model(str(tmp_path / "sensor__pump_model.pkl"))  # already gone
+    remove_model(str(tmp_path / "sensor__pump_model.skops"))
+    assert not (tmp_path / "sensor__pump_model.skops").exists()
+    assert not (tmp_path / "sensor__pump_model.skops.manifest.json").exists()
+    remove_model(str(tmp_path / "sensor__pump_model.skops"))  # already gone
+    # Pickle models of earlier versions are found for conversion and clean-up only.
+    for name in ("sensor_model.pkl", "network__boiler-2_model.pkl", "notes.pkl", "x_model.pkl"):
+        (tmp_path / name).write_text("")
+    assert legacy_model_files(str(tmp_path)) == [
+        str(tmp_path / "network__boiler-2_model.pkl"),
+        str(tmp_path / "sensor_model.pkl"),
+    ]
 
 
 def test_bundle_device_class_is_checked_on_load(tmp_path):

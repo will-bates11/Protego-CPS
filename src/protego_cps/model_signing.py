@@ -136,7 +136,7 @@ def verify_manifest(manifest: Any, trusted: dict[str, Ed25519PublicKey], name: s
     if version == 1:
         raise ModelIntegrityError(
             f"{name} has a version 1 (HMAC) manifest, which is no longer accepted; run "
-            "`protego-cps models resign` where models are trained, or retrain (see "
+            "`protego-cps models convert` where models are trained, or retrain (see "
             "DEPLOYMENT.md, Upgrading)",
             "v1_manifest",
         )
@@ -217,7 +217,7 @@ def load_signer(path: str, passphrase_path: str | None = None) -> Signer:
         raise ConfigError(
             "MODEL_SIGNING_KEY_FILE does not hold a PEM private key. It now names an Ed25519 "
             "private key (create one with `protego-cps keygen`); an HMAC secret is only used "
-            "by `protego-cps models resign` (see DEPLOYMENT.md, Upgrading)"
+            "by `protego-cps models convert` (see DEPLOYMENT.md, Upgrading)"
         )
     try:
         key = serialization.load_pem_private_key(data, password=passphrase)

@@ -36,6 +36,8 @@ import pandas as pd
 
 from protego_cps import metrics
 from protego_cps.detection.anomaly_detection import (
+    LEGACY_SUFFIX,
+    MODEL_SUFFIX,
     ModelIntegrityError,
     ModelMismatchError,
     load_layer_model,
@@ -147,6 +149,8 @@ class DetectionService:
             layer: Counter() for layer in LAYERS
         }
         self._waiting_logged = False
+        # Pickle models of earlier versions already reported as not used.
+        self._legacy_hinted: set[str] = set()
         self._busy_warned = False
 
     # Models
@@ -227,6 +231,7 @@ class DetectionService:
         try:
             mtime = os.stat(manifest_path(path)).st_mtime_ns
         except FileNotFoundError:
+            self._hint_legacy(path, layer)
             return None
         if self._model_mtimes.get(key) == mtime:
             return None
@@ -260,6 +265,19 @@ class DetectionService:
             bundle["key_id"],
         )
         return bundle
+
+    def _hint_legacy(self, path, layer):
+        """Say once why a pickle model left by an earlier version is not used."""
+        legacy = path[: -len(MODEL_SUFFIX)] + LEGACY_SUFFIX
+        if legacy in self._legacy_hinted or not os.path.exists(manifest_path(legacy)):
+            return
+        self._legacy_hinted.add(legacy)
+        logger.error(
+            "Not using %s: pickle models are no longer loaded. Run `protego-cps models "
+            "convert` where models are trained, or retrain (see DEPLOYMENT.md, Upgrading)",
+            legacy,
+        )
+        metrics.MODEL_REJECTED.inc(layer=layer, reason="pickle")
 
     def _load_class_model(self, layer, device_class):
         key = (layer, device_class)

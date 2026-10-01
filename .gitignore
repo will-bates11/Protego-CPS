@@ -29,6 +29,8 @@ logs/*.log
 
 # Models
 models/*.pkl
+models/*.skops
+models/*.manifest.json
 models/*.h5
 models/*.pt
 

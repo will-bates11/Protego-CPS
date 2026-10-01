@@ -241,7 +241,7 @@ def test_legacy_hmac_key_is_bytes():
 
 
 def test_short_legacy_hmac_key_is_only_rejected_where_used():
-    # Every command loads settings; only `models resign` uses the old secret.
+    # Every command loads settings; only `models convert` uses the old secret.
     assert load(DB_MOCK="true", MODEL_SIGNING_KEY="short").legacy_hmac_key == b"short"
     with pytest.raises(ConfigError, match="at least 32"):
         legacy_hmac_key(b"short")

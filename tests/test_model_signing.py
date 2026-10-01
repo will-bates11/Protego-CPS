@@ -1,4 +1,4 @@
-"""Ed25519 model signing, key roles, rotation, revocation and re-signing (issue #39)."""
+"""Ed25519 model signing, key roles, rotation, revocation and conversion (issues #39, #48)."""
 
 import base64
 import hashlib
@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from signing_helpers import SIGNER, TRUSTED
 
-from protego_cps import metrics, synthetic
+from protego_cps import metrics, model_format, synthetic
 from protego_cps.cli import main
 from protego_cps.config.errors import ConfigError
 from protego_cps.detection import anomaly_detection
@@ -31,6 +31,7 @@ from protego_cps.detection.anomaly_detection import (
     load_model,
     manifest_path,
     model_path,
+    remove_model,
     save_model,
     train_layer,
 )
@@ -46,7 +47,7 @@ from protego_cps.model_signing import (
     load_signer,
     parse_trusted_keys,
 )
-from protego_cps.processing.features import FEATURE_NAMES
+from protego_cps.processing.features import FEATURE_NAMES, build_pipeline
 from protego_cps.storage.mock_database import MockStorage
 
 
@@ -60,10 +61,27 @@ def _pem(public_key):
     )
 
 
+TINY_DETECTION = {
+    "detector": "isolation_forest",
+    "contamination": 0.01,
+    "n_estimators": 5,
+    "nu": 0.01,
+    "random_state": 0,
+    "strong_quantile": 0.0002,
+}
+PROBE = pd.DataFrame(synthetic.normal_records("sensor", 60, np.random.default_rng(3)))
+# A small fitted sensor pipeline, as the trainer saves it.
+TINY = build_pipeline("sensor", TINY_DETECTION).fit(PROBE)
+
+
+def _scores(pipeline):
+    return pipeline.decision_function(PROBE)
+
+
 @pytest.fixture
 def signed_model(tmp_path):
-    path = tmp_path / "model.pkl"
-    save_model({"weights": [1, 2, 3]}, str(path), signer=SIGNER, metadata={"layer": "sensor"})
+    path = tmp_path / "model.skops"
+    save_model(TINY, str(path), signer=SIGNER, metadata={"layer": "sensor"})
     return path
 
 
@@ -135,12 +153,14 @@ def test_field_order_and_whitespace_do_not_affect_verification(signed_model):
     reordered = dict(reversed(list(manifest.items())))
     with open(manifest_path(str(signed_model)), "w") as f:
         f.write(json.dumps(reordered, indent=7, separators=(" ,  ", " :\n")))
-    assert load_model(str(signed_model), trusted_keys=TRUSTED) == {"weights": [1, 2, 3]}
+    assert (_scores(load_model(str(signed_model), trusted_keys=TRUSTED)) == _scores(TINY)).all()
 
 
 def test_floats_in_signed_fields_are_rejected(signed_model, tmp_path):
-    with pytest.raises(ValueError, match="floating-point"):
-        save_model({}, str(tmp_path / "m.pkl"), signer=SIGNER, metadata={"contamination": 0.01})
+    # Floats in metadata are written as strings; a bare float breaks the signature.
+    path = tmp_path / "m.skops"
+    save_model(TINY, str(path), signer=SIGNER, metadata={"contamination": 0.01})
+    assert _manifest(path)["bundle"] == {"contamination": {"$float": "0.01"}}
     manifest = _manifest(signed_model)
     manifest["bundle"]["train_rows"] = 200.0
     _write_manifest(signed_model, manifest)
@@ -154,7 +174,7 @@ def test_manifest_v2_contents(signed_model):
     manifest = _manifest(signed_model)
     assert manifest["version"] == 2 and manifest["algorithm"] == "Ed25519"
     assert manifest["key_id"] == SIGNER.key_id
-    assert manifest["model_file"] == "model.pkl"
+    assert manifest["model_file"] == "model.skops"
     assert manifest["model_sha256"] == hashlib.sha256(signed_model.read_bytes()).hexdigest()
     assert manifest["bundle"] == {"layer": "sensor"}
     assert len(base64.b64decode(manifest["signature"])) == 64
@@ -167,12 +187,12 @@ def test_manifest_v2_contents(signed_model):
 
 def test_save_requires_a_signer(tmp_path):
     with pytest.raises(ModelIntegrityError, match="MODEL_SIGNING_KEY_FILE"):
-        save_model({}, str(tmp_path / "m.pkl"), signer=None)
+        save_model(TINY, str(tmp_path / "m.skops"), signer=None)
 
 
 def test_load_model_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError, match="train the model first"):
-        load_model(str(tmp_path / "missing.pkl"), trusted_keys=TRUSTED)
+        load_model(str(tmp_path / "missing.skops"), trusted_keys=TRUSTED)
 
 
 def test_missing_manifest_rejected(signed_model):
@@ -186,9 +206,9 @@ def test_untrusted_key_rejected(signed_model):
 
 def test_key_id_claiming_a_trusted_key_with_another_signature_is_rejected(tmp_path):
     # An attacker signs with their own key but names the trusted key's id.
-    path = tmp_path / "model.pkl"
+    path = tmp_path / "model.skops"
     attacker = Signer(_signer().private_key, SIGNER.key_id)
-    save_model({"weights": []}, str(path), signer=attacker)
+    save_model(TINY, str(path), signer=attacker)
     assert _reason(path) == "bad_signature"
 
 
@@ -224,21 +244,21 @@ def test_tampered_manifest_field_rejected(signed_model, field, value):
 
 
 def test_renamed_model_rejected(tmp_path):
-    save_model("sensor", str(tmp_path / "sensor_model.pkl"), signer=SIGNER)
-    save_model("network", str(tmp_path / "network_model.pkl"), signer=SIGNER)
+    save_model("sensor", str(tmp_path / "sensor_model.skops"), signer=SIGNER)
+    save_model("network", str(tmp_path / "network_model.skops"), signer=SIGNER)
     # Swap both files and manifests between layers.
     for suffix in ("", ".manifest.json"):
-        a = tmp_path / f"sensor_model.pkl{suffix}"
-        b = tmp_path / f"network_model.pkl{suffix}"
+        a = tmp_path / f"sensor_model.skops{suffix}"
+        b = tmp_path / f"network_model.skops{suffix}"
         a_bytes, b_bytes = a.read_bytes(), b.read_bytes()
         a.write_bytes(b_bytes)
         b.write_bytes(a_bytes)
-    assert _reason(tmp_path / "sensor_model.pkl") == "renamed"
+    assert _reason(tmp_path / "sensor_model.skops") == "renamed"
 
 
 def test_v1_manifest_rejected_with_upgrade_instructions(signed_model):
     _write_v1(signed_model, b"s" * 32)
-    with pytest.raises(ModelIntegrityError, match="models resign") as info:
+    with pytest.raises(ModelIntegrityError, match="models convert") as info:
         load_model(str(signed_model), trusted_keys=TRUSTED)
     assert info.value.reason == "v1_manifest"
 
@@ -286,10 +306,10 @@ def test_oversized_manifest_rejected(signed_model, monkeypatch):
 
 
 def test_scikit_learn_version_mismatch_warns(tmp_path, monkeypatch, caplog):
-    path = tmp_path / "model.pkl"
+    path = tmp_path / "model.skops"
     with monkeypatch.context() as patch:
         patch.setattr(anomaly_detection.sklearn, "__version__", "0.0.1")
-        save_model({}, str(path), signer=SIGNER)
+        save_model(TINY, str(path), signer=SIGNER)
     with caplog.at_level("WARNING"):
         load_model(str(path), trusted_keys=TRUSTED)
     assert "trained with scikit-learn '0.0.1'" in caplog.text
@@ -301,7 +321,7 @@ def test_failed_save_leaves_no_temp_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(anomaly_detection.os, "replace", fail)
     with pytest.raises(OSError, match="disk full"):
-        save_model({}, str(tmp_path / "m.pkl"), signer=SIGNER)
+        save_model(TINY, str(tmp_path / "m.skops"), signer=SIGNER)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -331,7 +351,7 @@ def test_trained_bundle_metadata_is_signed(tmp_path, records):
     path = model_path(str(tmp_path), "sensor")
     bundle = train_layer("sensor", records, DETECTION, model_path=path, signer=SIGNER)
     manifest = _manifest(path)
-    assert manifest["bundle"] == bundle_metadata(bundle)
+    assert manifest["bundle"] == model_format.encode_floats(bundle_metadata(bundle))
     assert manifest["bundle"]["feature_names"] == list(FEATURE_NAMES["sensor"])
     assert load_layer_model("sensor", path, trusted_keys=TRUSTED)["key_id"] == SIGNER.key_id
 
@@ -346,28 +366,43 @@ def test_trained_bundle_metadata_is_signed(tmp_path, records):
         ({}, {"device_class": "boiler"}, "not 'boiler'"),
     ],
 )
-def test_signed_metadata_mismatch_rejected_without_unpickling(tmp_path, metadata, kwargs, match):
-    _Exploit.executed = False
-    path = str(tmp_path / "sensor_model.pkl")
-    signed = {
-        "format": anomaly_detection.BUNDLE_FORMAT,
-        "layer": "sensor",
-        "device_class": None,
-        "feature_names": list(FEATURE_NAMES["sensor"]),
-    }
-    save_model(_Exploit(), path, signer=SIGNER, metadata=signed | metadata)
+def test_signed_metadata_mismatch_rejected_without_building(
+    tmp_path, metadata, kwargs, match, monkeypatch
+):
+    path = str(tmp_path / "sensor_model.skops")
+    bundle = train_layer("sensor", PROBE, TINY_DETECTION, model_path=path, signer=SIGNER)
+    save_model(bundle["pipeline"], path, signer=SIGNER, metadata=bundle_metadata(bundle) | metadata)
+
+    def never(*args, **kwargs):
+        raise AssertionError("the pipeline was built")
+
+    monkeypatch.setattr(model_format.sio, "loads", never)
     with pytest.raises(ModelMismatchError, match=match) as info:
         load_layer_model("sensor", path, trusted_keys=TRUSTED, **kwargs)
     assert info.value.reason == "metadata_mismatch"
-    assert _Exploit.executed is False
 
 
-def test_bundle_disagreeing_with_its_signed_metadata_is_rejected(tmp_path, records):
-    path = model_path(str(tmp_path), "sensor")
-    bundle = train_layer("sensor", records, DETECTION, model_path=path, signer=SIGNER)
-    metadata = bundle_metadata(bundle) | {"train_last_id": 10}
-    save_model(bundle, path, signer=SIGNER, metadata=metadata)
+def test_pipeline_disagreeing_with_its_signed_metadata_is_rejected(tmp_path):
+    # Signed metadata for a sensor model, but the file holds a network pipeline.
+    path = str(tmp_path / "sensor_model.skops")
+    sensor = train_layer("sensor", PROBE, TINY_DETECTION, model_path=path, signer=SIGNER)
+    network_records = pd.DataFrame(
+        synthetic.normal_records("network", 60, np.random.default_rng(4))
+    )
+    network = build_pipeline("network", TINY_DETECTION).fit(network_records)
+    save_model(network, path, signer=SIGNER, metadata=bundle_metadata(sensor))
     with pytest.raises(ModelMismatchError, match="does not match its signed metadata") as info:
+        load_layer_model("sensor", path, trusted_keys=TRUSTED)
+    assert info.value.reason == "bundle_mismatch"
+
+
+def test_detector_type_must_match_the_signed_detection_settings(tmp_path):
+    path = str(tmp_path / "sensor_model.skops")
+    bundle = train_layer("sensor", PROBE, TINY_DETECTION, model_path=path, signer=SIGNER)
+    metadata = bundle_metadata(bundle)
+    metadata["detection"] = metadata["detection"] | {"detector": "one_class_svm"}
+    save_model(bundle["pipeline"], path, signer=SIGNER, metadata=metadata)
+    with pytest.raises(ModelMismatchError) as info:
         load_layer_model("sensor", path, trusted_keys=TRUSTED)
     assert info.value.reason == "bundle_mismatch"
 
@@ -419,7 +454,7 @@ def test_passphrase_for_unencrypted_key_refused(tmp_path):
 
 def test_old_hmac_secret_in_key_file_explains_the_change(tmp_path):
     path = _write_key(tmp_path / "k", b"0123456789abcdef0123456789abcdef\n")
-    with pytest.raises(ConfigError, match="models resign"):
+    with pytest.raises(ConfigError, match="models convert"):
         load_signer(path)
 
 
@@ -650,11 +685,11 @@ def test_keygen_encrypts_with_a_passphrase(tmp_path):
     assert load_signer(str(out / "model_signing_key.pem"), str(passphrase))
 
 
-# models resign
+# models convert
 
 
 def _write_v1(path, secret):
-    """Write the version 1 manifest the previous release produced."""
+    """Write the version 1 manifest that releases before #39 produced."""
     data = open(path, "rb").read()
     name = os.path.basename(path)
     mac = hmac.new(secret, name.encode() + b"\0" + data, hashlib.sha256).hexdigest()
@@ -662,64 +697,112 @@ def _write_v1(path, secret):
     _write_manifest(path, manifest)
 
 
+def _write_pickle_model(directory, layer, version, secret=None, signer=SIGNER, device_class=None):
+    """A format 2 pickle bundle as earlier versions saved it, with a v1 or v2 manifest."""
+    records = pd.DataFrame(synthetic.normal_records(layer, 120, np.random.default_rng(7)))
+    records["id"] = np.arange(1, 121)
+    records["timestamp"] = pd.date_range("2026-01-01", periods=120, freq="min")
+    target = model_path(str(directory), layer, device_class)
+    bundle = train_layer(layer, records, TINY_DETECTION, model_path=target, signer=SIGNER)
+    remove_model(target)
+    bundle = {k: v for k, v in bundle.items() if k != "key_id"} | {
+        "format": 2,
+        "device_class": device_class,
+    }
+    path = target[: -len(".skops")] + ".pkl"
+    buffer = io.BytesIO()
+    joblib.dump(bundle, buffer)
+    open(path, "wb").write(buffer.getvalue())
+    if version == 1:
+        _write_v1(path, secret)
+    else:
+        anomaly_detection.write_manifest(path, buffer.getvalue(), signer, {"layer": layer})
+    return path, bundle, records
+
+
 @pytest.fixture
-def v1_models(tmp_path, records, monkeypatch):
-    """A model directory as the previous release left it."""
+def pickle_models(tmp_path, monkeypatch):
+    """A model directory as earlier versions left it: v1 and v2 pickle manifests."""
     directory = tmp_path / "models"
+    directory.mkdir()
     secret = b"old-secret-0123456789abcdef-0123"
-    path = model_path(str(directory), "sensor")
-    train_layer("sensor", records, DETECTION, model_path=path, signer=SIGNER)
-    _write_v1(path, secret)
+    models = {
+        "sensor": _write_pickle_model(directory, "sensor", 1, secret),
+        "network": _write_pickle_model(directory, "network", 2),
+    }
     monkeypatch.setattr(main, "MODEL_DIR", str(directory))
-    return directory, path, secret
+    return directory, models, secret
 
 
 @pytest.mark.usefixtures("restore_root_logging")
-def test_resign_converts_verified_v1_models(v1_models, trainer_keys, monkeypatch, capsys):
-    directory, path, secret = v1_models
+def test_convert_turns_verified_pickles_into_skops_models(
+    pickle_models, trainer_keys, monkeypatch, capsys
+):
+    directory, models, secret = pickle_models
     monkeypatch.setattr(main, "LEGACY_HMAC_KEY", secret)
-    model_bytes = open(path, "rb").read()
-    assert main.main(["models", "resign"]) == 0
-    assert "1 re-signed" in capsys.readouterr().out
-    assert open(path, "rb").read() == model_bytes
+    # The network pickle was signed with the shared test key, not the trainer's.
+    trusted_file = directory.parent / "old_trusted.pem"
+    trusted_file.write_bytes(_pem(SIGNER.public_key()))
+    assert main.main(["models", "convert", "--trusted-keys", str(trusted_file)]) == 0
+    assert "2 converted to skops" in capsys.readouterr().out
     trusted = TrustedKeys(str(trainer_keys.trusted))
-    bundle = load_layer_model("sensor", path, trusted_keys=trusted)
-    assert bundle["key_id"] == trainer_keys.key_id
-    # Running again changes nothing.
-    assert main.main(["models", "resign"]) == 0
-    assert "1 already version 2" in capsys.readouterr().out
+    for layer, (path, bundle, records) in models.items():
+        assert not os.path.exists(path) and not os.path.exists(manifest_path(path))
+        loaded = load_layer_model(layer, model_path(str(directory), layer), trusted_keys=trusted)
+        assert loaded["key_id"] == trainer_keys.key_id
+        assert loaded["format"] == anomaly_detection.BUNDLE_FORMAT
+        assert loaded["calibration"] == bundle["calibration"]
+        assert loaded["train_last_id"] == bundle["train_last_id"]
+        # Scores match the pickle model exactly.
+        expected = bundle["pipeline"].decision_function(records)
+        assert (loaded["pipeline"].decision_function(records) == expected).all()
+    # Nothing left to convert.
+    assert main.main(["models", "convert"]) == 0
+    assert "0 converted" in capsys.readouterr().out
 
 
 @pytest.mark.usefixtures("restore_root_logging", "trainer_keys")
-def test_resign_reads_the_secret_from_a_file(v1_models, tmp_path, capsys):
-    _, _, secret = v1_models
+def test_convert_reads_the_secret_from_a_file(pickle_models, tmp_path, capsys):
+    directory, models, secret = pickle_models
     secret_file = tmp_path / "hmac"
     secret_file.write_bytes(secret + b"\n")
-    assert main.main(["models", "resign", "--hmac-key-file", str(secret_file)]) == 0
-    assert "1 re-signed" in capsys.readouterr().out
+    # The v2 pickle is not signed by the trainer's key and no --trusted-keys: it stays.
+    assert main.main(["models", "convert", "--hmac-key-file", str(secret_file)]) == 1
+    out = capsys.readouterr().out
+    assert "1 converted" in out and "1 not converted" in out and "pass --trusted-keys" in out
+    assert os.path.exists(models["network"][0])
+    assert os.path.exists(model_path(str(directory), "sensor"))
 
 
 @pytest.mark.usefixtures("restore_root_logging", "trainer_keys")
-def test_resign_refuses_unverifiable_models(v1_models, monkeypatch, capsys):
-    _, path, secret = v1_models
+def test_convert_refuses_unverifiable_models(pickle_models, monkeypatch, capsys):
+    directory, models, secret = pickle_models
+    path = models["sensor"][0]
     before = open(manifest_path(path), "rb").read()
     monkeypatch.setattr(main, "LEGACY_HMAC_KEY", b"x" * 32)
-    assert main.main(["models", "resign"]) == 1
+    assert main.main(["models", "convert"]) == 1
     out = capsys.readouterr().out
-    assert "failed" in out and "HMAC mismatch" in out and "0 re-signed" in out
+    assert "HMAC mismatch" in out
     assert open(manifest_path(path), "rb").read() == before
+    assert not os.path.exists(model_path(str(directory), "sensor"))
 
     # A model replaced after signing is refused too, and never unpickled.
     _Exploit.executed = False
     with open(path, "wb") as f:
         f.write(pickle.dumps(_Exploit()))
     monkeypatch.setattr(main, "LEGACY_HMAC_KEY", secret)
-    assert main.main(["models", "resign"]) == 1
+    assert main.main(["models", "convert"]) == 1
     assert _Exploit.executed is False
 
 
 @pytest.mark.usefixtures("restore_root_logging", "trainer_keys")
-def test_resign_refuses_old_bundles(tmp_path, monkeypatch, capsys):
+def test_convert_without_the_secret_explains_what_to_pass(pickle_models, capsys):
+    assert main.main(["models", "convert"]) == 1
+    assert "pass --hmac-key-file" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("restore_root_logging", "trainer_keys")
+def test_convert_refuses_old_bundles(tmp_path, monkeypatch, capsys):
     directory = tmp_path / "models"
     directory.mkdir()
     path = str(directory / "sensor_model.pkl")
@@ -730,14 +813,14 @@ def test_resign_refuses_old_bundles(tmp_path, monkeypatch, capsys):
     _write_v1(path, secret)
     monkeypatch.setattr(main, "MODEL_DIR", str(directory))
     monkeypatch.setattr(main, "LEGACY_HMAC_KEY", secret)
-    assert main.main(["models", "resign"]) == 1
+    assert main.main(["models", "convert"]) == 1
     assert "retrain instead" in capsys.readouterr().out
 
 
 @pytest.mark.usefixtures("restore_root_logging", "trainer_keys")
-def test_resign_refuses_a_short_old_secret(v1_models, monkeypatch, capsys):
+def test_convert_refuses_a_short_old_secret(pickle_models, monkeypatch, capsys):
     monkeypatch.setattr(main, "LEGACY_HMAC_KEY", b"short")
-    assert main.main(["models", "resign"]) == 2
+    assert main.main(["models", "convert"]) == 2
     assert "at least 32" in capsys.readouterr().err
 
 
@@ -748,10 +831,28 @@ def test_detect_refuses_even_a_short_old_secret(monkeypatch, capsys):
     assert "MODEL_SIGNING_KEY is set" in capsys.readouterr().err
 
 
-@pytest.mark.usefixtures("restore_root_logging", "trainer_keys")
-def test_resign_needs_the_old_secret(v1_models, capsys):
-    assert main.main(["models", "resign"]) == 2
-    assert "--hmac-key-file" in capsys.readouterr().err
+def test_detector_reports_pickle_models_it_ignores(pickle_models, caplog):
+    directory, _, _ = pickle_models
+    service = DetectionService(MockStorage(), str(directory), TRUSTED, CORRELATION)
+    with caplog.at_level(logging.ERROR):
+        assert not service.load_models()
+        service.load_models()
+    assert caplog.text.count("pickle models are no longer loaded") == 2
+    assert metrics.MODEL_REJECTED.value(layer="sensor", reason="pickle") == 1
+
+
+def test_training_removes_pickle_models(pickle_models, storage):
+    directory, models, _ = pickle_models
+    now = datetime(2026, 1, 2)
+    rng = np.random.default_rng(0)
+    for layer in LAYERS:
+        records = synthetic.normal_records(layer, 100, rng)
+        for i, record in enumerate(records):
+            record["timestamp"] = now - timedelta(minutes=100 - i)
+        storage.insert_records(layer, records)
+    main.train_models(storage, SIGNER, now=now)
+    assert all(not os.path.exists(path) for path, _, _ in models.values())
+    assert all(os.path.exists(model_path(str(directory), layer)) for layer in LAYERS)
 
 
 # metrics
