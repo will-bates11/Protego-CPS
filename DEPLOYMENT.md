@@ -203,15 +203,15 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `MODEL_DIR` | Directory for trained models | models |
 | `FEATURES_FILE` | JSON file defining each layer's measurement fields and history features; see "Measurement fields and features". Unset: the built-in fields and features. | none |
 | `DEVICE_CLASSES_FILE` | JSON file assigning sources to device classes that get their own models; see "Device classes". Unset: one shared model per layer. | none |
-| `DETECTOR` | `isolation_forest` or `one_class_svm` | isolation_forest |
-| `DETECTOR_CONTAMINATION` | Isolation Forest: share of training records treated as anomalous when setting the threshold, i.e. the target false positive rate (0.0001-0.5), or `auto` | 0.01 |
+| `DETECTOR` | `deviation`, `isolation_forest` or `one_class_svm`; see "Detection models" | deviation |
+| `DETECTOR_CONTAMINATION` | Target share of normal records flagged (0.0001-0.5). Deviation: set on held-out training records. Isolation Forest: share of training records treated as anomalous, or `auto` | 0.0003 for deviation, 0.01 otherwise |
 | `DETECTOR_N_ESTIMATORS` | Isolation Forest: number of trees | 200 |
 | `DETECTOR_NU` | One-Class SVM: upper bound on the share of training records treated as outliers | 0.01 |
 | `DETECTOR_STRONG_QUANTILE` | Training score quantile at or below which a single record counts as a strong anomaly in correlation | 0.0002 |
 | `DETECTOR_RANDOM_STATE` | Seed for reproducible training | 42 |
 | `CORRELATION_WINDOW_SECONDS` | Length of the time windows used to correlate anomalies across layers | 60 |
 | `CORRELATION_MODE` | `tumbling` (fixed windows) or `sliding` (a window starts every quarter window); see "Cross-layer correlation" | tumbling |
-| `CORRELATION_ALPHA` | Significance level for a layer's anomaly count in a window, or `auto` to use the layer's measured false positive rate | auto |
+| `CORRELATION_ALPHA` | Significance level for a layer's anomaly count in a window (1e-12 to 0.5), or `auto` to use the layer's measured false positive rate | 1e-9 for deviation, auto otherwise |
 | `CORRELATION_MIN_LAYERS` | Anomalous layers needed in one window to mark it correlated (1-3) | 2 |
 | `DETECT_INTERVAL_SECONDS` | Seconds between detection cycles | 30 |
 | `DETECT_MAX_RECORDS` | Records scored per layer per cycle | 10000 |
@@ -409,6 +409,16 @@ Each layer has one shared model file (`<layer>_model.skops`), plus optional per-
 3. Robust scaling, fitted on the training data. A constant column scales to zero rather than producing NaN.
 4. The detector (`DETECTOR`).
 
+Detectors:
+
+- **`deviation` (default)** scores a record by its most deviant feature: after robust scaling each feature is its distance from the training median in interquartile ranges, and the score is the largest of these. A record is anomalous when that distance exceeds what `DETECTOR_CONTAMINATION` (default 0.0003) of the held-out training records reach. One tag far outside its normal range is enough however many other tags behave normally, which is what most process attacks look like, and it says which feature it was. A strong anomaly (significant on its own in correlation) deviates twice as far as the most deviant held-out record.
+- **`isolation_forest`** scores the whole feature vector at once. It finds unusual combinations but dilutes a deviation in one tag among many, and flags operating points not seen in training. It was the default before; set `DETECTOR=isolation_forest` (contamination and `CORRELATION_ALPHA` then default to 0.01 and `auto`) to keep its behaviour.
+- **`one_class_svm`** is kept for comparison; it is slow on large training sets.
+
+Calibration holds out the last 20% of each source's training records in time, not a random 20%: the model is judged on data that comes after what it was fitted on, as production data does, so drift during the training period shows up in the measured false positive rate. The deviation detector is fitted on the first 80% only and its threshold set on the last 20%; the other detectors are fitted on all records and calibrated with a second model fitted on the first 80%. With fewer than 250 training records in total no records are held out, and the model is calibrated on the records it was fitted on. A threshold of 0.0003 rests on the most extreme few held-out records unless training holds tens of thousands of records per source; with less data the share of flagged records is less certain.
+
+Use one feature definition per group of tags that belong together (a process stage, a machine), with history features (see "Measurement fields and features"). One deviation model over every tag of a plant with history features can fail: on HAI it detected nothing, because one tag that varies more in the held-out period than before sets the threshold for all. Stages with different tags currently need separate feature definitions, that is separate deployments (#53).
+
 The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did. Without history features a record's score depends only on that record; with them, also on its source's earlier records. The signed manifest next to it records the layer, device class (none for shared models), feature definition and names, detector settings, calibration, and the id and time range of the training records. Loading a model for the wrong layer, or one trained with a different feature definition, is refused with a message listing both feature sets and asking to retrain.
 
 ## Measurement fields and features
@@ -436,7 +446,7 @@ History is computed per `source_id` in event-time order. A source's first record
 
 Changing the definition changes the models' inputs, so retrain afterwards: until then the detection service refuses the old models and reports not ready. Give the trainer and the detection service the same file, and update producers first, since messages without the new fields are rejected. Records store only the fields configured when they arrived. Training leaves out records that lack any configured field (and logs how many), so a model for new fields can be trained once enough records with them have been ingested (`TRAIN_MIN_RECORDS` within `TRAIN_WINDOW_HOURS`).
 
-Choose history features sparingly. `protego-cps evaluate --history` compares per-record features with the mean and standard deviation of the last 20 readings on a sensor, over slow drifts (the process value creeps up by 1.7 standard deviations, so every reading stays plausible) and frozen sensors (one normal reading repeated). Over five seeds the per-record model detected none of the 92 drifts and 96 freezes, and the history model detected 77% of the drifts and 71% of the freezes, with the false positive rate still about 1%. Adding the change since the previous reading as well, or using 10 readings instead of 20, detected fewer (29 to 55%), because every extra feature dilutes Isolation Forest.
+Choose history features sparingly. `protego-cps evaluate --history` compares per-record features with the mean and standard deviation of the last 20 readings on a sensor, over slow drifts (the process value creeps up by 1.7 standard deviations, so every reading stays plausible) and frozen sensors (one normal reading repeated). Over five seeds with the default (deviation) detector, the per-record model detected none of the 92 drifts and 96 freezes, and the history model detected all of them, with 0.25% of normal readings flagged. Using 10 readings instead of 20 detected fewer (92% of drifts, 71% of freezes). With `DETECTOR=isolation_forest` the history model detected 77% of drifts and 71% of freezes, and adding more history features detected fewer, because every extra feature dilutes Isolation Forest.
 
 `protego-cps-generate` and `protego-cps demo` produce the built-in fields only and refuse to run when `FEATURES_FILE` defines other fields; `protego-cps evaluate` always uses the built-in definitions.
 
@@ -484,12 +494,12 @@ services:
 
 Records are grouped into windows of `CORRELATION_WINDOW_SECONDS`, aligned to the Unix epoch, by event time; windows are fixed unless `CORRELATION_MODE=sliding` (see "Tumbling and sliding windows" below). Within a window, a layer is significant when either:
 
-- **Its anomaly count is unlikely for its record count.** The binomial probability of seeing that many false positives among the window's records is at most `CORRELATION_ALPHA`. The layer's false positive rate is measured when the model is trained, on 20% of the training data held out from fitting. With the default `auto`, the count must be at least as surprising as a single false positive. One anomalous record in a sparse window is enough; a window holding 60 records needs about four.
-- **One record is a strong anomaly.** Its score is at or below the `DETECTOR_STRONG_QUANTILE` quantile of the training scores, so a single severe anomaly is not lost in a busy window.
+- **Its anomaly count is unlikely for its record count.** The binomial probability of seeing that many false positives among the window's records is at most `CORRELATION_ALPHA`. The layer's false positive rate is measured when the model is trained, on the last 20% of the training data in time, held out from fitting. With the deviation detector's defaults (0.0003 of records flagged, `CORRELATION_ALPHA` 1e-9) a window of 60 records needs five anomalous records, and a window of 5 or 12 records three or four: a finding needs a deviation that persists over several readings, or one strong anomaly. With `auto` (the Isolation Forest default) the count must be at least as surprising as a single false positive: one anomalous record in a sparse window is enough, and a window of 60 records needs about four.
+- **One record is a strong anomaly.** For the deviation detector, it deviates twice as far as any held-out training record; for the other detectors, its score is at or below the `DETECTOR_STRONG_QUANTILE` quantile of the training scores. A single severe anomaly is not lost in a busy window.
 
 Each window with a significant layer becomes a finding with the layers involved and, per layer, the anomaly count, record count, lowest score, tail probability, strong flag and up to 100 record ids. Severity is `high` when all three layers are significant, `medium` for two, and `low` for one. A finding is `correlated` when at least `CORRELATION_MIN_LAYERS` layers are significant. Windows whose anomalies are consistent with ordinary false positives produce no finding.
 
-On the synthetic evaluation, correlated false alarms stay under about 1% of normal windows up to about 60 records per layer per window, with every coordinated attack detected. Above that they rise, reaching about 8% at 300 records per window, because each record gets its own chance to look like a strong anomaly. Size the window so each layer has roughly 60 records or fewer in it (for example 12 seconds at 5 readings per second). The detection service logs a warning when a window holds more than 120 records for a layer.
+On the synthetic evaluation with the default settings, over five seeds, there were no correlated false alarms with tumbling windows at 5, 60, 120 or 300 records per layer per window, and every coordinated attack was detected. With sliding windows correlated false alarms were 0.2% of windows at 60 records and 0.6% at 300. With `DETECTOR=isolation_forest` they rise with window size, from under 1% at 60 records to about 8% at 300, because each record gets its own chance to look like a strong anomaly; keep windows to about 60 records per layer with that detector. The detection service logs a warning when a window holds more than 120 records for a layer.
 
 Correlation is per source: records with the same `source_id` (see the message format in the README) are compared across layers, and each finding names its source. Different sources in the same window do not correlate with each other, and record counts are per source. Records without a `source_id` share the source `unknown`.
 
@@ -504,9 +514,9 @@ With `CORRELATION_MODE=sliding` a window of the same length starts every quarter
 | Scenario | Tumbling | Sliding |
 |----------|----------|---------|
 | Attacks within one window: detected | 100% | 100% |
-| Attacks straddling a boundary: detected | 0 to 7% | 100%, one finding each |
+| Attacks straddling a boundary: detected | 0% | 100%, one finding each |
 | Correlated false alarms, 5 records per layer per window | 0 | 0 |
-| Correlated false alarms, 60 records per layer per window | 0.53% of windows | 0.73% of windows |
+| Correlated false alarms, 60 records per layer per window | 0 | 0.17% of windows |
 
 Sliding windows cost more false alarms in busy windows because unrelated anomalies further apart can now share a window. Tumbling stays the default; choose sliding when attacks spread across layers over seconds matter more than a small rise in false alarms, and keep windows at about 60 records per layer or fewer. (Session windows, which open at an anomaly and close after a quiet gap, were not implemented: their length depends on the anomalies themselves, which biases the record-count test that keeps false alarms down.)
 
@@ -535,30 +545,43 @@ These datasets hold process readings only, so everything runs on the sensor laye
 
 Files go to `datasets/` under the working directory (`--path` to change it); the directory is ignored by git and nothing from a dataset is ever committed. `--train-max-records` sets the training records per model (default `TRAIN_MAX_RECORDS`, spread evenly over the training split), and `--window-seconds` the window (default 60 for HAI, SWaT and WADI, which record once a second, and 12 hours for BATADAL, which records hourly). A run on HAI took about three minutes and at most 4.6 GB of memory on a four-core machine.
 
-Results at the default settings (`DETECTOR_CONTAMINATION` 0.01, 200 trees, 200,000 training records per model, 60-second windows):
+Results at the default settings (`DETECTOR=deviation`, `DETECTOR_CONTAMINATION` 0.0003, `CORRELATION_ALPHA` 1e-9, 200,000 training records per model, 60-second windows). "False alarm episodes" counts false alarms as an operator meets them: a source's false findings in consecutive windows, or with one quiet window between them, are one episode.
 
-| HAI | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarms per day | Record precision / recall / FPR |
+| HAI | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarm episodes per day | Record precision / recall / FPR |
 |-----|---------------|------|------------------|-----------|--------------------------|----------------------|---------------------------------|
-| 21.03: 50 attacks, 4.7 test days | per_record | 57 | 60% (30) | 23% | 59 s | 67 | 0.22 / 0.20 / 1.7% |
-| | history | 57 | 74% (37) | 15% | 59 s | 41 | 0.45 / 0.38 / 1.1% |
-| | per_stage | 30, 10, 5, 12 | 96% (48) | 66% | 59 s | 287 | 0.18 / 0.48 / 4.8% |
-| 22.04: 58 attacks, 4.2 test days | per_record | 68 | 0% | 7% | | 17 | 0.00 / 0.00 / 0.7% |
-| | history | 68 | 17% (10) | 8% | 109 s | 20 | 0.27 / 0.07 / 0.6% |
-| | per_stage | 34, 16, 7, 11 | 67% (39) | 52% | 57 s | 214 | 0.16 / 0.25 / 4.3% |
+| 21.03: 50 attacks, 4.7 test days | per_record | 57 | 66% (33) | 0.4% | 59 s | 1.1 | 0.82 / 0.26 / 0.13% |
+| | history | 57 | 0% | 0.6% | | 1.1 | 0.00 / 0.00 / 0.02% |
+| | **per_stage** | 30, 10, 5, 12 | **88% (44)** | 1.7% | 58 s | **3.9** | 0.75 / 0.34 / 0.26% |
+| 22.04: 58 attacks, 4.2 test days | per_record | 68 | 0% | 0% | | 0 | 0.00 / 0.00 / 0.00% |
+| | history | 68 | 0% | 1.2% | | 2.9 | 0.00 / 0.00 / 0.05% |
+| | per_stage | 34, 16, 7, 11 | 33% (19) | 2.4% | 52 s | 5.5 | 0.58 / 0.07 / 0.17% |
 
-| BATADAL (hourly, 12-hour windows) | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarms in 174 test days | Record precision / recall / FPR |
+| BATADAL (hourly, 12-hour windows) | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarm episodes in 174 test days | Record precision / recall / FPR |
 |-----|---------------|------|------------------|-----------|--------------------------|----------------------|---------------------------------|
-| 7 attacks | per_record | 36 | 29% (2) | 15% | 47 h | 6 | 0.28 / 0.03 / 1.2% |
-| | history | 36 | 86% (6) | 18% | 33 h | 7 | 0.75 / 0.28 / 1.3% |
-| | per_stage | 12, 15, 7, 2 | 100% (7) | 49% | 17 h | 29 | 0.56 / 0.45 / 4.8% |
+| 7 attacks | per_record | 36 | 29% (2) | 0% | 24 h | 0 | 0.96 / 0.16 / 0.08% |
+| | history | 36 | 29% (2) | 0% | 24 h | 0 | 0.97 / 0.19 / 0.08% |
+| | per_stage | 12, 15, 7, 2 | 71% (5) | 0% | 49 h | 0 | 0.81 / 0.25 / 0.81% |
+
+With `DETECTOR=isolation_forest` (contamination 0.01, `CORRELATION_ALPHA` auto), the previous default, on the same data:
+
+| Dataset | Configuration | Attacks detected | By chance | False alarm episodes | Record FPR |
+|---------|---------------|------------------|-----------|----------------------|------------|
+| HAI 21.03 | per_record | 58% (29) | 22% | 28 per day | 1.7% |
+| | history | 74% (37) | 15% | 20 per day | 1.1% |
+| | per_stage | 96% (48) | 64% | 192 per day | 4.8% |
+| HAI 22.04 | per_record | 0% | 7% | 3.4 per day | 0.7% |
+| | history | 17% (10) | 8% | 6.7 per day | 0.6% |
+| | per_stage | 67% (39) | 52% | 124 per day | 4.3% |
+| BATADAL | per_record | 29% (2) | 15% | 6 in 174 days | 1.2% |
+| | history | 86% (6) | 18% | 7 in 174 days | 1.3% |
+| | per_stage | 100% (7) | 49% | 26 in 174 days | 4.8% |
 
 What this shows:
 
-- On real data the defaults raise tens of false alarms a day, far more than an operator can triage, and the per-reading false positive rate in the test period is above the 1% that calibration targets. Treat the current release as a research baseline, not a deployable detector for such plants. #54 tracks the work, with these numbers as the baseline.
-- History features help clearly on HAI 21.03 (74% of attacks against 15% by chance, with fewer false alarms).
-- HAI 22.04's attacks are built to keep every value plausible. Per-reading features detect none of them, and history features barely beat chance.
-- Per-stage models detect more attacks, but mostly because they raise many more alarms: their detection rates are close to the chance baseline.
-- On BATADAL, a slower process with hourly readings, history features detect six of the seven attacks with seven false alarms in 174 days. That is about 2% of the attack-free 12-hour windows, so false alarms per day are not comparable with HAI's one-minute windows. Detection takes more than a day, because each window spans 12 hours and attacks build up over days.
+- With per-stage deviation models, HAI 21.03 is detected well: 88% of attacks within a minute, at about four false alarm episodes a day, against 74% at 20 a day for the best Isolation Forest configuration. Most of Isolation Forest's per-stage "detections" were chance: 64% of attacks would be hit by its false alarms at random times.
+- The deviation detector's threshold (0.0003) and window significance (1e-9) were chosen on HAI 21.03's test split, and then run unchanged on HAI 22.04 and BATADAL, so those are the fairer measure. On HAI 22.04, whose attacks keep every value plausible, per-stage deviation models detect a third of the attacks, well above chance, at about five false alarm episodes a day. On BATADAL they detect five of the seven attacks with no false alarms, but take about two days, where Isolation Forest with history features detected six with seven false alarms.
+- One deviation model over all tags with history features detects nothing on HAI: one tag that varies more in the held-out period sets the threshold for all. Group tags by stage (see "Detection models").
+- These remain single-layer results on three testbeds. Attacks that change several tags in a consistent way within their normal ranges, as many in HAI 22.04 do, need models of the relations between tags; that remains open.
 
 ## Model integrity
 

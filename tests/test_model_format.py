@@ -64,8 +64,8 @@ def _records(layer, rng, custom=False, empty_column=False):
 def _all_pipelines():
     """Every kind of pipeline training can produce."""
     rng = np.random.default_rng(0)
-    for detector in ("isolation_forest", "one_class_svm"):
-        for contamination in (0.01, "auto"):
+    for detector in ("isolation_forest", "one_class_svm", "deviation"):
+        for contamination in (0.01, 0.0003) if detector == "deviation" else (0.01, "auto"):
             detection = DETECTION | {"detector": detector, "contamination": contamination}
             for layer in LAYERS:
                 yield build_pipeline(layer, detection).fit(_records(layer, rng))

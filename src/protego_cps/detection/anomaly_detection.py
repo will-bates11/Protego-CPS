@@ -29,7 +29,8 @@ from protego_cps.model_signing import (
     TrustedKeys,
     verify_manifest,
 )
-from protego_cps.processing.features import build_pipeline, calibrate, derive_features
+from protego_cps.processing.detectors import MaxDeviation
+from protego_cps.processing.features import derive_features, fit_layer
 
 logger = logging.getLogger(__name__)
 
@@ -300,9 +301,7 @@ def train_layer(
     label = layer if device_class is None else f"{layer} ({device_class})"
     logger.info("Training %s model on %d records", label, len(records))
     features = features or DEFAULTS[layer]
-    pipeline = build_pipeline(layer, detection, features)
-    pipeline.fit(records)
-    calibration = calibrate(layer, detection, records, pipeline, features)
+    pipeline, calibration = fit_layer(layer, detection, records, features)
     bundle = {
         "format": BUNDLE_FORMAT,
         "layer": layer,
@@ -359,6 +358,7 @@ def _check_pipeline(path, pipeline, metadata):
     detectors: dict[str, Any] = {
         "isolation_forest": IsolationForest,
         "one_class_svm": OneClassSVM,
+        "deviation": MaxDeviation,
     }
     try:
         steps: dict[str, Any] = dict(pipeline.named_steps) if isinstance(pipeline, Pipeline) else {}

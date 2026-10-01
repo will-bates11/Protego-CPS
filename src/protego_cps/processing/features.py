@@ -24,6 +24,7 @@ from sklearn.svm import OneClassSVM
 
 from protego_cps.feature_config import BUILTIN_DERIVED, DEFAULTS, LayerFeatures
 from protego_cps.layers import FIELDS, check_layer
+from protego_cps.processing.detectors import MaxDeviation
 
 DERIVED = BUILTIN_DERIVED
 
@@ -126,8 +127,8 @@ def derive_features(
             X["traffic_max"] = traffic.max(axis=1)
         else:
             X["log_diff"] = X["log_2"] - X["log_1"]
-    for name in history_names:
-        X[name] = df[name].astype(float)
+    if history_names:
+        X = pd.concat([X, df[history_names].astype(float)], axis=1)
 
     return X.loc[:, list(features.feature_names(layer))]
 
@@ -142,6 +143,8 @@ def build_detector(detection: dict[str, Any]) -> Any:
         )
     if detection["detector"] == "one_class_svm":
         return OneClassSVM(kernel="rbf", gamma="scale", nu=detection["nu"])
+    if detection["detector"] == "deviation":
+        return MaxDeviation(quantile=detection["contamination"])
     raise ValueError(f"Unknown detector: {detection['detector']}")
 
 
@@ -199,6 +202,76 @@ HOLDOUT_SHARE = 0.2
 MIN_HOLDOUT_RECORDS = 50
 
 
+def holdout_mask(records: pd.DataFrame, share: float = HOLDOUT_SHARE) -> np.ndarray:
+    """
+    The last `share` of each source's records in time (in row order without
+    timestamps): the data a model is calibrated on, which it was not fitted on
+    and which comes after what it was fitted on, as production data does.
+    """
+    sources = (
+        records["source_id"].astype(str)
+        if "source_id" in records
+        else pd.Series("", index=records.index)
+    )
+    times = (
+        pd.to_datetime(records["timestamp"])
+        if "timestamp" in records
+        else pd.Series(0, index=records.index)
+    )
+    order = pd.DataFrame(
+        {
+            "source": sources.to_numpy(),
+            "time": times.to_numpy(),
+            "position": np.arange(len(records)),
+        }
+    ).sort_values(["source", "time", "position"], kind="stable")
+    rank = order.groupby("source").cumcount().to_numpy()
+    size = order.groupby("source")["position"].transform("size").to_numpy()
+    held = np.zeros(len(records), dtype=bool)
+    held[order["position"].to_numpy()] = rank >= np.ceil(size * (1 - share))
+    return held
+
+
+def fit_layer(
+    layer: str,
+    detection: dict[str, Any],
+    records: pd.DataFrame,
+    features: LayerFeatures | None = None,
+) -> tuple[Pipeline, dict[str, float]]:
+    """
+    Fit a layer's pipeline and calibrate it for correlation.
+
+    The last HOLDOUT_SHARE of each source's training records in time is held
+    out (see holdout_mask). Isolation Forest and One-Class SVM are fitted on
+    all records and calibrated with a second pipeline fitted on the rest (see
+    calibrate). The deviation detector is fitted on the rest only, and its
+    threshold is set on the held-out records, so the share of records it
+    flags is measured on data it has not seen.
+    :return: (fitted pipeline, {"fp_rate", "strong_threshold", "holdout_records"})
+    """
+    definition = _definition(layer, features)
+    if not all(name in records.columns for name in definition.history_names()):
+        records = add_history(records, layer, definition)
+    if detection["detector"] != "deviation":
+        pipeline = build_pipeline(layer, detection, definition).fit(records)
+        return pipeline, calibrate(layer, detection, records, pipeline, definition)
+    held = holdout_mask(records)
+    if held.sum() < MIN_HOLDOUT_RECORDS:
+        held[:] = False
+    reference = records[held] if held.any() else records
+    pipeline = build_pipeline(layer, detection, definition).fit(records[~held])
+    detector = pipeline.named_steps["detector"]
+    detector.set_offset(detector.score_samples(pipeline[:-1].transform(reference)))
+    scores = pipeline.decision_function(reference)
+    # A strong anomaly deviates twice as far as anything in the reference data.
+    strongest = float(np.min(detector.score_samples(pipeline[:-1].transform(reference))))
+    return pipeline, {
+        "fp_rate": max(float(np.mean(scores < 0)), MIN_FP_RATE),
+        "strong_threshold": 2 * strongest - detector.offset_,
+        "holdout_records": int(held.sum()),
+    }
+
+
 def calibrate(
     layer: str,
     detection: dict[str, Any],
@@ -210,11 +283,12 @@ def calibrate(
     Measure a layer model for correlation.
 
     - fp_rate: the share of normal records the model flags, estimated on data
-      it was not fitted on. A pipeline is fitted on a random 80% of the
-      (assumed normal) training records and scored on the remaining 20%;
-      measuring on fitted data alone would understate the rate seen in
-      production. The estimate never goes below the rate on the fitted data.
-      With too few records only the fitted data is used.
+      it was not fitted on. A pipeline is fitted on all but the last 20% of
+      each source's (assumed normal) training records in time and scored on
+      that last 20% (see holdout_mask); measuring on fitted data alone, or on
+      a random sample of the same period, would understate the rate seen in
+      production once the process drifts. The estimate never goes below the
+      rate on the fitted data. With too few records only the fitted data is used.
     - strong_threshold: the score at the DETECTOR_STRONG_QUANTILE quantile of
       the final pipeline's scores on all training records. A record scoring
       at or below it is a strong anomaly, significant on its own even in a
@@ -230,15 +304,14 @@ def calibrate(
     definition = _definition(layer, features)
     if not all(name in records.columns for name in definition.history_names()):
         records = add_history(records, layer, definition)
-    n = len(records)
-    holdout = int(n * HOLDOUT_SHARE)
+    held = holdout_mask(records)
+    holdout = int(held.sum())
     if holdout < MIN_HOLDOUT_RECORDS:
         held_scores = pipeline.decision_function(records)
         holdout = 0
     else:
-        order = np.random.default_rng(detection["random_state"]).permutation(n)
-        partial = build_pipeline(layer, detection, features).fit(records.iloc[order[holdout:]])
-        held_scores = partial.decision_function(records.iloc[order[:holdout]])
+        partial = build_pipeline(layer, detection, features).fit(records[~held])
+        held_scores = partial.decision_function(records[held])
     in_sample = pipeline.decision_function(records)
     # A small holdout can contain no false positives by chance; never go
     # below the rate on the fitted data, which is what the threshold targets.

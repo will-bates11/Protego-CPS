@@ -37,6 +37,7 @@ ALLOWED_NODES = frozenset(
         ("numpy.dtype", "DTypeNode"),
         ("numpy.float64", "NdArrayNode"),
         ("numpy.ndarray", "NdArrayNode"),
+        ("protego_cps.processing.detectors.MaxDeviation", "ObjectNode"),
         ("protego_cps.processing.features.derive_features", "FunctionNode"),
         ("sklearn.ensemble._iforest.IsolationForest", "ObjectNode"),
         ("sklearn.impute._base.SimpleImputer", "ObjectNode"),
