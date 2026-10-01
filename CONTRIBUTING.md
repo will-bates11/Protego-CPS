@@ -2,7 +2,7 @@
 
 ## Setup
 
-Python 3.11 to 3.14 is supported. Docker is needed for the integration tests, the image checks and the dependency lock.
+Python 3.11 to 3.14 is supported. Docker is needed for the tests (they start a throwaway PostgreSQL container), the image checks and the dependency lock.
 
 ```bash
 python -m venv .venv
@@ -17,7 +17,9 @@ The Makefile is the source of truth; CI runs the same targets.
 | Target | What it runs |
 |--------|--------------|
 | `make check` | Format check, lint, type check, tests with coverage, dependency audit |
-| `make integration` | Integration tests against a throwaway PostgreSQL container on `127.0.0.1:55432` |
+| `make test` | Every test, including the PostgreSQL tests against a throwaway container on `127.0.0.1:55432`, with coverage. A skipped test fails the run |
+| `make integration` | Only the PostgreSQL tests, for quick iteration on storage code |
+| `make unit` | The tests without Docker; the PostgreSQL tests are skipped. Only for machines without Docker; it does not replace `make test` |
 | `make docker` | Builds the image and checks it runs unprivileged, contains only runtime files and passes the validate, health and evaluate commands |
 | `make lock-check` | Fails if `requirements.txt` no longer matches `pyproject.toml` |
 | `make ci` | All of the above |

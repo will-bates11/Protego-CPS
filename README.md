@@ -123,13 +123,11 @@ Runtime and development dependencies are declared in `pyproject.toml`. Python 3.
 ```bash
 pip install -e ".[dev]"
 
-# Run the full local validation gate (format, lint, type check, tests, dependency audit)
+# Run the full local validation gate (format, lint, type check, tests, dependency audit).
+# The tests include the PostgreSQL tests, against a throwaway container (needs Docker)
 make check
 
-# Integration tests against a throwaway PostgreSQL container (needs Docker)
-make integration
-
-# Everything CI runs, including integration tests and the Docker image checks.
+# Everything CI runs, including the Docker image checks.
 # CI mirrors this target; run it locally before pushing
 make ci
 
@@ -188,7 +186,7 @@ The application supports configuration via environment variables. Copy `.env.exa
 
 ## Status and Known Limitations
 
-Implemented: everything described above and in [DEPLOYMENT.md](DEPLOYMENT.md), covered by the test suite (unit tests on Python 3.11 to 3.14 and integration tests against PostgreSQL 18).
+Implemented: everything described above and in [DEPLOYMENT.md](DEPLOYMENT.md), covered by the test suite (on Python 3.11 to 3.14, including the tests against PostgreSQL 18).
 
 Experimental:
 

@@ -2,7 +2,7 @@
 Least-privilege database roles from sql/roles.sql (issue #39).
 
 Needs a PostgreSQL server where TEST_DB_USER may create roles; run with
-`make integration`.
+`make test`.
 """
 
 import os
@@ -71,7 +71,7 @@ def _login(service):
 @pytest.fixture(scope="module")
 def stores():
     if not os.environ.get("TEST_DB_HOST"):
-        pytest.skip("TEST_DB_HOST not set; run `make integration`")
+        pytest.skip("TEST_DB_HOST not set; run `make test`")
     admin = _admin()
     _drop_test_roles(admin)
     owner = PostgresStorage(admin)
