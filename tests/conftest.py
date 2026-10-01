@@ -77,3 +77,14 @@ def detector_keys(key_files, monkeypatch):
 
     monkeypatch.setitem(main.MODEL_KEYS, "trusted_keys_file", str(key_files.trusted))
     return key_files
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """With TEST_NO_SKIPS set (as `make test` does), a skipped test fails the run."""
+    outcome = yield
+    report = outcome.get_result()
+    if os.environ.get("TEST_NO_SKIPS") and report.skipped and not hasattr(report, "wasxfail"):
+        reason = report.longrepr[2] if isinstance(report.longrepr, tuple) else report.longrepr
+        report.outcome = "failed"
+        report.longrepr = f"Skipped, but TEST_NO_SKIPS is set: {reason}"

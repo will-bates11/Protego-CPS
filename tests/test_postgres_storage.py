@@ -2,7 +2,8 @@
 PostgresStorage tests.
 
 The integration tests need a PostgreSQL server and run only when TEST_DB_HOST
-is set; `make integration` starts a throwaway server and sets the variables.
+is set; `make test` (and `make integration`) start a throwaway server and set
+the variables.
 They drop and recreate the cps_data schema, so never point them at a
 database holding real data.
 """
@@ -134,7 +135,7 @@ def _reset_schema(database):
 @pytest.fixture(scope="module")
 def pg_storage():
     if not os.environ.get("TEST_DB_HOST"):
-        pytest.skip("TEST_DB_HOST not set; run `make integration`")
+        pytest.skip("TEST_DB_HOST not set; run `make test`")
     database = _database()
     _reset_schema(database)
     store = PostgresStorage(database)
