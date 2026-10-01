@@ -765,7 +765,7 @@ def parse_args(argv=None):
     evaluate_parser.add_argument(
         "--download",
         action="store_true",
-        help="download the dataset first and verify its pinned checksums (HAI only)",
+        help="download the dataset first and verify its pinned checksums (HAI and BATADAL)",
     )
     evaluate_parser.add_argument("--version", help="dataset version (HAI: 21.03 or 22.04)")
     evaluate_parser.add_argument(

@@ -201,7 +201,7 @@ Known limitations:
 - **Isolation Forest scores saturate** for extreme values, so the lowest score in a finding indicates that a record was anomalous, not by how much.
 - **Single detection instance**: running two `protego-cps detect` instances against one database duplicates every finding and alert. Ingestion scales separately with `protego-cps ingest`.
 - **Training assumes normal data**: training on a period that contains an attack teaches the model that the attack is normal.
-- **Weak on real plant data so far**: on the public HAI dataset (see "Evaluation on public datasets" in [DEPLOYMENT.md](DEPLOYMENT.md)), the default settings detect 60 to 74% of the HAI 21.03 attacks but raise 41 to 67 false alarms a day, and detect few of the subtler HAI 22.04 attacks. The near-perfect synthetic results do not carry over; improving this is tracked in the issues.
+- **Weak on real plant data so far**: on the public HAI dataset (see "Evaluation on public datasets" in [DEPLOYMENT.md](DEPLOYMENT.md)), the default settings detect 60 to 74% of the HAI 21.03 attacks but raise 41 to 67 false alarms a day, and detect few of the subtler HAI 22.04 attacks; on the slower BATADAL water network, history features detect six of seven attacks. The near-perfect synthetic results do not carry over; improving this is tracked in the issues.
 
 ## Planned
 

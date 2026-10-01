@@ -10,9 +10,14 @@ published test dataset has no labels and is not used.
 Stages group the tags by kind (tanks, pumps, valve, junctions), not by the
 network's PLCs.
 
-Download is not available yet: www.batadal.net could not be reached when this
-loader was written, so no checksums are pinned. Copy the two files from the
-site into the directory instead.
+--download fetches the copies that Riccardo Taormina, one of the
+competition's organisers, publishes with the AEED code
+(https://github.com/rtaormina/aeed, data/dataset03.csv and dataset04.csv;
+Taormina and Galelli, J. Water Resour. Plann. Manage. 144(10), 2018), and
+verifies the SHA-256 values pinned below. In those copies, dataset04's
+unlabelled rows carry ATT_FLAG 0 instead of -999. Files copied from
+www.batadal.net under their own names (BATADAL_dataset03.csv and
+BATADAL_dataset04.csv) are read as well, and their checksums reported.
 """
 
 import os
@@ -22,15 +27,23 @@ import pandas as pd
 from protego_cps.datasets import Dataset, DatasetError
 from protego_cps.datasets.common import (
     check_same_tags,
+    download,
     field_names,
     require_files,
     sha256_file,
+    verify,
 )
 
 NAME = "batadal"
 DEFAULT_VERSION = "2017"
 TRAIN_FILE = "BATADAL_dataset03.csv"
 TEST_FILE = "BATADAL_dataset04.csv"
+MIRROR = "https://raw.githubusercontent.com/rtaormina/aeed/master/data"
+# The organiser's copies: file -> (sha256, bytes).
+MIRROR_FILES = {
+    "dataset03.csv": ("8ca6cb851242254d2605b5a53ba3ba5009e2213a545d65396615f1ce0b426e1b", 2940389),
+    "dataset04.csv": ("a12c30bdd0d40de7f44a73d1cb17e9e4093d437eb97ca55feeb10eb76d16ed74", 779791),
+}
 STAGE_PREFIXES = {"L_T": "tanks", "F_PU": "pumps", "S_PU": "pumps", "F_V": "valve", "S_V": "valve"}
 
 
@@ -56,28 +69,36 @@ def _stage(tag):
 def load(directory: str, version: str | None = None, fetch: bool = False) -> Dataset:
     if (version or DEFAULT_VERSION) != DEFAULT_VERSION:
         raise ValueError(f"BATADAL has one version: {DEFAULT_VERSION}")
-    if fetch:
-        raise DatasetError(
-            "Downloading BATADAL is not available yet (no checksums are pinned). Copy "
-            f"{TRAIN_FILE} and {TEST_FILE} from https://www.batadal.net/data.html into "
-            f"{os.path.join(directory, 'batadal')} and run without --download."
-        )
     directory = os.path.join(directory, "batadal")
-    require_files(
-        directory,
-        [TRAIN_FILE, TEST_FILE],
-        "Copy them from https://www.batadal.net/data.html.",
-    )
-    train = _read(os.path.join(directory, TRAIN_FILE), 0)
+    official = [os.path.join(directory, name) for name in (TRAIN_FILE, TEST_FILE)]
+    mirror = [os.path.join(directory, name) for name in MIRROR_FILES]
+    if fetch and not all(os.path.exists(path) for path in official):
+        for name, (sha, size) in MIRROR_FILES.items():
+            download(f"{MIRROR}/{name}", os.path.join(directory, name), sha, size)
+    if all(os.path.exists(path) for path in official):
+        paths = official
+        files = {os.path.basename(p): sha256_file(p) for p in paths}
+    else:
+        require_files(
+            directory,
+            list(MIRROR_FILES),
+            f"Pass --download, or copy {TRAIN_FILE} and {TEST_FILE} from "
+            "https://www.batadal.net/data.html.",
+        )
+        paths = mirror
+        files = {
+            name: verify(os.path.join(directory, name), sha)
+            for name, (sha, _) in MIRROR_FILES.items()
+        }
+    train = _read(paths[0], 0)
     train = train[~train["attack"]].drop(columns="attack").reset_index(drop=True)
-    test = _read(os.path.join(directory, TEST_FILE), 0)
+    test = _read(paths[1], 0)
     tags = [c for c in train.columns if c not in ("timestamp", "segment")]
     check_same_tags(tags, test)
     names = field_names(tags)
     stages: dict[str, list[str]] = {}
     for tag in tags:
         stages.setdefault(_stage(tag), []).append(names[tag])
-    files = {name: sha256_file(os.path.join(directory, name)) for name in (TRAIN_FILE, TEST_FILE)}
     # Twelve hourly readings per window and source.
     return Dataset(
         NAME,
