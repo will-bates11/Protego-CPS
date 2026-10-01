@@ -88,6 +88,16 @@ def _latest_per_source(frame, depth):
     return tail.drop(columns="_source").reset_index(drop=True)
 
 
+def _incident_note(outcome):
+    """How a stored finding relates to its incident, for the log."""
+    incident = outcome.finding.get("incident_id")
+    if not incident:
+        return ""
+    if outcome.alerted:
+        return f"; {outcome.finding.get('alert_reason')} incident {incident[:12]}"
+    return f"; in incident {incident[:12]}, no new alert"
+
+
 class DetectionService:
     def __init__(
         self,
@@ -101,6 +111,7 @@ class DetectionService:
         features=None,
         backlog_max_seconds=600.0,
         monotonic=time.monotonic,
+        incident_gap_windows=1,
     ):
         self.storage = storage
         self.model_dir = model_dir
@@ -113,6 +124,11 @@ class DetectionService:
         self.hop = hop_seconds(correlation)
         self._steps = round(self.window_seconds / self.hop)
         self._merger = FindingMerger(self.window_seconds, self.hop)
+        # Findings this close to an incident join it instead of alerting again
+        # (see protego_cps.incidents); None alerts on every finding.
+        self.incident_gap_seconds = (
+            None if incident_gap_windows is None else incident_gap_windows * self.window_seconds
+        )
         # Start of the last window evaluated; later windows are still open.
         self._horizon: pd.Timestamp | None = None
         self.max_records = max_records
@@ -794,6 +810,7 @@ class DetectionService:
             checkpoint,
             CHECKPOINT_SCOPE,
             merge=self._merge,
+            incident_gap_seconds=self.incident_gap_seconds,
         )
         self._saved_checkpoint = checkpoint
         reported = []
@@ -803,23 +820,27 @@ class DetectionService:
                 metrics.FINDINGS.inc(
                     severity=f["severity"], correlated=str(f["correlated"]).lower()
                 )
-                log = logger.warning if f["correlated"] else logger.info
+                if outcome.incident is not None:
+                    metrics.INCIDENTS.inc(event=outcome.incident)
+                log = logger.warning if f["correlated"] and outcome.alerted else logger.info
                 log(
-                    "%s finding in window %s: layers=%s",
+                    "%s finding in window %s: layers=%s%s",
                     f["severity"].upper(),
                     f["window_start"],
                     ",".join(f["layers"]),
+                    _incident_note(outcome),
                 )
                 reported.append(f)
             elif outcome.status == "revised" and outcome.previous is not None:
                 raised = escalated(outcome.previous, f)
                 metrics.FINDING_REVISIONS.inc(escalated=str(raised).lower())
                 (logger.warning if raised else logger.info)(
-                    "%s finding in window %s revised (revision %d): layers=%s",
+                    "%s finding in window %s revised (revision %d): layers=%s%s",
                     f["severity"].upper(),
                     f["window_start"],
                     f["revision"],
                     ",".join(f["layers"]),
+                    _incident_note(outcome),
                 )
                 if raised:
                     reported.append(f)

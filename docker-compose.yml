@@ -43,6 +43,7 @@ x-app-environment: &app-environment
   ALERT_TOPIC: ${ALERT_TOPIC:-cps_alerts}
   ALERT_MIN_SEVERITY: ${ALERT_MIN_SEVERITY:-medium}
   ALERT_MAX_AGE_HOURS: ${ALERT_MAX_AGE_HOURS:-24}
+  ALERT_INCIDENT_GAP_WINDOWS: ${ALERT_INCIDENT_GAP_WINDOWS:-1}
   RETENTION_DAYS: ${RETENTION_DAYS:-0}
   # Status endpoints stay inside the container unless published.
   STATUS_BIND: 127.0.0.1

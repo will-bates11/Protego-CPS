@@ -7,10 +7,15 @@ delays alerts instead of losing them. Delivery problems are logged, counted
 and retried; they never stop detection.
 
 Alert format (JSON, UTF-8), keyed by source_id so a source's alerts stay in
-order on one partition, with a "finding_id" header. A finding is published
-when it is first stored, and again (with a higher revision) only when later
-evidence raises its severity or makes it correlated; consumers deduplicate
-on (finding_id, revision):
+order on one partition, with a "finding_id" header. A source's findings close
+together in time form one incident (see protego_cps.incidents), and a finding
+is published only when it opens an incident or raises the incident's
+severity or makes it correlated, when it is stored or when a later revision
+of it does; the other findings are stored only. With
+ALERT_INCIDENT_GAP_WINDOWS off, every finding is published when it is first
+stored, and again (with a higher revision) when later evidence raises its
+severity or makes it correlated. Consumers deduplicate on
+(finding_id, revision):
 
     {
       "schema": "protego-cps.alert.v1",
@@ -24,7 +29,12 @@ on (finding_id, revision):
       "window_start": "...", "window_end": "...",
       "layers": ["sensor", "network"],
       "per_layer": {layer: {count, records, min_score, p_value, strong, record_ids}},
-      "model_versions": {layer: trained_at}   of the model that scored each layer
+      "model_versions": {layer: trained_at},  of the model that scored each layer
+      "incident_id": "...",           the incident the finding belongs to; null when
+                                      ALERT_INCIDENT_GAP_WINDOWS is off
+      "alert_reason": "opened"        the finding opened its incident, or "escalated":
+                                      it raised the incident's severity or made it
+                                      correlated; null when incidents are off
     }
 
 New fields may be added within v1; a change to existing fields gets a new
@@ -61,6 +71,8 @@ _FIELDS = (
     "layers",
     "per_layer",
     "model_versions",
+    "incident_id",
+    "alert_reason",
 )
 
 

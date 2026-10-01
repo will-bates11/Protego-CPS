@@ -134,6 +134,7 @@ def _save(store, identity, layers=("sensor", "network")):
         [{"layer": ",".join(layers), "details": _finding(identity, layers)}],
         CHECKPOINT,
         merge=lambda stored, new: merge_findings(stored, new, 2, "2026-01-01T00:05:00"),
+        incident_gap_seconds=60,
     )
 
 
@@ -159,7 +160,8 @@ def test_detect_reads_records_and_writes_findings_only(stores):
     assert not detect.fetch_records("sensor").empty
     assert detect.fetch_latest_per_source("sensor", 2, after_id=0, max_id=10**9).shape[0] >= 1
     [outcome] = _save(detect, "detect-finding")
-    assert outcome.status == "new"
+    assert outcome.status == "new" and outcome.incident == "opened"
+    assert detect.list_incidents()[0]["opened_by"] == "detect-finding"
     assert _save(detect, "detect-finding")[0].status == "unchanged"
     assert _save(detect, "detect-finding", ("application",))[0].status == "revised"
     assert detect.load_checkpoint()["watermarks"] == {"sensor": 1}
@@ -188,6 +190,7 @@ def test_prune_deletes_old_records_findings_and_their_deliveries(stores):
     assert prune.delete_before(datetime(2100, 1, 1)) >= 2
     assert stores["detect"].fetch_records("sensor").empty
     assert stores["detect"].pending_alerts("kafka", ["medium", "high", "low"]) == []
+    assert stores["detect"].list_incidents() == []
     _denied(lambda: prune.insert_records("sensor", [_record(31)]))
     _denied(lambda: _save(prune, "prune-new"))
 
@@ -214,7 +217,7 @@ def test_migrator_owns_new_objects(stores):
 
 
 RECORDS = ("sensor_data", "network_data", "application_data")
-OUTPUTS = ("anomalies", "detection_checkpoint", "alert_deliveries")
+OUTPUTS = ("anomalies", "detection_checkpoint", "alert_deliveries", "incidents")
 PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 EXPECTED = {
     "protego_ingest": {**{t: {"INSERT"} for t in RECORDS}},
@@ -223,7 +226,7 @@ EXPECTED = {
         **{t: {"SELECT", "INSERT", "UPDATE"} for t in OUTPUTS},
     },
     "protego_train": {t: {"SELECT"} for t in RECORDS},
-    "protego_prune": {t: {"SELECT", "DELETE"} for t in (*RECORDS, "anomalies")},
+    "protego_prune": {t: {"SELECT", "DELETE"} for t in (*RECORDS, "anomalies", "incidents")},
 }
 
 

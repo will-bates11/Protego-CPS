@@ -33,6 +33,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from protego_cps import incidents
 from protego_cps.datasets import Dataset
 from protego_cps.datasets.common import attack_events
 from protego_cps.detection.correlation import correlate
@@ -118,27 +119,18 @@ def episodes(findings, window_seconds):
     """
     Group findings into episodes: a source's findings in consecutive windows,
     or with one quiet window between them, are one episode, which an operator
-    handles once.
+    handles once. This is the service's incident rule (protego_cps.incidents)
+    with the default gap of one window, so an episode is one alert.
     :return: One (source_id, first window start, last window end) per episode.
     """
-    gap = pd.Timedelta(seconds=window_seconds)
-    by_source: dict[str, list[tuple[pd.Timestamp, pd.Timestamp]]] = {}
-    for finding in findings:
-        by_source.setdefault(finding.get("source_id", ""), []).append(
-            (pd.Timestamp(finding["window_start"]), pd.Timestamp(finding["window_end"]))
+    return [
+        (
+            incident["source_id"],
+            pd.Timestamp(incident["first_window_start"]),
+            pd.Timestamp(incident["last_window_end"]),
         )
-    result = []
-    for source, windows in by_source.items():
-        windows.sort()
-        start, end = windows[0]
-        for next_start, next_end in windows[1:]:
-            if next_start <= end + gap:
-                end = max(end, next_end)
-                continue
-            result.append((source, start, end))
-            start, end = next_start, next_end
-        result.append((source, start, end))
-    return result
+        for incident in incidents.group(findings, window_seconds)
+    ]
 
 
 def event_metrics(findings, events, window_seconds, test_days):

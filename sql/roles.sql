@@ -7,8 +7,8 @@
 --
 --   protego_migrate  owns the cps_data schema and its tables; runs `protego-cps migrate`
 --   protego_ingest   adds records                       (`protego-cps ingest`)
---   protego_detect   reads records; writes findings, the detection checkpoint
---                    and alert deliveries               (`protego-cps detect --no-ingest`)
+--   protego_detect   reads records; writes findings, incidents, the detection
+--                    checkpoint and alert deliveries   (`protego-cps detect --no-ingest`)
 --   protego_train    reads records                      (`protego-cps train`)
 --   protego_prune    deletes old records and findings   (`protego-cps prune`)
 --
@@ -97,11 +97,12 @@ BEGIN
 END
 $$;
 
--- Detection: read records; write findings, the checkpoint and alert deliveries.
+-- Detection: read records; write findings, incidents, the checkpoint and alert
+-- deliveries.
 GRANT SELECT ON cps_data.sensor_data, cps_data.network_data, cps_data.application_data
     TO protego_detect;
 GRANT SELECT, INSERT, UPDATE ON cps_data.anomalies, cps_data.detection_checkpoint,
-    cps_data.alert_deliveries TO protego_detect;
+    cps_data.alert_deliveries, cps_data.incidents TO protego_detect;
 DO $$
 BEGIN
     EXECUTE format(
@@ -116,6 +117,6 @@ GRANT SELECT ON cps_data.sensor_data, cps_data.network_data, cps_data.applicatio
     TO protego_train;
 
 -- Retention: delete old records and findings (alert deliveries follow their
--- findings through the foreign key).
+-- findings through the foreign key), and incidents left without findings.
 GRANT SELECT, DELETE ON cps_data.sensor_data, cps_data.network_data,
-    cps_data.application_data, cps_data.anomalies TO protego_prune;
+    cps_data.application_data, cps_data.anomalies, cps_data.incidents TO protego_prune;

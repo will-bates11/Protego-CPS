@@ -345,7 +345,19 @@ def _alerts(env):
         "min_severity": severity,
         # Pending alerts older than this are dropped instead of sent late; 0 never drops.
         "max_age_hours": _float(env, "ALERT_MAX_AGE_HOURS", 24.0, 0.0, 24.0 * 366),
+        "incident_gap_windows": _incident_gap(env),
     }
+
+
+def _incident_gap(env):
+    """
+    Quiet correlation windows allowed between findings of one incident
+    (see protego_cps.incidents); None ("off") alerts on every finding.
+    """
+    raw = (_get(env, "ALERT_INCIDENT_GAP_WINDOWS", "") or "").strip().lower()
+    if raw == "off":
+        return None
+    return _int(env, "ALERT_INCIDENT_GAP_WINDOWS", 1, 0, 1000)
 
 
 def _device_classes(env):

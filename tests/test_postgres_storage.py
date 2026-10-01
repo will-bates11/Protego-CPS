@@ -150,7 +150,7 @@ def pg(pg_storage):
         cur.execute(
             "TRUNCATE cps_data.sensor_data, cps_data.network_data, "
             "cps_data.application_data, cps_data.anomalies, cps_data.alert_deliveries, "
-            "cps_data.detection_checkpoint RESTART IDENTITY"
+            "cps_data.incidents, cps_data.detection_checkpoint RESTART IDENTITY"
         )
 
     pg_storage._run(truncate)
@@ -548,7 +548,7 @@ def test_finding_identity_migration_assigns_ids_and_merges_duplicates(pg_storage
                 )
 
         store._run(downgrade)
-        assert store.migrate() == ["0005_finding_identity.sql", "0006_alert_outbox.sql"]
+        assert store.migrate() == [name for v, name, _ in migration_files() if v >= 5]
 
         def rows(cur):
             cur.execute(

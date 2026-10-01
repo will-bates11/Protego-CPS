@@ -15,6 +15,7 @@ import psycopg2
 from psycopg2 import pool, sql
 from psycopg2.extras import execute_values
 
+from protego_cps import incidents
 from protego_cps.findings import StoredFinding
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, SCHEMA, TABLES, check_layer
 from protego_cps.storage import KAFKA_COLUMNS, MergeFunction
@@ -277,6 +278,7 @@ class PostgresStorage:
         checkpoint: Mapping[str, Any],
         scope: str = "default",
         merge: MergeFunction | None = None,
+        incident_gap_seconds: float | None = None,
     ) -> list[StoredFinding]:
         """
         Store a detection cycle's findings and the detection checkpoint in one transaction.
@@ -287,11 +289,16 @@ class PostgresStorage:
         inserted as they are.
         :param checkpoint: {"watermarks": {layer: id}, "horizon": ISO string or None,
             "state": JSON-serializable dict}.
+        :param incident_gap_seconds: Group findings into incidents with this gap
+            (see protego_cps.incidents); None alerts on every finding.
         :return: What happened to each finding, in order.
         """
         anomalies = list(anomalies)
         watermarks = json.dumps(checkpoint["watermarks"])
         state = json.dumps(checkpoint.get("state") or {})
+        gap = (
+            pd.Timedelta(seconds=incident_gap_seconds) if incident_gap_seconds is not None else None
+        )
         table = sql.Identifier("anomalies")
         schema = sql.Identifier(SCHEMA)
         upsert_checkpoint = sql.SQL(
@@ -303,8 +310,9 @@ class PostgresStorage:
         ).format(schema=schema, table=sql.Identifier("detection_checkpoint"))
         insert = sql.SQL(
             "INSERT INTO {}.{} (anomaly_layer, anomaly_details, finding_id, revision, "
-            "alert_revision, alert_at) VALUES (%s, %s::jsonb, %s, %s, %s, "
-            "(now() AT TIME ZONE 'UTC')) ON CONFLICT (finding_id) DO NOTHING RETURNING id"
+            "alert_revision, alert_at, incident_id) VALUES (%s, %s::jsonb, %s, %s, %s, "
+            "CASE WHEN %s IS NULL THEN NULL ELSE (now() AT TIME ZONE 'UTC') END, %s) "
+            "ON CONFLICT (finding_id) DO NOTHING RETURNING id"
         ).format(schema, table)
         lock = sql.SQL(
             "SELECT id, anomaly_details FROM {}.{} WHERE finding_id = %s FOR UPDATE"
@@ -317,6 +325,54 @@ class PostgresStorage:
             "alert_revision = %(alert_revision)s WHERE id = %(id)s"
         ).format(schema, table)
 
+        def store_new(cur, anomaly, details):
+            """:return: The outcome, or None when another writer stored the finding first."""
+            grouping = None
+            if gap is not None:
+                candidate = self._reached_incident(cur, details, gap)
+                grouping = incidents.group_new(details, candidate)
+                incidents.label(details, grouping, None)
+            revision = int(details.get("revision", 1))
+            alert_revision = details.get("alert_revision", revision)
+            cur.execute(
+                insert,
+                [
+                    anomaly["layer"],
+                    json.dumps(details),
+                    details["finding_id"],
+                    revision,
+                    alert_revision,
+                    alert_revision,
+                    grouping.incident["incident_id"] if grouping else None,
+                ],
+            )
+            if cur.fetchone() is None:
+                return None
+            if grouping is None:
+                return StoredFinding("new", details)
+            self._save_incident(cur, grouping)
+            return StoredFinding("new", details, incident="opened" if grouping.opened else "joined")
+
+        def store_revision(cur, row_id, stored, merged):
+            incident = None
+            if gap is not None and stored.get("incident_id"):
+                incident = self._locked_incident(cur, stored["incident_id"])
+            if incident is not None:
+                grouping = incidents.group_revision(merged, incident)
+                incidents.label(merged, grouping, stored)
+                self._save_incident(cur, grouping)
+            cur.execute(
+                update,
+                {
+                    "layers": ",".join(merged["layers"]),
+                    "details": json.dumps(merged),
+                    "revision": merged["revision"],
+                    "alert_revision": merged.get("alert_revision", merged["revision"]),
+                    "id": row_id,
+                },
+            )
+            return StoredFinding("revised", merged, previous=stored)
+
         def operation(cur):
             outcomes = []
             plain = [a for a in anomalies if not a["details"].get("finding_id")]
@@ -327,39 +383,110 @@ class PostgresStorage:
                 if not identity:
                     outcomes.append(StoredFinding("new", details))
                     continue
-                revision = int(details.get("revision", 1))
-                cur.execute(
-                    insert,
-                    [
-                        anomaly["layer"],
-                        json.dumps(details),
-                        identity,
-                        revision,
-                        details.get("alert_revision", revision),
-                    ],
-                )
-                if cur.fetchone() is not None:
-                    outcomes.append(StoredFinding("new", details))
-                    continue
                 cur.execute(lock, [identity])
-                row_id, stored = cur.fetchone()
+                row = cur.fetchone()
+                if row is None:
+                    outcome = store_new(cur, anomaly, dict(details))
+                    if outcome is not None:
+                        outcomes.append(outcome)
+                        continue
+                    cur.execute(lock, [identity])
+                    row = cur.fetchone()
+                row_id, stored = row
                 merged = merge(stored, details) if merge is not None else None
                 if merged is None:
                     outcomes.append(StoredFinding("unchanged", stored))
                     continue
-                cur.execute(
-                    update,
-                    {
-                        "layers": ",".join(merged["layers"]),
-                        "details": json.dumps(merged),
-                        "revision": merged["revision"],
-                        "alert_revision": merged.get("alert_revision", merged["revision"]),
-                        "id": row_id,
-                    },
-                )
-                outcomes.append(StoredFinding("revised", merged, previous=stored))
+                outcomes.append(store_revision(cur, row_id, stored, merged))
             cur.execute(upsert_checkpoint, [scope, watermarks, checkpoint.get("horizon"), state])
             return outcomes
+
+        return self._run(operation)
+
+    # Incidents (see migration 0007 and protego_cps.incidents)
+
+    _INCIDENT_COLUMNS = (
+        "incident_id",
+        "source_id",
+        "first_window_start",
+        "last_window_end",
+        "severity",
+        "correlated",
+        "findings",
+        "opened_by",
+    )
+
+    def _incident_rows(self, cur):
+        names = self._INCIDENT_COLUMNS
+        return [
+            {
+                name: (value.isoformat() if isinstance(value, datetime) else value)
+                for name, value in zip(names, row, strict=True)
+            }
+            for row in cur.fetchall()
+        ]
+
+    def _reached_incident(self, cur, finding, gap):
+        """The earliest stored incident of the finding's source that it reaches, locked."""
+        query = sql.SQL(
+            "SELECT {columns} FROM {schema}.incidents WHERE source_id = %(source)s "
+            "AND first_window_start <= %(end)s AND last_window_end >= %(start)s "
+            "ORDER BY first_window_start, incident_id FOR UPDATE"
+        ).format(
+            columns=sql.SQL(", ").join(map(sql.Identifier, self._INCIDENT_COLUMNS)),
+            schema=sql.Identifier(SCHEMA),
+        )
+        start = pd.Timestamp(finding["window_start"])
+        end = pd.Timestamp(finding["window_end"])
+        cur.execute(
+            query,
+            {
+                "source": incidents.source_of(finding),
+                "end": (end + gap).to_pydatetime(),
+                "start": (start - gap).to_pydatetime(),
+            },
+        )
+        return incidents.choose(self._incident_rows(cur), finding, gap)
+
+    def _locked_incident(self, cur, incident_id):
+        query = sql.SQL(
+            "SELECT {columns} FROM {schema}.incidents WHERE incident_id = %s FOR UPDATE"
+        ).format(
+            columns=sql.SQL(", ").join(map(sql.Identifier, self._INCIDENT_COLUMNS)),
+            schema=sql.Identifier(SCHEMA),
+        )
+        cur.execute(query, [incident_id])
+        rows = self._incident_rows(cur)
+        return rows[0] if rows else None
+
+    def _save_incident(self, cur, grouping):
+        incident = grouping.incident
+        query = sql.SQL(
+            "INSERT INTO {schema}.incidents ({columns}) VALUES ({values}) "
+            "ON CONFLICT (incident_id) DO UPDATE SET "
+            "first_window_start = EXCLUDED.first_window_start, "
+            "last_window_end = EXCLUDED.last_window_end, severity = EXCLUDED.severity, "
+            "correlated = EXCLUDED.correlated, findings = EXCLUDED.findings, "
+            "updated_at = (now() AT TIME ZONE 'UTC')"
+        ).format(
+            schema=sql.Identifier(SCHEMA),
+            columns=sql.SQL(", ").join(map(sql.Identifier, self._INCIDENT_COLUMNS)),
+            values=sql.SQL(", ").join(sql.Placeholder() * len(self._INCIDENT_COLUMNS)),
+        )
+        cur.execute(query, [incident[name] for name in self._INCIDENT_COLUMNS])
+
+    def list_incidents(self, source_id: str | None = None) -> list[dict[str, Any]]:
+        """Stored incidents, optionally of one source, by first window."""
+        query = sql.SQL("SELECT {columns} FROM {schema}.incidents{where} ORDER BY {order}").format(
+            columns=sql.SQL(", ").join(map(sql.Identifier, self._INCIDENT_COLUMNS)),
+            schema=sql.Identifier(SCHEMA),
+            where=sql.SQL(" WHERE source_id = %s") if source_id is not None else sql.SQL(""),
+            order=sql.SQL("first_window_start, incident_id"),
+        )
+
+        def operation(cur):
+            cur.execute(query, [source_id] if source_id is not None else [])
+            return self._incident_rows(cur)
 
         return self._run(operation)
 
@@ -500,8 +627,9 @@ class PostgresStorage:
 
     def delete_before(self, cutoff: datetime) -> int:
         """
-        Delete records and anomalies older than cutoff (naive UTC).
-        :return: Number of rows deleted.
+        Delete records and anomalies older than cutoff (naive UTC), and
+        incidents left without findings.
+        :return: Number of records and anomalies deleted.
         """
         tables = [*TABLES.values(), "anomalies"]
 
@@ -515,6 +643,13 @@ class PostgresStorage:
                     [cutoff],
                 )
                 deleted += cur.rowcount
+            # Incidents go with the last of their findings.
+            cur.execute(
+                sql.SQL(
+                    "DELETE FROM {schema}.incidents i WHERE NOT EXISTS "
+                    "(SELECT 1 FROM {schema}.anomalies a WHERE a.incident_id = i.incident_id)"
+                ).format(schema=sql.Identifier(SCHEMA))
+            )
             return deleted
 
         return self._run(operation)

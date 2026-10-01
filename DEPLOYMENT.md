@@ -225,6 +225,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `ALERT_TOPIC` | Kafka topic for alerts; empty disables publishing | none (compose: cps_alerts) |
 | `ALERT_MIN_SEVERITY` | Lowest severity published: low, medium or high | medium |
 | `ALERT_MAX_AGE_HOURS` | Alerts still undelivered this long after their finding (or revision) was stored are dropped instead of sent late; 0 keeps trying forever | 24 |
+| `ALERT_INCIDENT_GAP_WINDOWS` | Quiet correlation windows allowed between findings of one incident, which is alerted on once (see "Incidents"); 0 to 1000, or `off` to alert on every finding | 1 |
 | `MODEL_SIGNING_KEY_FILE` | Trainer only: PKCS#8 PEM Ed25519 private key that `train` and `models convert` sign models with (create it with `protego-cps keygen`). Must not be accessible to other users (POSIX). `detect` refuses to start when it is set. | none |
 | `MODEL_SIGNING_KEY_PASSPHRASE_FILE` | Trainer only: file holding the passphrase of an encrypted `MODEL_SIGNING_KEY_FILE` | none |
 | `MODEL_TRUSTED_KEYS_FILE` | Detection only: one or more PEM Ed25519 public keys that models must be signed with. Required by `detect`; re-read when it changes. | none |
@@ -272,7 +273,21 @@ A finding is identified by its source, window and correlation mode: `finding_id`
 - per layer, the stronger evidence is kept (a strong anomaly first, then the lower tail probability), and the anomalous record ids of both are listed, up to 100;
 - `revision` increases and `revised_at` is set only when the content changes; identical evidence changes nothing.
 
-The id leaves out the layers and the model versions on purpose: a late anomaly in another layer, or a retrained model, revises the incident rather than creating a second one. A late network anomaly in a window that already has a sensor finding turns that finding into a correlated, medium-severity finding at revision 2.
+The id leaves out the layers and the model versions on purpose: a late anomaly in another layer, or a retrained model, revises the finding rather than creating a second one. A late network anomaly in a window that already has a sensor finding turns that finding into a correlated, medium-severity finding at revision 2.
+
+### Incidents
+
+An anomaly that lasts many windows produces a finding per window. So that an operator is alerted once rather than once per window, each source's findings are grouped into incidents as they are stored (`cps_data.incidents`, and `incident_id` on each finding):
+
+- a finding joins an incident of the same source when its window starts no more than `ALERT_INCIDENT_GAP_WINDOWS` windows after the incident's last window ends (or ends no more than that before its first window starts). With the default of 1, findings in consecutive windows, or with one quiet window between them, are one incident; with 0, only adjacent or overlapping windows are;
+- otherwise the finding opens a new incident. Its id is the SHA-256 of `protego-cps.incident.v1|<finding_id of the opening finding>` (hex), so storing the same findings again, after a restart or a replay, gives the same incidents;
+- an incident's severity is the highest of its findings', and it is correlated once any of its findings is.
+
+Only a finding that opens an incident, or that raises the incident's severity or makes it correlated, is alerted on, whether it does so when it is stored or in a later revision. The other findings are stored in full, with `alert_revision` empty, and are not alerted on. Incidents are stored in the same transaction as the findings and the checkpoint, so a restart in the middle of an incident continues it without a second alert.
+
+Late findings, from records that arrive late or from catching up on a backlog, join the incident they reach in time, which may then start earlier or end later. A late finding that falls between two incidents joins the earlier one; incidents are never merged, since both may already have been alerted on. An incident has no explicit end: it is over once no finding has joined it for the gap. Findings stored before this version belong to no incident and keep alerting per finding, so an incident running across the upgrade may alert once more. `ALERT_INCIDENT_GAP_WINDOWS=off` restores alerting on every finding.
+
+The false alarm episodes reported by `protego-cps evaluate --dataset` are incidents with the default gap, grouped by the same code (`protego_cps.incidents`), so they are the alerts an operator would receive.
 
 ## Monitoring
 
@@ -302,6 +317,7 @@ Metrics (all prefixed `protego_`):
 | `records_scored_total`, `record_anomalies_total` | layer | Per-record anomaly rate |
 | `findings_total` | severity, correlated | New findings stored |
 | `finding_revisions_total` | escalated | Findings revised by later evidence; `escalated="true"` when severity rose |
+| `incidents_total` | event | New findings that `opened` an incident or `joined` one (see "Incidents"); the ratio shows how much grouping saves |
 | `detection_cycles_total`, `last_detection_cycle_timestamp_seconds` | | Detection loop progress |
 | `detection_backlog`, `detection_lag_seconds` | layer; none | 1 while a layer is catching up; how far window closing is held behind the clock. Alert when the lag keeps growing |
 | `alerts_published_total`, `alert_errors_total` | | Alerts delivered; failed delivery attempts (retried) |
@@ -310,7 +326,7 @@ Metrics (all prefixed `protego_`):
 
 ## Alerts
 
-With `ALERT_TOPIC` set (the compose stack uses `cps_alerts`), findings of at least `ALERT_MIN_SEVERITY` are published to that Kafka topic after they are stored. Messages are keyed by `source_id`, so one source's alerts stay in order, and carry a `finding_id` header. A finding is published when it is first stored, and again, with a higher `revision`, only when later evidence raises its severity or makes it correlated; other revisions update the database only. Consumers should deduplicate on `(finding_id, revision)` and treat a higher revision as an update of the same incident. The first alert for an incident can already have a revision above 1, when its earlier revisions were below `ALERT_MIN_SEVERITY`. 
+With `ALERT_TOPIC` set (the compose stack uses `cps_alerts`), findings of at least `ALERT_MIN_SEVERITY` are published to that Kafka topic after they are stored. Messages are keyed by `source_id`, so one source's alerts stay in order, and carry a `finding_id` header. A finding is published when it opens an incident or raises the incident's severity or makes it correlated (see "Incidents"), either when it is stored or, with a higher `revision`, when later evidence does so; other findings and revisions update the database only. Consumers should deduplicate on `(finding_id, revision)` and group alerts by `incident_id`. The first alert of an incident can be an escalation (`alert_reason` `escalated`), or have a revision above 1, when what came before was below `ALERT_MIN_SEVERITY`. With `ALERT_INCIDENT_GAP_WINDOWS=off`, every finding is published when it is first stored, and again when later evidence raises its severity or makes it correlated.
 
 Delivery is at least once. Alerts are sent from the stored findings, not from memory: each finding records the revision worth alerting on (`alert_revision`) and when it was stored, and `cps_data.alert_deliveries` records, per exporter, the revision last delivered. A publisher task, woken after each detection cycle that stores findings and at least every 5 seconds, sends every pending alert oldest first and records the delivery only after the broker acknowledges it. So:
 
@@ -337,13 +353,15 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "window_end": "2026-01-01T12:01:00",
   "layers": ["sensor", "network", "application"],
   "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "record_ids": [1042]}},
-  "model_versions": {"sensor": "2026-01-01T00:00:05"}
+  "model_versions": {"sensor": "2026-01-01T00:00:05"},
+  "incident_id": "9a40d2...",
+  "alert_reason": "opened"
 }
 ```
 
-`device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model.
+`incident_id` is the finding's incident, and `alert_reason` is `opened` when the finding opened it or `escalated` when it raised the incident's severity or made it correlated; both are null with `ALERT_INCIDENT_GAP_WINDOWS=off` and for findings stored before incidents existed. `device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model.
 
-Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY`, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; there is no separate incidents table.
+Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY` and those not alerted on, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; incidents are in `cps_data.incidents`.
 
 ## Schema migrations
 
@@ -359,9 +377,9 @@ By default `protego-cps detect` and `train` run the migrations at startup, which
 |------|---------|--------------------------|
 | `protego_migrate` | `protego-cps migrate` | Owns the schema and its tables |
 | `protego_ingest` | `protego-cps ingest` | `INSERT` on the record tables, and `SELECT` on their `id` column only |
-| `protego_detect` | `protego-cps detect --no-ingest` | `SELECT` on the record tables; `SELECT, INSERT, UPDATE` on `anomalies`, `detection_checkpoint` and `alert_deliveries` |
+| `protego_detect` | `protego-cps detect --no-ingest` | `SELECT` on the record tables; `SELECT, INSERT, UPDATE` on `anomalies`, `incidents`, `detection_checkpoint` and `alert_deliveries` |
 | `protego_train` | `protego-cps train` | `SELECT` on the record tables |
-| `protego_prune` | `protego-cps prune` | `SELECT, DELETE` on the record tables and `anomalies` (deliveries follow their findings) |
+| `protego_prune` | `protego-cps prune` | `SELECT, DELETE` on the record tables, `anomalies` and `incidents` (deliveries follow their findings, and incidents are deleted with their last finding) |
 
 The detection role cannot write records, the trainer cannot write findings, and ingestion cannot read records or touch findings. `tests/test_database_roles.py` checks the exact privileges of each role and that each service's operations succeed or are refused accordingly.
 
@@ -545,7 +563,7 @@ These datasets hold process readings only, so everything runs on the sensor laye
 
 Files go to `datasets/` under the working directory (`--path` to change it); the directory is ignored by git and nothing from a dataset is ever committed. `--train-max-records` sets the training records per model (default `TRAIN_MAX_RECORDS`, spread evenly over the training split), and `--window-seconds` the window (default 60 for HAI, SWaT and WADI, which record once a second, and 12 hours for BATADAL, which records hourly). A run on HAI took about three minutes and at most 4.6 GB of memory on a four-core machine.
 
-Results at the default settings (`DETECTOR=deviation`, `DETECTOR_CONTAMINATION` 0.0003, `CORRELATION_ALPHA` 1e-9, 200,000 training records per model, 60-second windows). "False alarm episodes" counts false alarms as an operator meets them: a source's false findings in consecutive windows, or with one quiet window between them, are one episode.
+Results at the default settings (`DETECTOR=deviation`, `DETECTOR_CONTAMINATION` 0.0003, `CORRELATION_ALPHA` 1e-9, 200,000 training records per model, 60-second windows). "False alarm episodes" counts false alarms as an operator meets them: a source's false findings in consecutive windows, or with one quiet window between them, are one episode. This is the service's incident rule with the default `ALERT_INCIDENT_GAP_WINDOWS` (see "Incidents"), so each episode is one alert.
 
 | HAI | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarm episodes per day | Record precision / recall / FPR |
 |-----|---------------|------|------------------|-----------|--------------------------|----------------------|---------------------------------|
@@ -694,7 +712,7 @@ Each layer needs at least `TRAIN_MIN_RECORDS` records within the last `TRAIN_WIN
 
 ### Too many findings or alerts
 
-Check the per-layer false positive rate (`protego_record_anomalies_total` divided by `protego_records_scored_total`). Retrain on a longer period of normal operation, lower `DETECTOR_CONTAMINATION`, raise `ALERT_MIN_SEVERITY`, or shorten `CORRELATION_WINDOW_SECONDS` if windows hold many records per layer (the service logs a warning when they do).
+Check the per-layer false positive rate (`protego_record_anomalies_total` divided by `protego_records_scored_total`). If one long anomaly sends several alerts, raise `ALERT_INCIDENT_GAP_WINDOWS` so that findings further apart join one incident. Retrain on a longer period of normal operation, lower `DETECTOR_CONTAMINATION`, raise `ALERT_MIN_SEVERITY`, or shorten `CORRELATION_WINDOW_SECONDS` if windows hold many records per layer (the service logs a warning when they do).
 
 ### High memory usage
 
