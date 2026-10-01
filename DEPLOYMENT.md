@@ -18,11 +18,12 @@ This guide provides instructions for deploying Protego CPS in a production envir
 git clone https://github.com/will-bates11/Protego-CPS
 cd Protego-CPS
 
-# Create .env; DB_PASSWORD and MODEL_SIGNING_KEY are required
+# Create .env; DB_PASSWORD is required
 cp .env.example .env
 # Edit .env
 
-# Start Kafka, PostgreSQL and the detection service
+# Start Kafka, PostgreSQL and the detection service. On first start the keygen
+# service creates the model signing key pair and prints its key_id.
 docker compose up -d
 
 # Optionally start the synthetic data generator (1% of rounds carry an anomaly)
@@ -39,12 +40,14 @@ docker compose logs -f protego-cps
 This starts:
 - Kafka 4 as a single-node KRaft broker (no ZooKeeper)
 - PostgreSQL 18; the application creates and upgrades the schema through its migrations
+- A one-shot `keygen` service, which creates the Ed25519 model signing key pair if it does not exist yet (see "Model integrity")
 - The detection service (`protego-cps detect`), which ingests continuously and waits for models
 - The test data generator, only with `--profile testdata`
 - The trainer (`protego-cps train`), only when run with `--profile train`
 
 Notes:
-- Compose refuses to start if `DB_PASSWORD` or `MODEL_SIGNING_KEY` is missing from `.env`.
+- Compose refuses to start if `DB_PASSWORD` is missing from `.env`.
+- The private signing key lives in the `signing_key` volume, mounted only by `keygen` and the trainer; the detection service mounts only the public keys (`trusted_keys` volume, read-only) and refuses to start if given a private key. Back up the `signing_key` volume, or keep the key elsewhere and mount it into the trainer instead.
 - Images are pinned by version and digest. Services wait for Kafka and PostgreSQL health checks before starting.
 - Kafka (`9094`) and PostgreSQL (`5432`) are published on `127.0.0.1` only, for local tools. By default Kafka uses plaintext without authentication inside the compose network; use the TLS override below before running this stack anywhere but a single trusted host.
 - Application logs go to stderr (`docker compose logs`); trained models are kept in the `models` volume, which only the trainer can write (the detection service mounts it read-only).
@@ -104,8 +107,11 @@ bin/kafka-topics.sh --create --topic app_data --bootstrap-server localhost:9092
 # Install the application and its dependencies
 pip install .
 
+# Create the model signing key pair: the private key stays with the trainer,
+# the trusted keys file goes to the detection service
+protego-cps keygen --out /etc/protego/signing --trust /etc/protego/trusted_keys.pem
+
 # Set environment variables
-export MODEL_SIGNING_KEY_FILE=/path/to/model_signing_key
 export DB_HOST=localhost
 export DB_PORT=5432
 export DB_USER=cps_user
@@ -120,11 +126,12 @@ protego-cps-validate
 # Run health check
 protego-cps-health
 
-# Start ingestion and detection (runs until stopped)
-protego-cps detect
+# Start ingestion and detection (runs until stopped), with the public keys only
+MODEL_TRUSTED_KEYS_FILE=/etc/protego/trusted_keys.pem protego-cps detect
 
-# In another shell, once enough normal data is stored, train the models
-protego-cps train
+# In another shell (ideally as another user), once enough normal data is
+# stored, train the models with the private key
+MODEL_SIGNING_KEY_FILE=/etc/protego/signing/model_signing_key.pem protego-cps train
 ```
 
 ### Option 3: Windows without Docker
@@ -143,13 +150,22 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_kafka.ps1
 REM Start the broker in a new window and create the topics
 scripts\start_kafka.bat
 
-REM Set DB_HOST, DB_USER, DB_PASSWORD, DB_NAME and MODEL_SIGNING_KEY, then create the schema
+REM Set DB_HOST, DB_USER, DB_PASSWORD and DB_NAME, then create the schema
 scripts\setup_database.bat
 
-REM Start detection and the test data generator, then train once data has arrived
+REM Create the model signing key pair
+protego-cps keygen --out keys --trust keys\trusted_keys.pem
+
+REM Start detection (MODEL_TRUSTED_KEYS_FILE) and the test data generator,
+REM then train once data has arrived, with the private key
+set MODEL_TRUSTED_KEYS_FILE=keys\trusted_keys.pem
 scripts\run_project.bat
+set MODEL_TRUSTED_KEYS_FILE=
+set MODEL_SIGNING_KEY_FILE=keys\model_signing_key.pem
 protego-cps train
 ```
+
+On Windows the private key file's permissions are not checked; restrict it to the training account with the file's security settings.
 
 `setup_kafka.ps1` accepts `-Version`, `-Destination` and `-Mirror`. It refuses to install when the archive does not match Apache's published checksum. On Windows, stop `protego-cps detect` with Ctrl+C. Docker Desktop or WSL with the compose stack remains the simpler option.
 
@@ -209,14 +225,16 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `ALERT_TOPIC` | Kafka topic for alerts; empty disables publishing | none (compose: cps_alerts) |
 | `ALERT_MIN_SEVERITY` | Lowest severity published: low, medium or high | medium |
 | `ALERT_MAX_AGE_HOURS` | Alerts still undelivered this long after their finding (or revision) was stored are dropped instead of sent late; 0 keeps trying forever | 24 |
-| `MODEL_SIGNING_KEY` | Secret of at least 32 characters used to sign and verify model files. Required by `protego-cps detect`, `train` and `demo`. | none |
-| `MODEL_SIGNING_KEY_FILE` | Path to a file containing the signing key, as an alternative to `MODEL_SIGNING_KEY` | none |
+| `MODEL_SIGNING_KEY_FILE` | Trainer only: PKCS#8 PEM Ed25519 private key that `train` and `models resign` sign models with (create it with `protego-cps keygen`). Must not be accessible to other users (POSIX). `detect` refuses to start when it is set. | none |
+| `MODEL_SIGNING_KEY_PASSPHRASE_FILE` | Trainer only: file holding the passphrase of an encrypted `MODEL_SIGNING_KEY_FILE` | none |
+| `MODEL_TRUSTED_KEYS_FILE` | Detection only: one or more PEM Ed25519 public keys that models must be signed with. Required by `detect`; re-read when it changes. | none |
+| `MODEL_SIGNING_KEY` | The version 1 HMAC secret, only read by `protego-cps models resign` when upgrading (see "Upgrading to Ed25519 model signing"). `detect` refuses to start when it is set. | none |
 
 ## Running detection
 
 `protego-cps detect` runs until it receives SIGTERM or SIGINT, then shuts down cleanly (exit status 0). It runs one Kafka consumer per layer and, every `DETECT_INTERVAL_SECONDS`, a detection cycle:
 
-1. Load any model whose manifest changed. A model that fails verification is not used; a previously verified model for that layer stays in use.
+1. Load any model whose manifest changed. A model that fails verification is not used; a previously verified model for that layer stays in use. If `MODEL_TRUSTED_KEYS_FILE` changed, models signed by a key no longer in it stop being used at once, and every model is verified again.
 2. Score the records stored since the previous cycle (at most `DETECT_MAX_RECORDS` per layer per cycle; cycles repeat immediately while there is a backlog). Records a model was trained on are never scored. While a layer is catching up (its last fetch was full), windows close only up to the latest event time scored in every layer still behind, instead of by the clock, so a window is never judged on part of its records; processing a backlog in small batches gives the same findings as in one. This relies on records being stored in roughly event-time order, as ingestion from Kafka does: records stored after newer ones but stamped earlier than what has already been scored (for example, a replay of older data into a database that already holds later records) arrive for windows that have closed, and are correlated as late records with revisions. If catching up lasts longer than `DETECT_BACKLOG_MAX_SECONDS` (a sustained overload, or a flood of backdated records holding one layer back), windows close by the clock again and a warning is logged, so findings are delayed by at most that long.
 3. Correlate anomalies and store findings in `cps_data.anomalies`. A window is only reported once it has closed (window end plus one window of grace), so a window spanning two cycles is still correlated. Findings are also logged: correlated ones at WARNING, single-layer ones at INFO.
 
@@ -228,7 +246,7 @@ Upgrading from a version without checkpoints: if findings are stored but there i
 
 ### Running ingestion separately
 
-`protego-cps ingest` consumes Kafka and stores records without detecting, until SIGTERM or SIGINT (exit status 0). `--layer sensor|network|application`, repeatable, limits it to some layers; the default is all three. It needs no `MODEL_SIGNING_KEY`, applies migrations like the other commands when `DB_AUTO_MIGRATE` is on, and exits with status 1 when a consumer fails so that the supervisor restarts it. Pair it with exactly one `protego-cps detect --no-ingest`.
+`protego-cps ingest` consumes Kafka and stores records without detecting, until SIGTERM or SIGINT (exit status 0). `--layer sensor|network|application`, repeatable, limits it to some layers; the default is all three. It needs no model keys, applies migrations like the other commands when `DB_AUTO_MIGRATE` is on, and exits with status 1 when a consumer fails so that the supervisor restarts it. Pair it with exactly one `protego-cps detect --no-ingest`.
 
 ```bash
 # Detection only
@@ -277,9 +295,10 @@ Metrics (all prefixed `protego_`):
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
 | `consumer_up` | layer | Consumer state |
-| `model_loaded`, `model_trained_timestamp_seconds` | layer | Shared model presence and age |
-| `class_model_loaded` | layer, device_class | Device class models in use |
-| `model_rejected_total` | layer | Model files (shared or class) failing verification: investigate immediately |
+| `model_loaded` | layer, key_id | Shared model in use, and the key that signed it |
+| `model_trained_timestamp_seconds` | layer | Shared model age |
+| `class_model_loaded` | layer, device_class, key_id | Device class models in use |
+| `model_rejected_total` | layer, reason | Model files (shared or class) failing verification, or whose key was removed: investigate immediately. Reasons: `untrusted_key`, `bad_signature` (also any changed manifest field), `model_hash` (changed model bytes), `renamed`, `v1_manifest`, `unsupported_manifest`, `missing_manifest`, `unreadable_manifest`, `size_limit`, `metadata_mismatch` (signed layer, class, format or features differ from the configuration), `bundle_mismatch`, `missing_model`, `revoked` |
 | `records_scored_total`, `record_anomalies_total` | layer | Per-record anomaly rate |
 | `findings_total` | severity, correlated | New findings stored |
 | `finding_revisions_total` | escalated | Findings revised by later evidence; `escalated="true"` when severity rose |
@@ -330,7 +349,42 @@ Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY`, are sto
 
 The database schema is defined by numbered SQL migrations shipped with the application (`src/protego_cps/storage/migrations/`). `protego-cps migrate` applies any that are missing and records them in `cps_data.schema_migrations`. Each migration runs in its own transaction under a PostgreSQL advisory lock, so services starting at the same time apply it exactly once. Databases created by the earlier `database_setup.sql` script are adopted: the baseline migration only creates what is missing.
 
-By default `protego-cps detect` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, set `DB_AUTO_MIGRATE=false` for the services, give their user only `SELECT, INSERT, DELETE` on the `cps_data` tables, `UPDATE` on `cps_data.detection_checkpoint`, `cps_data.anomalies` and `cps_data.alert_deliveries` (the detection service updates its checkpoint, revises findings and records alert deliveries), and `USAGE` on the schema and sequences, and run `protego-cps migrate` as the owning user during deployments.
+By default `protego-cps detect` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, use the database roles below, set `DB_AUTO_MIGRATE=false` for the services, and run `protego-cps migrate` as the migrator during deployments.
+
+### Database roles
+
+`sql/roles.sql` creates one group role per service and grants each only what it uses, so a compromised service cannot change what the others rely on:
+
+| Role | Used by | Privileges on `cps_data` |
+|------|---------|--------------------------|
+| `protego_migrate` | `protego-cps migrate` | Owns the schema and its tables |
+| `protego_ingest` | `protego-cps ingest` | `INSERT` on the record tables, and `SELECT` on their `id` column only |
+| `protego_detect` | `protego-cps detect --no-ingest` | `SELECT` on the record tables; `SELECT, INSERT, UPDATE` on `anomalies`, `detection_checkpoint` and `alert_deliveries` |
+| `protego_train` | `protego-cps train` | `SELECT` on the record tables |
+| `protego_prune` | `protego-cps prune` | `SELECT, DELETE` on the record tables and `anomalies` (deliveries follow their findings) |
+
+The detection role cannot write records, the trainer cannot write findings, and ingestion cannot read records or touch findings. `tests/test_database_roles.py` checks the exact privileges of each role and that each service's operations succeed or are refused accordingly.
+
+```bash
+# After `protego-cps migrate`, and again after every upgrade that adds migrations
+# (as a superuser, or a CREATEROLE role that owns the cps_data objects)
+psql -v ON_ERROR_STOP=1 -d cps_data -f sql/roles.sql
+
+# One login role per service
+psql -d cps_data <<'SQL'
+CREATE ROLE protego_migrator LOGIN PASSWORD '...' IN ROLE protego_migrate;
+ALTER ROLE protego_migrator SET role = 'protego_migrate';
+CREATE ROLE protego_ingester LOGIN PASSWORD '...' IN ROLE protego_ingest;
+CREATE ROLE protego_detector LOGIN PASSWORD '...' IN ROLE protego_detect;
+CREATE ROLE protego_trainer  LOGIN PASSWORD '...' IN ROLE protego_train;
+CREATE ROLE protego_pruner   LOGIN PASSWORD '...' IN ROLE protego_prune;
+SQL
+```
+
+- `ALTER ROLE ... SET role` makes the migrator act as `protego_migrate`, so tables added by later migrations belong to it too. Re-run `roles.sql` after such an upgrade; until then the services are refused access to new tables and fail loudly.
+- The detection service with `protego_detect` cannot delete: run it with `RETENTION_DAYS=0` and schedule `protego-cps prune` as the pruner. (Granting `protego_prune` to the detector as well keeps in-service retention, at the cost of a detector that can delete records.)
+- With the detect role, run ingestion separately (`detect --no-ingest` plus `protego-cps ingest`), since one process cannot hold both roles.
+- The compose stack still connects every service as the database owner; it is meant for a single trusted host.
 
 ## Retention
 
@@ -460,24 +514,50 @@ Records that arrive after every window containing them has been reported are cor
 
 ## Model integrity
 
-Trained models are stored with joblib, which uses Python pickle; loading a pickle can run arbitrary code. Each model file (`<name>.pkl`) is therefore written with a manifest (`<name>.pkl.manifest.json`) holding an HMAC-SHA256 of the model's file name and contents under `MODEL_SIGNING_KEY`. A model is only unpickled after its HMAC verifies, so a process that can write to `MODEL_DIR` but does not hold the key cannot get code executed or substitute a different model. A missing or mismatched manifest stops the pipeline.
+Trained models are stored with joblib, which uses Python pickle; loading a pickle can run arbitrary code. Each model file (`<name>.pkl`) is therefore written with a manifest (`<name>.pkl.manifest.json`) signed with the trainer's Ed25519 private key. The detection service holds only public keys (`MODEL_TRUSTED_KEYS_FILE`), so even a compromised detection service cannot create a model that it, or any other detector, would accept. The trainer and the detection service are separate trust domains.
 
-- Generate the key with `python -c 'import secrets; print(secrets.token_hex(32))'` and keep it in a secrets manager; supply it through `MODEL_SIGNING_KEY_FILE` where possible.
+Before unpickling anything, the detection service checks, in order: that the manifest is version 2 and signed by a trusted key, that the signature is valid, that the file name matches (so signed models cannot be swapped between layers or classes by renaming), that the model file's SHA-256 matches, and that the signed bundle metadata (layer, device class, format and feature names) matches its configuration. Only then does it unpickle the bytes it verified, and it also checks the unpickled bundle against the signed metadata. Each rejection is logged with its reason and counted in `protego_model_rejected_total{reason}`.
+
+The manifest:
+
+```json
+{"version": 2, "algorithm": "Ed25519", "key_id": "<32 hex>", "model_file": "sensor_model.pkl",
+ "model_sha256": "<64 hex>", "sklearn_version": "...",
+ "bundle": {"format": 2, "layer": "sensor", "device_class": null, "feature_names": ["..."],
+            "trained_at": "...", "train_rows": 200, "train_first_id": 1, "train_last_id": 200,
+            "train_start": "...", "train_end": "...", "sklearn_version": "..."},
+ "signature": "<base64>"}
+```
+
+The signature covers the ASCII string `protego-cps.model-manifest.v2`, a newline, and the canonical JSON of every field except `signature`: keys sorted, no insignificant whitespace, UTF-8, and no floating-point numbers (signed values that are floats are written as strings), so there is exactly one byte encoding to sign. A key's `key_id` is the first 16 bytes of SHA-256 over its raw 32-byte public key, in hex. Loaded models log the key that signed them, and `protego_model_loaded` carries it as the `key_id` label.
+
+Keys:
+
+- `protego-cps keygen --out DIR` writes `DIR/model_signing_key.pem` (mode 0600) and `DIR/model_signing_key.pub.pem`, and prints the `key_id`. `--trust FILE` also appends the public key to a trusted keys file, `--name` chooses another file name, `--passphrase-file FILE` encrypts the private key (then set `MODEL_SIGNING_KEY_PASSPHRASE_FILE` for the trainer), and `--if-missing` succeeds without changes when the key pair exists. It never overwrites a key.
+- The trainer refuses a private key file that the group or others can access, and the detection service refuses to start when any private key setting (`MODEL_SIGNING_KEY_FILE`, `MODEL_SIGNING_KEY_PASSPHRASE_FILE`, or the old `MODEL_SIGNING_KEY`) is present, or when the trusted keys file holds a private key.
+- Keep the private key with the trainer only, ideally in a secrets store, and back it up; models signed with a lost key keep working, but new models need a new key (see rotation).
 - Back up manifests together with model files.
-- Rotating the key invalidates existing models; retrain after rotating.
-- The manifest also records the scikit-learn version; a mismatch on load is logged as a warning.
+- The manifest records the scikit-learn version; a mismatch on load is logged as a warning.
+
+Rotation, without downtime:
+
+1. Create a new key pair and add its public key to the trusted keys: `protego-cps keygen --out DIR --name <new name> --trust <trusted keys file>` (compose: `docker compose run --rm keygen --name <new name>`). The detection service picks up the change at its next cycle.
+2. Switch the trainer to the new private key (`MODEL_SIGNING_KEY_FILE`; compose: `MODEL_SIGNING_KEY_NAME=<new name>` in `.env`) and retrain.
+3. Remove the old public key from the trusted keys file. Removal is also revocation: models it signed are rejected at the next cycle, so retrain first. If a private key may have leaked, remove its public key at once and retrain; detection waits for models in the meantime.
+
+Models remain pickles, so a compromised trainer, or a stolen private key, can still run code in the detection service. A non-executable model format is tracked separately (#48).
 
 ## Production Best Practices
 
 ### Security
 
-1. **Secrets**: generate a unique `DB_PASSWORD`, `MODEL_SIGNING_KEY` and Kafka credentials per deployment, and supply them through `*_FILE` variables from a secrets manager rather than plain environment variables where possible. Placeholder passwords are rejected.
+1. **Secrets**: generate a unique `DB_PASSWORD`, model signing key pair and Kafka credentials per deployment, and supply them through `*_FILE` variables from a secrets manager rather than plain environment variables where possible. Placeholder passwords are rejected.
 2. **Kafka TLS and authentication**: set `KAFKA_SECURITY_PROTOCOL=SASL_SSL` (or `SSL`) with the matching `KAFKA_SSL_*` and `KAFKA_SASL_*` settings; see the TLS compose override above.
 3. **PostgreSQL TLS**: the driver (libpq) reads the standard `PGSSLMODE` and `PGSSLROOTCERT` environment variables. Set `PGSSLMODE=verify-full` and `PGSSLROOTCERT` to the server's CA file to require an encrypted, verified connection.
-4. **Least privilege**: run the services with `DB_AUTO_MIGRATE=false` and a database user limited to `SELECT, INSERT, DELETE` on the `cps_data` tables (plus `UPDATE` on `cps_data.detection_checkpoint`, `cps_data.anomalies` and `cps_data.alert_deliveries`), and apply migrations separately (see "Schema migrations").
+4. **Least privilege**: give each service its own database login with one of the roles from `sql/roles.sql`, run them with `DB_AUTO_MIGRATE=false`, and apply migrations separately (see "Database roles").
 5. **Network isolation**: keep Kafka, PostgreSQL and the status endpoints on private networks.
 6. **Container image**: the image runs as an unprivileged user (uid 10001), contains only the installed application with hash-pinned dependencies, and its `HEALTHCHECK` runs `protego-cps-health --service`. `make docker` builds it and verifies these properties.
-7. **Model files**: only the trainer should be able to write `MODEL_DIR`; the detection service needs read access only (the compose stack mounts it read-only).
+7. **Model files and keys**: only the trainer should be able to write `MODEL_DIR` or read the private signing key; the detection service needs read access to `MODEL_DIR` and the public keys only (the compose stack mounts both read-only). Run the trainer on another host or as another user where you can.
 
 ### Availability and Scaling
 
@@ -519,7 +599,7 @@ The message names the variable that is missing or invalid (exit status 2). Secre
 
 `protego-cps-health --service` (or `/readyz`) lists the failing checks:
 
-- `model_<layer>`: no verified model yet. Run `protego-cps train` (compose: `docker compose --profile train run --rm trainer`). If a model exists but is rejected, the log says why (for example a signature mismatch after `MODEL_SIGNING_KEY` changed, or a model from an older version that needs retraining).
+- `model_<layer>`: no verified model yet. Run `protego-cps train` (compose: `docker compose --profile train run --rm trainer`). If a model exists but is rejected, the log and `protego_model_rejected_total{reason}` say why: for example `untrusted_key` when the trainer signs with a key missing from `MODEL_TRUSTED_KEYS_FILE`, `v1_manifest` for models from before Ed25519 signing (see "Upgrading to Ed25519 model signing"), or `metadata_mismatch` when the models were trained with another feature definition.
 - `consumer_<layer>`: the Kafka consumer is not running; check broker connectivity and credentials with `protego-cps-health`.
 - `detection_loop`: no detection cycle completed recently; check the service logs.
 
@@ -552,6 +632,10 @@ pg_dump -U cps_user cps_data > backup_$(date +%Y%m%d).sql
 # Backup models (includes the signed manifests)
 tar -czf models_backup_$(date +%Y%m%d).tar.gz models/
 
+# Backup the signing key (compose); store it as securely as the original
+docker run --rm -v protego-cps_signing_key:/keys:ro -v "$PWD":/backup alpine:3 \
+  tar -czf /backup/signing_key_$(date +%Y%m%d).tar.gz -C /keys .
+
 ```
 
 ### Upgrading PostgreSQL to a new major version
@@ -577,6 +661,27 @@ docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USE
 #    until the new one is verified.
 docker compose up -d
 ```
+
+### Upgrading to Ed25519 model signing
+
+Earlier versions signed models with the shared `MODEL_SIGNING_KEY` (HMAC-SHA256, manifest version 1). The detection service now accepts only version 2 manifests signed with Ed25519, and refuses to start while `MODEL_SIGNING_KEY` is set, so that the shared secret leaves it. Re-sign the existing models where the trainer runs, before starting the new detection service; it verifies each version 1 manifest with the old secret first and writes a version 2 manifest for the same model bytes, leaving models that do not verify alone:
+
+```bash
+# Compose: build, create the key pair, then re-sign with the old secret from .env
+docker compose build
+docker compose run --rm keygen
+docker compose --profile train run --rm -e MODEL_SIGNING_KEY="$(grep ^MODEL_SIGNING_KEY= .env | cut -d= -f2-)" \
+  trainer protego-cps models resign
+# Remove MODEL_SIGNING_KEY from .env, then start the stack
+docker compose up -d
+
+# Manual installation
+protego-cps keygen --out /etc/protego/signing --trust /etc/protego/trusted_keys.pem
+MODEL_SIGNING_KEY_FILE=/etc/protego/signing/model_signing_key.pem \
+  protego-cps models resign --hmac-key-file /path/to/old_model_signing_key
+```
+
+`models resign` prints one line per model (`resigned`, `already_v2` or `failed` with the reason) and exits with status 1 if any model was not re-signed; retrain those instead. Retraining (`protego-cps train`) after creating the key pair works too. `MODEL_SIGNING_KEY_FILE` now names the Ed25519 private key; if it still points at the old secret, the trainer says so. `models resign` will be removed in the release after this one.
 
 ### Updates
 

@@ -6,10 +6,12 @@ call from tests. The module-level constants are built from os.environ at
 import time, so a process with invalid configuration fails at startup rather
 than part way through a run.
 
-Secrets (DB_PASSWORD, KAFKA_SASL_PASSWORD, MODEL_SIGNING_KEY) may instead be
-supplied through a file named by the matching *_FILE variable, which suits
-Docker and Kubernetes secrets. Error messages name the variable but never
-include its value.
+Secrets (DB_PASSWORD, KAFKA_SASL_PASSWORD) may instead be supplied through a
+file named by the matching *_FILE variable, which suits Docker and Kubernetes
+secrets. Model signing keys are always files: MODEL_SIGNING_KEY_FILE (the
+trainer's private key) and MODEL_TRUSTED_KEYS_FILE (the detection service's
+public keys); they are read by the commands that use them, not here. Error
+messages name the variable but never include its value.
 """
 
 import os
@@ -46,8 +48,12 @@ class Settings:
     device_classes: dict = field(default_factory=dict)
     # Layer -> LayerFeatures; the built-in definitions when FEATURES_FILE is unset.
     features: dict = field(default_factory=dict)
-    # Excluded from repr so the key never appears in logs or tracebacks.
-    model_signing_key: bytes | None = field(default=None, repr=False)
+    # Paths of the model key files (see model_keys()).
+    model_keys: dict = field(default_factory=dict)
+    # The version 1 HMAC secret (MODEL_SIGNING_KEY), used only by `models resign`,
+    # which checks it with legacy_hmac_key(). Excluded from repr so it never
+    # appears in logs or tracebacks.
+    legacy_hmac_key: bytes | None = field(default=None, repr=False)
 
 
 def _get(env, name, default=None):
@@ -357,13 +363,26 @@ def _features(env):
         raise ConfigError(f"FEATURES_FILE is invalid: {e}") from None
 
 
-def _signing_key(env):
-    key = _secret(env, "MODEL_SIGNING_KEY")
-    if not key:
+def _model_keys(env):
+    return {
+        # The trainer's Ed25519 private key (PEM), optionally encrypted.
+        "signing_key_file": _get(env, "MODEL_SIGNING_KEY_FILE") or None,
+        "signing_key_passphrase_file": _get(env, "MODEL_SIGNING_KEY_PASSPHRASE_FILE") or None,
+        # The detection service's trusted Ed25519 public keys (PEM).
+        "trusted_keys_file": _get(env, "MODEL_TRUSTED_KEYS_FILE") or None,
+    }
+
+
+def legacy_hmac_key(value: bytes | None) -> bytes | None:
+    """
+    Check a version 1 HMAC secret, used only to re-sign models.
+    :return: The secret, or None when unset.
+    """
+    if not value:
         return None
-    if len(key) < MIN_SIGNING_KEY_LENGTH:
+    if len(value) < MIN_SIGNING_KEY_LENGTH:
         raise ConfigError(f"MODEL_SIGNING_KEY must be at least {MIN_SIGNING_KEY_LENGTH} characters")
-    return key.encode("utf-8")
+    return value
 
 
 def load_settings(env=None):
@@ -387,7 +406,8 @@ def load_settings(env=None):
         alerts=_alerts(env),
         device_classes=_device_classes(env),
         features=_features(env),
-        model_signing_key=_signing_key(env),
+        model_keys=_model_keys(env),
+        legacy_hmac_key=(env.get("MODEL_SIGNING_KEY") or "").encode("utf-8") or None,
     )
 
 
@@ -400,7 +420,8 @@ KAFKA = SETTINGS.kafka
 LOGGING = SETTINGS.logging
 # Relative paths resolve against the working directory.
 MODEL_DIR = SETTINGS.model_dir
-MODEL_SIGNING_KEY = SETTINGS.model_signing_key
+MODEL_KEYS = SETTINGS.model_keys
+LEGACY_HMAC_KEY = SETTINGS.legacy_hmac_key
 INGESTION = SETTINGS.ingestion
 DETECTION = SETTINGS.detection
 CORRELATION = SETTINGS.correlation

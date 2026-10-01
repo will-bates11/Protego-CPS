@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import metrics, synthetic
 from protego_cps.cli import generate_test_data, main
@@ -32,7 +33,6 @@ from protego_cps.layers import FIELDS, LAYERS
 from protego_cps.processing.features import add_history, build_pipeline, derive_features
 from protego_cps.storage.mock_database import MockStorage
 
-KEY = b"k" * 32
 DETECTION = {
     "detector": "isolation_forest",
     "contamination": 0.01,
@@ -259,13 +259,13 @@ def test_model_trained_with_another_definition_is_refused(tmp_path):
         _history_training(),
         DETECTION,
         model_path=path,
-        signing_key=KEY,
+        signer=SIGNER,
         features=CUSTOM,
     )
     assert bundle["features"] == CUSTOM.as_dict()
-    assert load_layer_model("sensor", path, signing_key=KEY, features=CUSTOM)
+    assert load_layer_model("sensor", path, trusted_keys=TRUSTED, features=CUSTOM)
     with pytest.raises(ModelMismatchError) as info:
-        load_layer_model("sensor", path, signing_key=KEY)
+        load_layer_model("sensor", path, trusted_keys=TRUSTED)
     message = str(info.value)
     assert "trained on features [temp, flow, temp_delta" in message
     assert "[sensor_1, sensor_2, sensor_3, sensor_mean, sensor_std]" in message
@@ -286,7 +286,7 @@ def test_train_models_uses_the_configured_definition(storage, tmp_path, monkeypa
         store.insert_records(layer, records)
     monkeypatch.setattr(main, "MODEL_DIR", str(tmp_path))
     monkeypatch.setattr(main, "FEATURES", {**DEFAULTS, "sensor": CUSTOM})
-    bundles = main.train_models(store, now=T0)
+    bundles = main.train_models(store, SIGNER, now=T0)
     assert bundles["sensor"]["feature_names"] == list(CUSTOM.feature_names("sensor"))
     assert bundles["network"]["features"] == DEFAULTS["network"].as_dict()
 
@@ -305,7 +305,7 @@ def test_training_skips_records_without_the_configured_fields(tmp_path, monkeypa
     monkeypatch.setattr(main, "MODEL_DIR", str(tmp_path))
     monkeypatch.setattr(main, "FEATURES", {**DEFAULTS, "sensor": CUSTOM})
     with caplog.at_level(logging.WARNING):
-        bundles = main.train_models(store, now=T0)
+        bundles = main.train_models(store, SIGNER, now=T0)
     assert bundles["sensor"]["train_rows"] == 60
     assert "sensor: 100 records lack configured fields" in caplog.text
 
@@ -344,7 +344,7 @@ def _service(storage, model_dir, features, clock_time=T0 + timedelta(hours=1)):
     return DetectionService(
         storage,
         str(model_dir),
-        KEY,
+        TRUSTED,
         CORRELATION,
         clock=lambda: clock_time,
         features=features,
@@ -395,7 +395,7 @@ def test_service_scores_with_a_history_model_and_refuses_a_mismatch(tmp_path, ca
             training.drop(columns="id"),
             DETECTION,
             model_path=model_path(str(tmp_path), layer),
-            signing_key=KEY,
+            signer=SIGNER,
             features=features[layer],
         )
     service = _service(store, tmp_path, features)
@@ -414,7 +414,7 @@ def test_service_scores_with_a_history_model_and_refuses_a_mismatch(tmp_path, ca
         mismatched = _service(store, tmp_path, DEFAULTS)
         assert not mismatched.load_models()
     assert "trained on features [temp, flow" in caplog.text
-    assert metrics.MODEL_REJECTED.value(layer="sensor") == 1
+    assert metrics.MODEL_REJECTED.value(layer="sensor", reason="metadata_mismatch") == 1
 
 
 # commands
@@ -442,7 +442,6 @@ def test_history_evaluation_detects_what_per_record_features_miss():
 
 @pytest.mark.usefixtures("restore_root_logging")
 def test_evaluate_history_command(monkeypatch, capsys):
-    monkeypatch.setattr(main, "MODEL_SIGNING_KEY", None)
     assert main.main(["evaluate", "--history", "--windows", "100"]) == 0
     assert {"per_record", "history"} <= set(json.loads(capsys.readouterr().out))
     assert main.main(["evaluate", "--history", "--windowing"]) == 2

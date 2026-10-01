@@ -91,7 +91,7 @@ class DetectionService:
         self,
         storage,
         model_dir,
-        signing_key,
+        trusted_keys,
         correlation,
         max_records=10000,
         clock=_utcnow,
@@ -102,7 +102,8 @@ class DetectionService:
     ):
         self.storage = storage
         self.model_dir = model_dir
-        self.signing_key = signing_key
+        # TrustedKeys: the public keys models must be signed with.
+        self.trusted_keys = trusted_keys
         self.window_seconds = correlation["window_seconds"]
         self.min_layers = correlation["min_layers"]
         self.alpha = correlation.get("alpha", "auto")
@@ -157,14 +158,19 @@ class DetectionService:
         A model that fails verification or does not match its layer is not
         used. A previously verified model for that layer stays in use, so a
         tampered or half-written replacement never replaces a good model.
+        When the trusted keys change, models signed by a key that was removed
+        stop being used at once, and every model is verified again.
         :return: True when every layer has a model.
         """
+        if self.trusted_keys.refresh():
+            self._revoke_untrusted()
         for layer in LAYERS:
             bundle = self._load_if_changed(layer, None)
             if bundle is None:
                 continue
             self.bundles[layer] = bundle
-            metrics.MODEL_LOADED.set(1, layer=layer)
+            metrics.MODEL_LOADED.clear(layer=layer)
+            metrics.MODEL_LOADED.set(1, layer=layer, key_id=bundle["key_id"])
             trained_at = bundle.get("trained_at")
             if trained_at:
                 metrics.MODEL_TRAINED.set(
@@ -185,6 +191,32 @@ class DetectionService:
             self._waiting_logged = False
         return ready
 
+    def _revoke_untrusted(self):
+        """Stop using models whose signing key is no longer trusted; re-verify all models."""
+        loaded: list[tuple[tuple[str, str | None], dict[str, Any]]] = [
+            ((layer, None), bundle) for layer, bundle in self.bundles.items()
+        ]
+        loaded += list(self.class_bundles.items())
+        for (layer, device_class), bundle in loaded:
+            if bundle["key_id"] in self.trusted_keys:
+                continue
+            name = layer if device_class is None else f"{layer} ({device_class})"
+            logger.error(
+                "Not using %s model any more: its signing key %s was removed from "
+                "MODEL_TRUSTED_KEYS_FILE",
+                name,
+                bundle["key_id"],
+            )
+            metrics.MODEL_REJECTED.inc(layer=layer, reason="revoked")
+            if device_class is None:
+                del self.bundles[layer]
+                metrics.MODEL_LOADED.clear(layer=layer)
+            else:
+                del self.class_bundles[(layer, device_class)]
+                metrics.CLASS_MODEL_LOADED.clear(layer=layer, device_class=device_class)
+        # Models rejected under the old keys may verify under the new ones.
+        self._model_mtimes.clear()
+
     def _load_if_changed(self, layer, device_class):
         """
         Load a model whose manifest changed since it was last seen.
@@ -204,23 +236,28 @@ class DetectionService:
             bundle = load_layer_model(
                 layer,
                 path,
-                signing_key=self.signing_key,
+                trusted_keys=self.trusted_keys,
                 device_class=device_class,
                 features=self.features[layer],
             )
-        except (FileNotFoundError, ModelIntegrityError, ModelMismatchError) as e:
+        except FileNotFoundError as e:
             logger.error("Not using %s model: %s", name, e)
-            metrics.MODEL_REJECTED.inc(layer=layer)
+            metrics.MODEL_REJECTED.inc(layer=layer, reason="missing_model")
+            return None
+        except (ModelIntegrityError, ModelMismatchError) as e:
+            logger.error("Not using %s model: %s", name, e)
+            metrics.MODEL_REJECTED.inc(layer=layer, reason=e.reason)
             return None
         # Never score records the model was trained on.
         trained_until = bundle.get("train_last_id") or 0
         self._trained_until[layer] = max(self._trained_until[layer], trained_until)
         self.watermarks[layer] = max(self.watermarks[layer], trained_until)
         logger.info(
-            "Loaded %s model trained at %s on %s records",
+            "Loaded %s model trained at %s on %s records, signed by key %s",
             name,
             bundle.get("trained_at"),
             bundle.get("train_rows"),
+            bundle["key_id"],
         )
         return bundle
 
@@ -235,13 +272,16 @@ class DetectionService:
                     layer,
                     device_class,
                 )
-                metrics.CLASS_MODEL_LOADED.set(0, layer=layer, device_class=device_class)
+                metrics.CLASS_MODEL_LOADED.clear(layer=layer, device_class=device_class)
             self._model_mtimes.pop(key, None)
             return
         bundle = self._load_if_changed(layer, device_class)
         if bundle is not None:
             self.class_bundles[key] = bundle
-            metrics.CLASS_MODEL_LOADED.set(1, layer=layer, device_class=device_class)
+            metrics.CLASS_MODEL_LOADED.clear(layer=layer, device_class=device_class)
+            metrics.CLASS_MODEL_LOADED.set(
+                1, layer=layer, device_class=device_class, key_id=bundle["key_id"]
+            )
 
     # Detection
 

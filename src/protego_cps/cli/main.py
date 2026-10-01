@@ -1,5 +1,6 @@
 """
-protego-cps command line: detect, ingest, train, migrate, prune, demo and evaluate.
+protego-cps command line: detect, ingest, train, migrate, prune, demo, evaluate,
+keygen and models.
 """
 
 import argparse
@@ -9,14 +10,17 @@ import logging
 import os
 import signal
 import sys
+import tempfile
 import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pandas as pd
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from protego_cps import metrics, synthetic
+from protego_cps.config.errors import ConfigError
 from protego_cps.config.settings import (
     ALERTS,
     CORRELATION,
@@ -24,11 +28,13 @@ from protego_cps.config.settings import (
     DETECTION,
     DEVICE_CLASSES,
     FEATURES,
+    LEGACY_HMAC_KEY,
     LOGGING,
     MODEL_DIR,
-    MODEL_SIGNING_KEY,
+    MODEL_KEYS,
     SERVICE,
     STATUS,
+    legacy_hmac_key,
 )
 from protego_cps.detection.alerts import AlertPublisher
 from protego_cps.detection.anomaly_detection import (
@@ -49,6 +55,13 @@ from protego_cps.feature_config import custom_field_layers
 from protego_cps.ingestion.consumer import consume_layer
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.logging_setup import configure_logging
+from protego_cps.model_signing import (
+    Signer,
+    TrustedKeys,
+    generate_key_pair,
+    load_signer,
+    parse_trusted_keys,
+)
 from protego_cps.status_server import ServiceStatus, start_status_server
 from protego_cps.storage import get_storage
 
@@ -63,6 +76,54 @@ class TrainingDataError(Exception):
     """Not enough stored records to train a layer."""
 
 
+# Model keys. Training holds the private key; detection holds public keys only.
+
+
+def trainer_signer():
+    """
+    Load the private key that train and models resign sign with.
+    :raises ConfigError: If MODEL_SIGNING_KEY_FILE is unset, unreadable, too
+        permissive or not an Ed25519 private key.
+    """
+    path = MODEL_KEYS["signing_key_file"]
+    if not path:
+        raise ConfigError(
+            "MODEL_SIGNING_KEY_FILE is required to sign models (create a key pair with "
+            "`protego-cps keygen`)"
+        )
+    return load_signer(path, MODEL_KEYS["signing_key_passphrase_file"])
+
+
+def detector_trusted_keys():
+    """
+    Load the public keys the detection service verifies models with.
+    :raises ConfigError: If a signing key setting is present, so that a
+        misconfiguration cannot put signing power back in the detection service,
+        or if MODEL_TRUSTED_KEYS_FILE is unset or invalid.
+    """
+    present = [
+        name
+        for name, value in (
+            ("MODEL_SIGNING_KEY_FILE", MODEL_KEYS["signing_key_file"]),
+            ("MODEL_SIGNING_KEY_PASSPHRASE_FILE", MODEL_KEYS["signing_key_passphrase_file"]),
+            ("MODEL_SIGNING_KEY", LEGACY_HMAC_KEY),
+        )
+        if value
+    ]
+    if present:
+        raise ConfigError(
+            f"{', '.join(present)} is set, but the detection service verifies models with "
+            "public keys only and must not hold a signing key; remove it here and keep the "
+            "private key with the trainer"
+        )
+    path = MODEL_KEYS["trusted_keys_file"]
+    if not path:
+        raise ConfigError(
+            "MODEL_TRUSTED_KEYS_FILE is required: the public keys models must be signed with"
+        )
+    return TrustedKeys(path)
+
+
 def _utcnow():
     return datetime.now(UTC).replace(tzinfo=None)
 
@@ -70,7 +131,7 @@ def _utcnow():
 # train
 
 
-def train_models(storage, now=None):
+def train_models(storage, signer, now=None, model_dir=None):
     """
     Train every layer on the records stored in the last TRAIN_WINDOW_HOURS.
 
@@ -83,10 +144,13 @@ def train_models(storage, now=None):
 
     All layers are checked before any model is written, so a failed run never
     leaves a mix of old and new models.
+    :param signer: The private key the models are signed with.
+    :param model_dir: Where to write the models; MODEL_DIR by default.
     :return: Mapping of layer to the saved shared bundle.
     :raises TrainingDataError: If a layer has fewer than TRAIN_MIN_RECORDS records.
     """
     now = now or _utcnow()
+    model_dir = model_dir or MODEL_DIR
     since = now - timedelta(hours=SERVICE["train_window_hours"])
     minimum = SERVICE["train_min_records"]
     frames = {
@@ -144,14 +208,14 @@ def train_models(storage, now=None):
                         minimum,
                     )
 
-    os.makedirs(MODEL_DIR, exist_ok=True)
+    os.makedirs(model_dir, exist_ok=True)
     bundles = {
         layer: train_layer(
             layer,
             frame,
             DETECTION,
-            model_path=model_path(MODEL_DIR, layer),
-            signing_key=MODEL_SIGNING_KEY,
+            model_path=model_path(model_dir, layer),
+            signer=signer,
             features=FEATURES[layer],
         )
         for layer, frame in frames.items()
@@ -161,8 +225,8 @@ def train_models(storage, now=None):
             layer,
             subset,
             DETECTION,
-            model_path=model_path(MODEL_DIR, layer, device_class),
-            signing_key=MODEL_SIGNING_KEY,
+            model_path=model_path(model_dir, layer, device_class),
+            signer=signer,
             device_class=device_class,
             features=FEATURES[layer],
         )
@@ -172,7 +236,7 @@ def train_models(storage, now=None):
             device_class,
             bundle["train_rows"],
         )
-    for key, path in class_model_files(MODEL_DIR).items():
+    for key, path in class_model_files(model_dir).items():
         if key not in class_frames:
             remove_model(path)
             logger.info("Removed %s model for device class %s", *key)
@@ -188,8 +252,14 @@ def _prepare_storage():
 
 
 def cmd_train(args):
+    if LEGACY_HMAC_KEY:
+        logger.warning(
+            "MODEL_SIGNING_KEY is set but no longer used to sign models; remove it once "
+            "`protego-cps models resign` has run"
+        )
+    logger.info("Signing models with key %s", args.signer.key_id)
     try:
-        bundles = train_models(_prepare_storage())
+        bundles = train_models(_prepare_storage(), args.signer)
     except TrainingDataError as e:
         logger.error("%s", e)
         return EXIT_FAILURE
@@ -207,11 +277,11 @@ def cmd_train(args):
 # detect
 
 
-def _service(storage):
+def _service(storage, trusted_keys, model_dir=None):
     return DetectionService(
         storage,
-        MODEL_DIR,
-        MODEL_SIGNING_KEY,
+        model_dir or MODEL_DIR,
+        trusted_keys,
         CORRELATION,
         max_records=SERVICE["detect_max_records"],
         backlog_max_seconds=SERVICE["detect_backlog_max_seconds"],
@@ -220,13 +290,14 @@ def _service(storage):
     )
 
 
-async def detect_forever(storage, ingest=True, service=None, publisher=None):
+async def detect_forever(storage, ingest=True, service=None, publisher=None, trusted_keys=None):
     """
     Run ingestion (optional) and periodic detection until cancelled or a task fails.
+    :param service: The DetectionService; one with trusted_keys is created when None.
     :param publisher: Optional started AlertPublisher; it delivers stored findings
         in its own task, woken after each detection cycle.
     """
-    service = service or _service(storage)
+    service = service or _service(storage, trusted_keys)
     interval = SERVICE["detect_interval_seconds"]
     retention_days = SERVICE["retention_days"]
     last_prune = None
@@ -299,8 +370,12 @@ async def _serve(name, status, run):
     return EXIT_OK
 
 
-async def _run_detect(ingest):
-    logger.info("Starting detection service (ingest=%s)", ingest)
+async def _run_detect(ingest, trusted_keys):
+    logger.info(
+        "Starting detection service (ingest=%s); trusted model keys: %s",
+        ingest,
+        ", ".join(sorted(trusted_keys.keys)),
+    )
     status = ServiceStatus(SERVICE["detect_interval_seconds"], ingest)
 
     async def run(storage):
@@ -311,7 +386,9 @@ async def _run_detect(ingest):
                     ALERTS["topic"], ALERTS["min_severity"], max_age_hours=ALERTS["max_age_hours"]
                 )
                 await publisher.start()
-            await detect_forever(storage, ingest=ingest, publisher=publisher)
+            await detect_forever(
+                storage, ingest=ingest, publisher=publisher, trusted_keys=trusted_keys
+            )
         finally:
             if publisher is not None:
                 await publisher.stop()
@@ -321,7 +398,7 @@ async def _run_detect(ingest):
 
 def cmd_detect(args):
     try:
-        return asyncio.run(_run_detect(ingest=not args.no_ingest))
+        return asyncio.run(_run_detect(not args.no_ingest, args.trusted_keys))
     except KeyboardInterrupt:
         logger.info("Detection service stopped")
         return EXIT_OK
@@ -397,6 +474,9 @@ def run_demo(seed=0, windows=120, now=None):
     """
     Seed the in-memory store with synthetic history, train, inject a labelled
     timeline with anomalies, and run detection over it.
+
+    The models are signed with a key generated for the run and written to a
+    temporary directory, so the demo needs no keys and never touches MODEL_DIR.
     :return: Summary dict.
     """
     storage = get_storage()
@@ -412,16 +492,18 @@ def run_demo(seed=0, windows=120, now=None):
         for i, record in enumerate(records):
             record["timestamp"] = history_start + timedelta(seconds=i * 3600 / history)
         storage.insert_records(layer, records)
-    train_models(storage, now=timeline_start)
+    signer = Signer.from_private_key(Ed25519PrivateKey.generate())
+    with tempfile.TemporaryDirectory(prefix="protego-demo-") as model_dir:
+        train_models(storage, signer, now=timeline_start, model_dir=model_dir)
 
-    records, incidents = synthetic.labelled_timeline(
-        windows, 5, window_seconds, 0.05, 0.05, rng, timeline_start
-    )
-    for layer in LAYERS:
-        storage.insert_records(layer, records[layer])
+        records, incidents = synthetic.labelled_timeline(
+            windows, 5, window_seconds, 0.05, 0.05, rng, timeline_start
+        )
+        for layer in LAYERS:
+            storage.insert_records(layer, records[layer])
 
-    service = _service(storage)
-    findings = service.run_until_caught_up(flush=True)
+        service = _service(storage, TrustedKeys.of(signer.public_key()), model_dir=model_dir)
+        findings = service.run_until_caught_up(flush=True)
 
     coordinated = {
         i["window_start"].isoformat() for i in incidents if i["kind"] == synthetic.COORDINATED
@@ -474,6 +556,88 @@ def cmd_evaluate(args):
     return EXIT_OK
 
 
+# keygen
+
+
+def _read_passphrase(path):
+    try:
+        with open(path, "rb") as f:
+            passphrase = f.read(64 * 1024).rstrip(b"\r\n")
+    except OSError as e:
+        raise ConfigError(f"Cannot read the passphrase file: {e.strerror}") from None
+    if not passphrase:
+        raise ConfigError("The passphrase file is empty")
+    return passphrase
+
+
+def _create(path, data, mode):
+    """Write a new file with the given mode; never overwrite."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def cmd_keygen(args):
+    passphrase = _read_passphrase(args.passphrase_file) if args.passphrase_file else None
+    private_pem, public_pem, key = generate_key_pair(passphrase)
+    os.makedirs(args.out, mode=0o700, exist_ok=True)
+    private_path = os.path.join(args.out, f"{args.name}.pem")
+    public_path = os.path.join(args.out, f"{args.name}.pub.pem")
+    existing = [path for path in (private_path, public_path) if os.path.exists(path)]
+    if args.if_missing and len(existing) == 2:
+        with open(public_path, "rb") as f:
+            [key] = parse_trusted_keys(f.read(), public_path)
+        print(f"key_id: {key} (already exists: {private_path})")
+        return EXIT_OK
+    if existing:
+        print(f"{existing[0]} already exists; choose another --name or --out", file=sys.stderr)
+        return EXIT_CONFIG
+    _create(private_path, private_pem, 0o600)
+    _create(public_path, public_pem, 0o644)
+    print(f"key_id: {key}")
+    print(f"private key: {private_path}  (MODEL_SIGNING_KEY_FILE, trainer only)")
+    print(f"public key: {public_path}")
+    if args.trust:
+        fd = os.open(args.trust, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        with os.fdopen(fd, "ab") as f:
+            f.write(public_pem)
+        with open(args.trust, "rb") as f:
+            trusted = parse_trusted_keys(f.read(), args.trust)
+        print(f"trusted keys: {args.trust} now holds {len(trusted)} (MODEL_TRUSTED_KEYS_FILE)")
+    return EXIT_OK
+
+
+# models
+
+
+def cmd_models_resign(args):
+    from protego_cps.detection.legacy_manifest import resign_models
+
+    if args.hmac_key_file:
+        try:
+            with open(args.hmac_key_file, "rb") as f:
+                secret = legacy_hmac_key(f.read(64 * 1024).rstrip(b"\r\n"))
+        except OSError as e:
+            raise ConfigError(f"Cannot read --hmac-key-file: {e.strerror}") from None
+    else:
+        secret = legacy_hmac_key(LEGACY_HMAC_KEY)
+    if not secret:
+        raise ConfigError(
+            "The version 1 secret is needed to verify models before re-signing them: pass "
+            "--hmac-key-file or set MODEL_SIGNING_KEY"
+        )
+    results = resign_models(MODEL_DIR, args.signer, secret)
+    for result in results:
+        detail = f": {result.detail}" if result.detail else ""
+        print(f"{result.status} {result.path}{detail}")
+    counts = Counter(result.status for result in results)
+    print(
+        f"{counts['resigned']} re-signed with key {args.signer.key_id}, "
+        f"{counts['already_v2']} already version 2, {counts['failed']} not re-signed"
+    )
+    return EXIT_FAILURE if counts["failed"] else EXIT_OK
+
+
 # entry point
 
 COMMANDS = {
@@ -484,8 +648,9 @@ COMMANDS = {
     "prune": cmd_prune,
     "demo": cmd_demo,
     "evaluate": cmd_evaluate,
+    "keygen": cmd_keygen,
+    "models": cmd_models_resign,
 }
-NEEDS_SIGNING_KEY = {"detect", "train", "demo"}
 
 
 def _positive_float(value):
@@ -559,6 +724,32 @@ def parse_args(argv=None):
         help="compare per-record sensor features with history features on slow drift "
         "and frozen sensor scenarios",
     )
+    keygen = commands.add_parser("keygen", help="create an Ed25519 key pair for signing models")
+    keygen.add_argument("--out", required=True, help="directory for the key files")
+    keygen.add_argument(
+        "--name", default="model_signing_key", help="file name stem (default: %(default)s)"
+    )
+    keygen.add_argument(
+        "--passphrase-file", help="encrypt the private key with the passphrase in this file"
+    )
+    keygen.add_argument(
+        "--trust", metavar="FILE", help="also append the public key to this trusted keys file"
+    )
+    keygen.add_argument(
+        "--if-missing",
+        action="store_true",
+        help="do nothing, successfully, when the key pair already exists",
+    )
+    models = commands.add_parser("models", help="manage model files")
+    model_commands = models.add_subparsers(dest="models_command", required=True, metavar="ACTION")
+    resign = model_commands.add_parser(
+        "resign",
+        help="re-sign version 1 (HMAC) models in MODEL_DIR with MODEL_SIGNING_KEY_FILE, "
+        "after verifying them with the old secret",
+    )
+    resign.add_argument(
+        "--hmac-key-file", help="file holding the old MODEL_SIGNING_KEY (default: the variable)"
+    )
     return parser.parse_args(argv)
 
 
@@ -569,13 +760,16 @@ def main(argv=None):
     except (OSError, ValueError) as e:
         print(f"Logging configuration error: {e}", file=sys.stderr)
         return EXIT_CONFIG
-    if args.command in NEEDS_SIGNING_KEY and not MODEL_SIGNING_KEY:
-        print(
-            "Configuration error: MODEL_SIGNING_KEY (or MODEL_SIGNING_KEY_FILE) is required",
-            file=sys.stderr,
-        )
+    try:
+        # Key roles are checked before anything else runs, and fail closed.
+        if args.command in ("train", "models"):
+            args.signer = trainer_signer()
+        elif args.command == "detect":
+            args.trusted_keys = detector_trusted_keys()
+        return COMMANDS[args.command](args)
+    except ConfigError as e:
+        print(f"Configuration error: {e}", file=sys.stderr)
         return EXIT_CONFIG
-    return COMMANDS[args.command](args)
 
 
 def run():

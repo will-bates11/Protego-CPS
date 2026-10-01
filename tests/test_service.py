@@ -3,13 +3,15 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import synthetic
 from protego_cps.detection.anomaly_detection import model_path, train_layer
 from protego_cps.detection.service import DetectionService
 from protego_cps.layers import LAYERS
+from protego_cps.model_signing import Signer, TrustedKeys
 
-KEY = b"k" * 32
 DETECTION = {
     "detector": "isolation_forest",
     "contamination": 0.01,
@@ -37,7 +39,9 @@ def clock():
 
 @pytest.fixture
 def service(storage, tmp_path, clock):
-    return DetectionService(storage, str(tmp_path), KEY, CORRELATION, max_records=1000, clock=clock)
+    return DetectionService(
+        storage, str(tmp_path), TRUSTED, CORRELATION, max_records=1000, clock=clock
+    )
 
 
 def seed_and_train(storage, model_dir, rows=300):
@@ -53,7 +57,7 @@ def seed_and_train(storage, model_dir, rows=300):
             storage.fetch_records(layer),
             DETECTION,
             model_path=model_path(model_dir, layer),
-            signing_key=KEY,
+            signer=SIGNER,
         )
 
 
@@ -153,7 +157,9 @@ def test_normal_records_rarely_correlate(service, storage, tmp_path, clock):
 
 def test_batches_until_caught_up(storage, tmp_path, clock):
     seed_and_train(storage, str(tmp_path))
-    small = DetectionService(storage, str(tmp_path), KEY, CORRELATION, max_records=7, clock=clock)
+    small = DetectionService(
+        storage, str(tmp_path), TRUSTED, CORRELATION, max_records=7, clock=clock
+    )
     for i in range(20):
         insert(storage, "sensor", T0 + timedelta(minutes=10, seconds=i), seed=i)
     _, more = small.run_cycle()
@@ -180,7 +186,7 @@ def test_retrained_model_is_reloaded_and_advances_watermark(service, storage, tm
         storage.fetch_records("sensor"),
         DETECTION,
         model_path=model_path(str(tmp_path), "sensor"),
-        signing_key=KEY,
+        signer=SIGNER,
     )
     path = model_path(str(tmp_path), "sensor") + ".manifest.json"
     os.utime(path, ns=(1, os.stat(path).st_mtime_ns + 1_000_000))
@@ -206,7 +212,8 @@ def test_tampered_replacement_keeps_verified_model(service, storage, tmp_path, c
 
 def test_model_with_wrong_key_is_not_used(storage, tmp_path, clock):
     seed_and_train(storage, str(tmp_path))
-    other = DetectionService(storage, str(tmp_path), b"x" * 32, CORRELATION, clock=clock)
+    stranger = TrustedKeys.of(Ed25519PrivateKey.generate().public_key())
+    other = DetectionService(storage, str(tmp_path), stranger, CORRELATION, clock=clock)
     assert other.load_models() is False
     assert other.bundles == {}
 
@@ -248,7 +255,7 @@ def test_findings_record_model_versions_and_metrics(service, storage, tmp_path, 
     finding = findings[0]
     assert finding["detected_at"] == clock.now.isoformat()
     assert set(finding["model_versions"]) == set(finding["layers"])
-    assert metrics.MODEL_LOADED.value(layer="sensor") == 1
+    assert metrics.MODEL_LOADED.value(layer="sensor", key_id=SIGNER.key_id) == 1
     assert metrics.MODEL_TRAINED.value(layer="sensor") > 0
     assert metrics.RECORDS_SCORED.value(layer="sensor") == 1
     assert metrics.FINDINGS.value(severity="high", correlated="true") == 1
@@ -258,6 +265,8 @@ def test_rejected_model_is_counted(storage, tmp_path, clock):
     from protego_cps import metrics
 
     seed_and_train(storage, str(tmp_path))
-    other = DetectionService(storage, str(tmp_path), b"x" * 32, CORRELATION, clock=clock)
+    stranger = Signer.from_private_key(Ed25519PrivateKey.generate())
+    trusted = TrustedKeys.of(stranger.public_key())
+    other = DetectionService(storage, str(tmp_path), trusted, CORRELATION, clock=clock)
     other.load_models()
-    assert metrics.MODEL_REJECTED.value(layer="sensor") == 1
+    assert metrics.MODEL_REJECTED.value(layer="sensor", reason="untrusted_key") == 1

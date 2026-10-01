@@ -35,13 +35,12 @@ python -m venv .venv
 source .venv/bin/activate
 pip install .
 
-# 3. Use the in-memory mock database (no PostgreSQL required) and
-#    generate a key for signing trained models
+# 3. Use the in-memory mock database (no PostgreSQL required)
 export DB_MOCK=true
-export MODEL_SIGNING_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 
 # 4. Run the self-contained demo: seeds synthetic history, trains,
-#    injects labelled attacks, detects and prints a summary
+#    injects labelled attacks, detects and prints a summary. It signs its
+#    models with a temporary key in a temporary directory.
 protego-cps demo
 ```
 
@@ -54,7 +53,8 @@ For production deployment with Docker, Kafka, and PostgreSQL:
 git clone https://github.com/will-bates11/Protego-CPS
 cd Protego-CPS
 
-# 2. Configure environment (DB_PASSWORD and MODEL_SIGNING_KEY are required)
+# 2. Configure environment (DB_PASSWORD is required; the model signing key
+#    pair is created on first start)
 cp .env.example .env
 # Edit .env with your settings
 
@@ -178,7 +178,8 @@ The application supports configuration via environment variables. Copy `.env.exa
 
 - `DB_MOCK=true` - Use the in-memory mock database (development and tests only)
 - `DB_MOCK=false` (default) - Use PostgreSQL; `DB_PASSWORD` or `DB_PASSWORD_FILE` is then required
-- `MODEL_SIGNING_KEY` - Required to train or load models; see "Model integrity" in [DEPLOYMENT.md](DEPLOYMENT.md)
+- `MODEL_SIGNING_KEY_FILE` - The trainer's Ed25519 private key, created with `protego-cps keygen`; required by `train`
+- `MODEL_TRUSTED_KEYS_FILE` - The public keys models must be signed with; required by `detect`, which refuses to hold a private key. See "Model integrity" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `MODEL_DIR` - Directory for trained models (default `models`, relative to the working directory)
 - `DEVICE_CLASSES_FILE` - Optional JSON file that gives groups of devices their own models; see "Device classes" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `FEATURES_FILE` - Optional JSON file defining each layer's fields and history features; see "Measurement fields and features" in [DEPLOYMENT.md](DEPLOYMENT.md)

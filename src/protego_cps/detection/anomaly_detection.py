@@ -16,43 +16,33 @@ import sklearn
 from protego_cps.device_classes import CLASS_NAME
 from protego_cps.feature_config import DEFAULTS, LayerFeatures
 from protego_cps.layers import LAYERS, check_layer
+from protego_cps.model_signing import (
+    ModelIntegrityError,
+    Signer,
+    TrustedKeys,
+    verify_manifest,
+)
 from protego_cps.processing.features import build_pipeline, calibrate
 
 logger = logging.getLogger(__name__)
 
 # Models are serialized with pickle (via joblib), and loading a pickle runs
 # code embedded in it. Every model file is therefore paired with a manifest
-# holding an HMAC-SHA256 of the file under MODEL_SIGNING_KEY, and a model is
-# only unpickled after that HMAC verifies. Anyone who can write the model
-# directory but does not hold the key cannot get code executed or swap in a
-# model that never flags anything.
+# signed with the trainer's Ed25519 private key, holding the SHA-256 of the
+# model file and the bundle's metadata. The detection service holds only the
+# public keys: it checks the signature, the hash and the metadata, and only
+# then unpickles the bytes it verified. Anyone who can write the model
+# directory, including a compromised detection service, but does not hold the
+# private key cannot get code executed or swap in a model that never flags
+# anything.
 MANIFEST_SUFFIX = ".manifest.json"
-MANIFEST_VERSION = 1
-HMAC_ALGORITHM = "HMAC-SHA256"
+MAX_MANIFEST_BYTES = 64 * 1024
 # Bound the bytes read before verification.
 MAX_MODEL_BYTES = 512 * 1024 * 1024
 
 
-class ModelIntegrityError(Exception):
-    """A model file failed integrity verification or cannot be verified."""
-
-
 def manifest_path(model_path: str) -> str:
     return model_path + MANIFEST_SUFFIX
-
-
-def _require_key(signing_key):
-    if not signing_key:
-        raise ModelIntegrityError(
-            "MODEL_SIGNING_KEY (or MODEL_SIGNING_KEY_FILE) is required to save or load models"
-        )
-
-
-def _mac(signing_key, model_file, data):
-    # The file name is signed with the contents so that validly signed models
-    # cannot be swapped between layers by renaming them.
-    message = model_file.encode("utf-8") + b"\0" + data
-    return hmac.new(signing_key, message, hashlib.sha256).hexdigest()
 
 
 def _atomic_write(path, data):
@@ -68,14 +58,39 @@ def _atomic_write(path, data):
         raise
 
 
-def save_model(model: Any, model_path: str, *, signing_key: bytes | None) -> None:
+def write_manifest(model_path: str, data: bytes, signer: Signer, metadata: dict[str, Any]) -> None:
+    """Write the signed manifest for model bytes already at model_path."""
+    manifest = signer.sign(
+        {
+            "model_file": os.path.basename(model_path),
+            "model_sha256": hashlib.sha256(data).hexdigest(),
+            "bundle": metadata,
+            "sklearn_version": sklearn.__version__,
+        }
+    )
+    _atomic_write(manifest_path(model_path), json.dumps(manifest, indent=2).encode("utf-8"))
+
+
+def save_model(
+    model: Any,
+    model_path: str,
+    *,
+    signer: Signer | None,
+    metadata: dict[str, Any] | None = None,
+) -> None:
     """
     Serialize a model and write it with a signed manifest.
-    :param model: Fitted estimator.
+    :param model: Fitted estimator or bundle.
     :param model_path: Destination path for the model file.
-    :param signing_key: HMAC key as bytes.
+    :param signer: The trainer's private key.
+    :param metadata: Signed with the manifest and checked before unpickling.
+    :raises ModelIntegrityError: Without a signer.
+    :raises ValueError: If the metadata holds floats or values JSON cannot hold.
     """
-    _require_key(signing_key)
+    if signer is None:
+        raise ModelIntegrityError(
+            "MODEL_SIGNING_KEY_FILE is required to save models", "no_signing_key"
+        )
     directory = os.path.dirname(model_path)
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -83,82 +98,126 @@ def save_model(model: Any, model_path: str, *, signing_key: bytes | None) -> Non
     buffer = io.BytesIO()
     joblib.dump(model, buffer)
     data = buffer.getvalue()
-
-    model_file = os.path.basename(model_path)
-    manifest = {
-        "version": MANIFEST_VERSION,
-        "algorithm": HMAC_ALGORITHM,
-        "hmac": _mac(signing_key, model_file, data),
-        "model_file": model_file,
-        "sklearn_version": sklearn.__version__,
-    }
     # Model first, manifest second: a reader that sees a new model with an old
     # manifest fails verification rather than loading an unverified file.
     _atomic_write(model_path, data)
-    _atomic_write(manifest_path(model_path), json.dumps(manifest, indent=2).encode("utf-8"))
-    logger.info("Model saved to %s", model_path)
+    write_manifest(model_path, data, signer, dict(metadata or {}))
+    logger.info("Model saved to %s (key %s)", model_path, signer.key_id)
 
 
-def load_model(model_path: str, *, signing_key: bytes | None) -> Any:
+def read_manifest(model_path: str) -> Any:
+    """:raises ModelIntegrityError: If the manifest is missing, too large or not JSON."""
+    try:
+        with open(manifest_path(model_path), "rb") as f:
+            raw = f.read(MAX_MANIFEST_BYTES + 1)
+    except FileNotFoundError:
+        raise ModelIntegrityError(
+            f"No manifest for {model_path}; refusing to load", "missing_manifest"
+        ) from None
+    except OSError as e:
+        raise ModelIntegrityError(
+            f"Unreadable manifest for {model_path}: {e.strerror}", "unreadable_manifest"
+        ) from None
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ModelIntegrityError(
+            f"Manifest for {model_path} exceeds the size limit", "unreadable_manifest"
+        )
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError) as e:
+        raise ModelIntegrityError(
+            f"Unreadable manifest for {model_path}: {type(e).__name__}", "unreadable_manifest"
+        ) from None
+
+
+def verify_model_file(model_path: str, trusted_keys: TrustedKeys) -> tuple[bytes, dict[str, Any]]:
     """
-    Load a model after verifying its manifest HMAC.
-    :param model_path: Path to the saved model.
-    :param signing_key: HMAC key as bytes.
-    :return: Loaded model.
+    Verify a model file against its manifest without unpickling it.
+    :return: The verified model bytes and the manifest.
     :raises FileNotFoundError: If the model file doesn't exist.
-    :raises ModelIntegrityError: If the manifest is missing or invalid, or the HMAC does not match.
+    :raises ModelIntegrityError: If the manifest is missing, unsigned by a trusted
+        key or altered, or the model bytes do not match it.
     """
-    _require_key(signing_key)
     if not os.path.exists(model_path):
         raise FileNotFoundError(
             f"Model file not found: {model_path}. Please train the model first."
         )
-
-    try:
-        with open(manifest_path(model_path), "rb") as f:
-            manifest = json.loads(f.read(64 * 1024))
-    except FileNotFoundError:
-        raise ModelIntegrityError(f"No manifest for {model_path}; refusing to load") from None
-    except (OSError, ValueError) as e:
-        raise ModelIntegrityError(f"Unreadable manifest for {model_path}: {e}") from None
-
-    if (
-        not isinstance(manifest, dict)
-        or manifest.get("version") != MANIFEST_VERSION
-        or manifest.get("algorithm") != HMAC_ALGORITHM
-        or not isinstance(manifest.get("hmac"), str)
-        or manifest.get("model_file") != os.path.basename(model_path)
-    ):
-        raise ModelIntegrityError(f"Unsupported manifest for {model_path}")
-
+    manifest = read_manifest(model_path)
+    verify_manifest(manifest, trusted_keys.keys, model_path)
+    # Signed with the contents, so validly signed models cannot be swapped
+    # between layers or classes by renaming them.
+    if manifest.get("model_file") != os.path.basename(model_path):
+        raise ModelIntegrityError(
+            f"{model_path} was signed as {str(manifest.get('model_file'))[:200]!r}; "
+            "refusing to load a renamed model",
+            "renamed",
+        )
     with open(model_path, "rb") as f:
         data = f.read(MAX_MODEL_BYTES + 1)
     if len(data) > MAX_MODEL_BYTES:
-        raise ModelIntegrityError(f"Model file {model_path} exceeds the size limit")
-
-    expected = _mac(signing_key, os.path.basename(model_path), data)
-    if not hmac.compare_digest(expected, manifest["hmac"]):
-        raise ModelIntegrityError(f"Signature mismatch for {model_path}; refusing to load")
-
+        raise ModelIntegrityError(f"Model file {model_path} exceeds the size limit", "size_limit")
+    expected = manifest.get("model_sha256")
+    actual = hashlib.sha256(data).hexdigest()
+    if not isinstance(expected, str) or not hmac.compare_digest(expected, actual):
+        raise ModelIntegrityError(
+            f"{model_path} does not match the SHA-256 in its manifest; refusing to load",
+            "model_hash",
+        )
     if manifest.get("sklearn_version") != sklearn.__version__:
         logger.warning(
-            "Model %s was trained with scikit-learn %s but %s is installed",
+            "Model %s was trained with scikit-learn %r but %s is installed",
             model_path,
-            manifest.get("sklearn_version"),
+            str(manifest.get("sklearn_version"))[:40],
             sklearn.__version__,
         )
+    return data, manifest
 
+
+def load_model(model_path: str, *, trusted_keys: TrustedKeys) -> Any:
+    """
+    Load a model after verifying its manifest.
+    :raises FileNotFoundError: If the model file doesn't exist.
+    :raises ModelIntegrityError: See verify_model_file.
+    """
+    data, _ = verify_model_file(model_path, trusted_keys)
     logger.info("Loading model from %s", model_path)
     # Unpickle the bytes that were verified, not a second read of the file.
     return joblib.load(io.BytesIO(data))
 
 
 class ModelMismatchError(Exception):
-    """A verified model does not match the current layer or feature definition."""
+    """
+    A verified model does not match the current layer or feature definition.
+    :ivar reason: "metadata_mismatch" when found in the signed manifest, before
+        unpickling; "bundle_mismatch" when the unpickled bundle disagrees with it.
+    """
+
+    def __init__(self, message: str, reason: str = "metadata_mismatch"):
+        super().__init__(message)
+        self.reason = reason
 
 
 # Format 2 added the calibration used by volume-aware correlation.
 BUNDLE_FORMAT = 2
+# Bundle fields signed in the manifest, so the detection service can check
+# them before unpickling. None of them may be a float.
+METADATA_FIELDS = (
+    "format",
+    "layer",
+    "device_class",
+    "feature_names",
+    "trained_at",
+    "train_rows",
+    "train_first_id",
+    "train_last_id",
+    "train_start",
+    "train_end",
+    "sklearn_version",
+)
+
+
+def bundle_metadata(bundle: dict[str, Any]) -> dict[str, Any]:
+    return {key: bundle.get(key) for key in METADATA_FIELDS}
 
 
 def model_path(model_dir: str, layer: str, device_class: str | None = None) -> str:
@@ -207,7 +266,7 @@ def train_layer(
     detection: dict[str, Any],
     *,
     model_path: str,
-    signing_key: bytes | None,
+    signer: Signer | None,
     device_class: str | None = None,
     features: LayerFeatures | None = None,
 ) -> dict[str, Any]:
@@ -247,7 +306,7 @@ def train_layer(
         "train_end": _iso(records["timestamp"].max()) if "timestamp" in records else None,
         "sklearn_version": sklearn.__version__,
     }
-    save_model(bundle, model_path, signing_key=signing_key)
+    save_model(bundle, model_path, signer=signer, metadata=bundle_metadata(bundle))
     return bundle
 
 
@@ -258,39 +317,63 @@ def _summary(names):
     return f"[{shown}{', ...' if len(names) > 8 else ''}]"
 
 
+def _check_bundle(path, found, layer, device_class, expected, reason):
+    if found.get("format") != BUNDLE_FORMAT:
+        raise ModelMismatchError(f"{path} is not a current model bundle; retrain", reason)
+    if found.get("layer") != layer:
+        raise ModelMismatchError(
+            f"{path} holds a {str(found.get('layer'))[:40]} model, not {layer}", reason
+        )
+    # Bundles saved before device classes existed have no device_class: shared.
+    if found.get("device_class") != device_class:
+        raise ModelMismatchError(
+            f"{path} is for device class {str(found.get('device_class'))[:40]!r}, "
+            f"not {device_class!r}",
+            reason,
+        )
+    trained = found.get("feature_names")
+    if trained != expected:
+        raise ModelMismatchError(
+            f"{path} was trained on features {_summary(trained)} but the configured "
+            f"definition has {_summary(expected)}; retrain with `protego-cps train`",
+            reason,
+        )
+
+
 def load_layer_model(
     layer: str,
     model_path: str,
     *,
-    signing_key: bytes | None,
+    trusted_keys: TrustedKeys,
     device_class: str | None = None,
     features: LayerFeatures | None = None,
 ) -> dict[str, Any]:
     """
-    Load and check a layer's bundle.
+    Verify, check and load a layer's bundle.
+
+    The layer, device class, format and features are checked in the signed
+    manifest before the model is unpickled, and the unpickled bundle must
+    match the signed metadata.
     :param device_class: The class the bundle must be for, or None for a shared model.
     :param features: The feature definition the bundle must have been trained with;
         the built-in one when None.
-    :raises ModelIntegrityError: If verification fails (see load_model).
+    :return: The bundle, with "key_id" set to the key that signed it.
+    :raises ModelIntegrityError: If verification fails (see verify_model_file).
     :raises ModelMismatchError: If the bundle is for another layer, device class,
         format or feature set.
     """
     check_layer(layer)
-    bundle = load_model(model_path, signing_key=signing_key)
-    if not isinstance(bundle, dict) or bundle.get("format") != BUNDLE_FORMAT:
-        raise ModelMismatchError(f"{model_path} is not a current model bundle; retrain")
-    if bundle.get("layer") != layer:
-        raise ModelMismatchError(f"{model_path} holds a {bundle.get('layer')} model, not {layer}")
-    # Bundles saved before device classes existed have no device_class: shared.
-    if bundle.get("device_class") != device_class:
-        raise ModelMismatchError(
-            f"{model_path} is for device class {bundle.get('device_class')!r}, not {device_class!r}"
-        )
+    data, manifest = verify_model_file(model_path, trusted_keys)
+    metadata = manifest.get("bundle")
+    if not isinstance(metadata, dict):
+        raise ModelMismatchError(f"{model_path} has no signed bundle metadata; retrain")
     expected = list((features or DEFAULTS[layer]).feature_names(layer))
-    trained = bundle.get("feature_names")
-    if trained != expected:
+    _check_bundle(model_path, metadata, layer, device_class, expected, "metadata_mismatch")
+    logger.info("Loading model from %s", model_path)
+    bundle = joblib.load(io.BytesIO(data))
+    if not isinstance(bundle, dict) or bundle_metadata(bundle) != bundle_metadata(metadata):
         raise ModelMismatchError(
-            f"{model_path} was trained on features {_summary(trained)} but the configured "
-            f"definition has {_summary(expected)}; retrain with `protego-cps train`"
+            f"{model_path} does not match its signed metadata; refusing to use it",
+            "bundle_mismatch",
         )
-    return bundle
+    return {**bundle, "key_id": manifest["key_id"]}

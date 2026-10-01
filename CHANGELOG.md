@@ -44,7 +44,8 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 
 ### Security
 
-- Model files are verified with HMAC-SHA256 before they are unpickled.
+- Models are signed with Ed25519 instead of a shared HMAC secret, so the detection service verifies with public keys only (`MODEL_TRUSTED_KEYS_FILE`) and cannot create models it would accept; the trainer holds the private key (`MODEL_SIGNING_KEY_FILE`, checked for permissions). Manifest version 2 signs the model's SHA-256 and its layer, class and features, which are checked before unpickling. Several trusted keys allow rotation; removing one revokes its models at the next cycle. New commands `protego-cps keygen` and `protego-cps models resign` (re-signs verified version 1 models when upgrading); rejections are counted by reason. The detection service refuses to start with a private key setting. The demo signs with a temporary key in a temporary directory instead of writing to `MODEL_DIR` (#39).
+- `sql/roles.sql` defines least-privilege database roles for migration, ingestion, detection, training and pruning, with a test of their exact privileges (#39).
 - Kafka messages are size-limited and validated field by field; malformed messages are skipped without stopping the consumer.
 - Placeholder passwords are rejected and secrets are never logged.
 

@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import synthetic
 from protego_cps.cli import main
@@ -20,7 +21,6 @@ from protego_cps.detection.evaluation import evaluate_windowing
 from protego_cps.detection.service import DetectionService
 from protego_cps.layers import LAYERS
 
-KEY = b"k" * 32
 DETECTION = {
     "detector": "isolation_forest",
     "contamination": 0.01,
@@ -195,13 +195,13 @@ def trained_dir(tmp_path_factory):
             records,
             DETECTION,
             model_path=model_path(str(directory), layer),
-            signing_key=KEY,
+            signer=SIGNER,
         )
     return directory
 
 
 def _service(storage, directory, correlation, clock):
-    return DetectionService(storage, str(directory), KEY, correlation, clock=clock)
+    return DetectionService(storage, str(directory), TRUSTED, correlation, clock=clock)
 
 
 def _insert(storage, layer, when, scenario=None, seed=1):
@@ -309,7 +309,6 @@ def test_evaluate_honours_the_correlation_mode(monkeypatch, capsys):
 
     report = evaluation.evaluate(DETECTION, SLIDING, seed=0, windows=100)
     assert report["correlation"]["recall"] >= 0.9
-    monkeypatch.setattr(main, "MODEL_SIGNING_KEY", None)
     assert main.main(["evaluate", "--windowing", "--windows", "20"]) == 0
     assert {"tumbling", "sliding"} <= set(json.loads(capsys.readouterr().out))
     assert main.main(["evaluate", "--windowing", "--device-classes"]) == 2
