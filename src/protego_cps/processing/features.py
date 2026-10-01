@@ -187,7 +187,9 @@ def score_records(pipeline: Pipeline, df: pd.DataFrame) -> pd.DataFrame:
     """
     Score records with a fitted pipeline.
     :return: DataFrame with the input's id, timestamp and source_id (when present), "score"
-        (lower is more anomalous; negative means anomalous) and "is_anomaly".
+        (lower is more anomalous; negative means anomalous) and "is_anomaly". Pipelines
+        with relations add "rounded": whether the record's readings were reported more
+        coarsely than in training (see RelationResiduals).
     """
     result = pd.DataFrame(index=df.index)
     for column in ("id", "timestamp", "source_id"):
@@ -199,6 +201,10 @@ def score_records(pipeline: Pipeline, df: pd.DataFrame) -> pd.DataFrame:
         return result
     result["score"] = pipeline.decision_function(df)
     result["is_anomaly"] = pipeline.predict(df) == -1
+    if "relations" in pipeline.named_steps:
+        position = list(pipeline.named_steps).index("relations")
+        inputs = pipeline[:position].transform(df)
+        result["rounded"] = pipeline.named_steps["relations"].rounded_records(inputs)
     return result
 
 

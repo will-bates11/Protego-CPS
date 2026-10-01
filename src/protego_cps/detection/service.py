@@ -168,6 +168,8 @@ class DetectionService:
         # Pickle models of earlier versions already reported as not used.
         self._legacy_hinted: set[str] = set()
         self._busy_warned = False
+        # Layers already warned about coarsely reported readings (see _report_rounding).
+        self._rounding_warned: set[str] = set()
 
     # Models
 
@@ -410,6 +412,7 @@ class DetectionService:
         if count:
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
+            self._report_rounding(layer, scored)
         # Correlation needs every window's record count, not only its anomalies.
         self._totals[layer].update(window_totals(scored, self.hop))
         busiest = self._busiest_window(layer)
@@ -427,6 +430,26 @@ class DetectionService:
         anomalies = scored[scored["is_anomaly"]]
         if not anomalies.empty:
             self._pending[layer].append(anomalies)
+
+    def _report_rounding(self, layer, scored):
+        """Count records more coarsely reported than a relation model's training data."""
+        if "rounded" not in scored:
+            return
+        # Records scored by class models without relations have no value (NaN).
+        rounded = int(scored["rounded"].eq(True).sum())
+        if not rounded:
+            return
+        metrics.RELATION_ROUNDED.inc(rounded, layer=layer)
+        if layer not in self._rounding_warned:
+            logger.warning(
+                "%d %s records were reported with fewer decimals than the relation model was "
+                "trained on (for example after a historian or export change). Their relation "
+                "errors allow for the rounding, so relations that rely on those readings are "
+                "less sensitive until the model is retrained on data at the new resolution.",
+                rounded,
+                layer,
+            )
+            self._rounding_warned.add(layer)
 
     # Checkpoint
 

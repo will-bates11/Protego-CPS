@@ -149,8 +149,8 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
                 self.resolution_[j] = float(np.median(nonzero))
         return self
 
-    def _rounding(self, values):
-        """Per record and field, the most of its error that coarse readings can explain."""
+    def _coarse_steps(self, values):
+        """Grid steps of the readings that count as rounded, 0 for the others."""
         resolution = getattr(self, "resolution_", None)
         if resolution is None:
             # Fitted before resolution was recorded.
@@ -159,7 +159,16 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
         nonzero = values != 0
         coarse = (steps >= resolution * COARSER) & nonzero
         share = coarse.sum(axis=1) / np.maximum(nonzero.sum(axis=1), 1)
-        rounded = np.where(coarse & (share > COARSE_SHARE)[:, None], steps, 0.0)
+        return np.where(coarse & (share > COARSE_SHARE)[:, None], steps, 0.0)
+
+    def rounded_records(self, X):
+        """Per record, whether its readings count as more coarsely reported than in training."""
+        values, _ = self._split(X)
+        return (self._coarse_steps(values) > 0).any(axis=1)
+
+    def _rounding(self, values):
+        """Per record and field, the most of its error that coarse readings can explain."""
+        rounded = self._coarse_steps(values)
         # Field i enters field j's error with weight w_ji * spread_j / spread_i.
         weight = np.abs(self.weights_) * self.spread_[:, None] / self.spread_[None, :]
         return 0.5 * rounded @ weight.T
