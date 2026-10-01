@@ -15,7 +15,7 @@ from protego_cps.detection.anomaly_detection import (
     train_layer,
 )
 from protego_cps.feature_config import LayerFeatures, parse_features
-from protego_cps.processing.detectors import RelationResiduals
+from protego_cps.processing.detectors import MAX_DECIMALS, RelationResiduals, reading_steps
 from protego_cps.processing.features import build_pipeline, fit_layer
 
 DETECTION = {
@@ -175,3 +175,84 @@ def test_a_pipeline_fitted_on_another_feature_count_is_rejected(tmp_path, featur
     with pytest.raises(ModelMismatchError) as info:
         load_layer_model("sensor", path, trusted_keys=TRUSTED, features=features)
     assert info.value.reason == "bundle_mismatch"
+
+
+# Reading resolution (issue #58)
+
+
+def _tight(n, seed=0):
+    """The process plus a gauge that the valve predicts almost exactly, varying by under 0.01."""
+    frame = _process(n, seed)
+    rng = np.random.default_rng(seed + 100)
+    frame["gauge"] = 3 + 0.002 * (frame["valve"] - 50) + rng.normal(0, 1e-5, n)
+    return frame
+
+
+TIGHT = LayerFeatures(fields=("valve", "flow", "pressure", "gauge"), relations="linear")
+
+
+def test_reading_steps():
+    values = np.array([3.0, 2.98, 2.974052906, 0.0, 12.5, 54181.0, -0.07])
+    expected = [1, 0.01, 10.0**-MAX_DECIMALS, 10.0**-MAX_DECIMALS, 0.1, 1, 0.01]
+    assert reading_steps(values) == pytest.approx(expected)
+
+
+def test_coarser_readings_are_not_mistaken_for_broken_relations():
+    train = _tight(6000, seed=1)
+    pipeline, _ = fit_layer("sensor", DETECTION, train, TIGHT)
+    probe = _tight(600, seed=2)
+    rounded = probe.copy()
+    fields = list(TIGHT.fields)
+    rounded[fields] = rounded[fields].round(2)
+    assert (pipeline.predict(probe) == -1).mean() < 0.01
+    # Rounding alone moves the gauge by up to 0.005, far beyond its relation
+    # error in training; it is not reported.
+    assert (pipeline.predict(rounded) == -1).mean() < 0.01
+    step = pipeline.named_steps["relations"]
+    del step.resolution_
+    assert (pipeline.predict(rounded) == -1).mean() > 0.5
+    pipeline, _ = fit_layer("sensor", DETECTION, train, TIGHT)
+    # A break of a few resolution steps is still reported on rounded readings.
+    shifted = rounded.copy()
+    shifted.loc[300:399, "gauge"] = (shifted.loc[300:399, "gauge"] + 0.05).round(2)
+    assert (pipeline.predict(shifted)[300:400] == -1).mean() > 0.9
+    # Relations that lean on the rounded gauge lose sensitivity (see DEPLOYMENT.md);
+    # without such a field, a held reading is still found on rounded readings.
+    plain, _ = fit_layer("sensor", DETECTION, _process(6000, seed=1), RELATIONS)
+    held = _process(600, seed=2)
+    held.loc[300:399, "valve"] = float(train["valve"].quantile(0.97))
+    held.loc[300:399, "flow"] = float(train["flow"].median())
+    held[list(RELATIONS.fields)] = held[list(RELATIONS.fields)].round(2)
+    assert (plain.predict(held)[300:400] == -1).mean() > 0.9
+
+
+def test_round_values_of_single_fields_are_taken_as_exact():
+    train = _tight(3000, seed=3)
+    step = RelationResiduals(fields=[0, 1, 2, 3]).fit(train[list(TIGHT.fields)].to_numpy())
+    record = train[list(TIGHT.fields)].to_numpy()[1:6].copy()
+    # A setpoint-like round value in one field: the others keep their training
+    # resolution, so nothing is discounted.
+    record[:, 1] = 25.0
+    unbanded = RelationResiduals(fields=[0, 1, 2, 3]).fit(train[list(TIGHT.fields)].to_numpy())
+    del unbanded.resolution_
+    assert (step.transform(record) == unbanded.transform(record)).all()
+    # Exact zeros and states that are 0 or 1 in training are never coarse.
+    # (Row 0 starts the synthetic valve at exactly 50.0, a round value.)
+    states = np.column_stack([train["valve"], (train["valve"] > 50).astype(float)])[1:]
+    fitted = RelationResiduals(fields=[0, 1]).fit(states)
+    assert fitted.resolution_[1] == 1.0
+    rounding = fitted._rounding(states)
+    # States are never coarse; a fine reading lands on a grid 1000 times
+    # coarser by chance about once in a thousand, and with the state at 0
+    # it is then the record's only non-zero reading.
+    assert (rounding[states[:, 1] == 1] == 0).all()
+    assert (rounding == 0).all(axis=1).mean() > 0.995
+
+
+def test_models_fitted_before_resolution_was_recorded_still_transform():
+    X = _matrix(_process(500))
+    step = RelationResiduals(fields=[0, 1, 2]).fit(X)
+    expected = step.transform(np.round(X, 1))
+    del step.resolution_
+    assert np.isfinite(step.transform(np.round(X, 1))).all()
+    assert step.transform(X).shape == expected.shape
