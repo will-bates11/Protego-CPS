@@ -199,6 +199,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `CORRELATION_MIN_LAYERS` | Anomalous layers needed in one window to mark it correlated (1-3) | 2 |
 | `DETECT_INTERVAL_SECONDS` | Seconds between detection cycles | 30 |
 | `DETECT_MAX_RECORDS` | Records scored per layer per cycle | 10000 |
+| `DETECT_BACKLOG_MAX_SECONDS` | While catching up on stored records, how long windows may wait for their records to be scored before they close by the clock again; 0 always closes by the clock | 600 |
 | `TRAIN_WINDOW_HOURS` | How far back `protego-cps train` reads records | 24 |
 | `TRAIN_MIN_RECORDS` | Minimum records per layer to train | 50 |
 | `TRAIN_MAX_RECORDS` | Maximum records per layer to train on | 200000 |
@@ -216,7 +217,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 `protego-cps detect` runs until it receives SIGTERM or SIGINT, then shuts down cleanly (exit status 0). It runs one Kafka consumer per layer and, every `DETECT_INTERVAL_SECONDS`, a detection cycle:
 
 1. Load any model whose manifest changed. A model that fails verification is not used; a previously verified model for that layer stays in use.
-2. Score the records stored since the previous cycle (at most `DETECT_MAX_RECORDS` per layer per cycle; cycles repeat immediately while there is a backlog). Records a model was trained on are never scored.
+2. Score the records stored since the previous cycle (at most `DETECT_MAX_RECORDS` per layer per cycle; cycles repeat immediately while there is a backlog). Records a model was trained on are never scored. While a layer is catching up (its last fetch was full), windows close only up to the latest event time scored in every layer still behind, instead of by the clock, so a window is never judged on part of its records; processing a backlog in small batches gives the same findings as in one. This relies on records being stored in roughly event-time order, as ingestion from Kafka does: records stored after newer ones but stamped earlier than what has already been scored (for example, a replay of older data into a database that already holds later records) arrive for windows that have closed, and are correlated as late records with revisions. If catching up lasts longer than `DETECT_BACKLOG_MAX_SECONDS` (a sustained overload, or a flood of backdated records holding one layer back), windows close by the clock again and a warning is logged, so findings are delayed by at most that long.
 3. Correlate anomalies and store findings in `cps_data.anomalies`. A window is only reported once it has closed (window end plus one window of grace), so a window spanning two cycles is still correlated. Findings are also logged: correlated ones at WARNING, single-layer ones at INFO.
 
 Until all three models exist the service keeps ingesting and logs that it is waiting for `protego-cps train`. If a consumer or a detection cycle fails, the service exits with status 1 so the supervisor restarts it.
@@ -283,6 +284,7 @@ Metrics (all prefixed `protego_`):
 | `findings_total` | severity, correlated | New findings stored |
 | `finding_revisions_total` | escalated | Findings revised by later evidence; `escalated="true"` when severity rose |
 | `detection_cycles_total`, `last_detection_cycle_timestamp_seconds` | | Detection loop progress |
+| `detection_backlog`, `detection_lag_seconds` | layer; none | 1 while a layer is catching up; how far window closing is held behind the clock. Alert when the lag keeps growing |
 | `alerts_published_total`, `alert_errors_total` | | Alerts delivered; failed delivery attempts (retried) |
 | `alerts_pending`, `alert_oldest_pending_seconds` | exporter | Alerts not yet delivered and the age of the oldest: alert when it keeps rising |
 | `alerts_expired_total`, `alerts_failed_total` | exporter | Alerts dropped after `ALERT_MAX_AGE_HOURS`, or rejected as invalid by the destination |

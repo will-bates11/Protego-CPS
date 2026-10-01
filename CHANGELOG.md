@@ -36,6 +36,7 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 
 ### Fixed
 
+- Catching up on stored records no longer judges windows on part of their records: while a layer is behind, windows close only up to what has been scored, so small batches give the same findings as one; `DETECT_BACKLOG_MAX_SECONDS` bounds the wait (#50).
 - Alerts are delivered at least once: they are sent from the stored findings through an outbox (`cps_data.alert_deliveries`) and recorded only after the broker acknowledges them, so a crash or broker outage delays alerts instead of losing them. Retriable errors back off; invalid messages are skipped; alerts older than `ALERT_MAX_AGE_HOURS` are dropped (#49).
 - History features continue across a detection service restart: each source's latest records are restored from the database, so features after a restart equal those of an uninterrupted run (#38).
 - Findings have a stable id (source, window and correlation mode), so evaluating a window again never stores or alerts twice; later evidence revises the finding (merged layers, recomputed severity, `revision`), and alerts carry `finding_id` and `revision`. Redelivered Kafka messages are stored once, identified by topic, partition, offset and timestamp. Migration 0005 assigns ids to existing findings and merges findings stored more than once (#37).

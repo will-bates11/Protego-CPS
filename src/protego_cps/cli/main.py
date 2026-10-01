@@ -214,6 +214,7 @@ def _service(storage):
         MODEL_SIGNING_KEY,
         CORRELATION,
         max_records=SERVICE["detect_max_records"],
+        backlog_max_seconds=SERVICE["detect_backlog_max_seconds"],
         device_classes=DEVICE_CLASSES,
         features=FEATURES,
     )

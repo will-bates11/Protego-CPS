@@ -149,6 +149,15 @@ FINDING_REVISIONS = counter(
     "Stored findings revised by later evidence; escalated when severity rose.",
     ["escalated"],
 )
+DETECTION_BACKLOG = gauge(
+    "protego_detection_backlog",
+    "1 while detection is catching up on stored records of a layer.",
+    ["layer"],
+)
+DETECTION_LAG = gauge(
+    "protego_detection_lag_seconds",
+    "How far window closing is held behind the clock while catching up; 0 when caught up.",
+)
 DETECTION_CYCLES = counter("protego_detection_cycles_total", "Detection cycles completed.")
 LAST_CYCLE = gauge(
     "protego_last_detection_cycle_timestamp_seconds",
