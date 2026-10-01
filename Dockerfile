@@ -28,7 +28,12 @@ RUN useradd --system --uid 10001 --user-group --home-dir /app --shell /usr/sbin/
 
 WORKDIR /app
 COPY --from=build /opt/venv /opt/venv
-RUN mkdir -p logs models && chown protego:protego logs models
+# keys/ holds mount points for the model key volumes; a new named volume takes
+# the ownership and mode of the directory it is mounted on, so the private key
+# directory starts out readable by the application user only.
+RUN mkdir -p logs models keys/signing keys/trusted \
+    && chown -R protego:protego logs models keys \
+    && chmod 700 keys/signing
 
 USER 10001:10001
 

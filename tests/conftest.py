@@ -1,5 +1,6 @@
 import logging
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -7,7 +8,6 @@ import pytest
 # in place before any protego_cps module loads. Tests that exercise parsing
 # call load_settings() with their own mapping instead.
 os.environ["DB_MOCK"] = "true"
-os.environ["MODEL_SIGNING_KEY"] = "test-signing-key-0123456789abcdef"
 os.environ["LOG_FILE"] = ""
 
 from protego_cps import metrics  # noqa: E402
@@ -43,3 +43,37 @@ def restore_root_logging():
             handler.close()
     root.handlers[:] = handlers
     root.setLevel(level)
+
+
+@pytest.fixture
+def key_files(tmp_path):
+    """A model signing key pair on disk: private key (0600) and trusted keys file."""
+    from protego_cps.model_signing import generate_key_pair
+
+    private_pem, public_pem, key_id = generate_key_pair()
+    directory = tmp_path / "keys"
+    directory.mkdir()
+    private = directory / "model_signing_key.pem"
+    private.write_bytes(private_pem)
+    private.chmod(0o600)
+    trusted = directory / "trusted_keys.pem"
+    trusted.write_bytes(public_pem)
+    return SimpleNamespace(private=private, trusted=trusted, key_id=key_id, public_pem=public_pem)
+
+
+@pytest.fixture
+def trainer_keys(key_files, monkeypatch):
+    """Configure the CLI as the trainer: MODEL_SIGNING_KEY_FILE only."""
+    from protego_cps.cli import main
+
+    monkeypatch.setitem(main.MODEL_KEYS, "signing_key_file", str(key_files.private))
+    return key_files
+
+
+@pytest.fixture
+def detector_keys(key_files, monkeypatch):
+    """Configure the CLI as the detection service: MODEL_TRUSTED_KEYS_FILE only."""
+    from protego_cps.cli import main
+
+    monkeypatch.setitem(main.MODEL_KEYS, "trusted_keys_file", str(key_files.trusted))
+    return key_files

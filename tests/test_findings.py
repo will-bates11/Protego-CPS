@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import synthetic
 from protego_cps.detection.alerts import build_alert
@@ -156,7 +157,6 @@ def test_pruned_findings_can_be_stored_again(storage):
 # service
 
 
-KEY = b"k" * 32
 DETECTION = {
     "detector": "isolation_forest",
     "contamination": 0.01,
@@ -176,7 +176,7 @@ def trained_dir(tmp_path_factory):
         records = pd.DataFrame(synthetic.normal_records(layer, 2000, rng))
         records["timestamp"] = T0 - timedelta(hours=1)
         train_layer(
-            layer, records, DETECTION, model_path=model_path(str(directory), layer), signing_key=KEY
+            layer, records, DETECTION, model_path=model_path(str(directory), layer), signer=SIGNER
         )
     return directory
 
@@ -192,7 +192,7 @@ def test_replaying_the_same_records_reports_nothing_new(storage, trained_dir, mo
         storage.insert_records(layer, [record])
     clock = lambda: T0 + timedelta(minutes=20)  # noqa: E731
     [finding] = DetectionService(
-        storage, str(trained_dir), KEY, correlation, clock=clock
+        storage, str(trained_dir), TRUSTED, correlation, clock=clock
     ).run_until_caught_up()
     assert finding["finding_id"] == finding_id(
         "plc-7", finding["window_start"], finding["window_end"], mode
@@ -201,7 +201,7 @@ def test_replaying_the_same_records_reports_nothing_new(storage, trained_dir, mo
     assert finding["correlation_mode"] == mode and finding["min_layers"] == 2
     # The checkpoint is lost: the service resumes after the stored finding.
     storage.checkpoints.clear()
-    resumed = DetectionService(storage, str(trained_dir), KEY, correlation, clock=clock)
+    resumed = DetectionService(storage, str(trained_dir), TRUSTED, correlation, clock=clock)
     assert resumed.run_until_caught_up() == []
     # A full replay: every record evaluated again from scratch. The finding id
     # alone keeps it from being stored or reported twice.
@@ -211,7 +211,7 @@ def test_replaying_the_same_records_reports_nothing_new(storage, trained_dir, mo
         "detection_progress",
         lambda: {"latest_window_start": None, "max_ids": {}},
     )
-    replay = DetectionService(storage, str(trained_dir), KEY, correlation, clock=clock)
+    replay = DetectionService(storage, str(trained_dir), TRUSTED, correlation, clock=clock)
     assert replay.run_until_caught_up() == []
     assert len(storage.anomalies) == 1
 

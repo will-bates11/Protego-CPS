@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from aiokafka.errors import KafkaConnectionError
+from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps.cli import generate_test_data, health_check, main, validate_setup
 
@@ -258,18 +259,23 @@ def test_invalid_log_level_is_a_configuration_error(monkeypatch, capsys):
 
 
 @pytest.mark.usefixtures("restore_root_logging")
-@pytest.mark.parametrize("command", [["train"], ["detect"], ["demo"]])
-def test_model_commands_require_signing_key(monkeypatch, capsys, command):
-    monkeypatch.setattr(main, "MODEL_SIGNING_KEY", None)
+@pytest.mark.parametrize(
+    "command, setting",
+    [
+        (["train"], "MODEL_SIGNING_KEY_FILE"),
+        (["models", "resign"], "MODEL_SIGNING_KEY_FILE"),
+        (["detect"], "MODEL_TRUSTED_KEYS_FILE"),
+    ],
+)
+def test_model_commands_require_their_keys(capsys, command, setting):
     assert main.main(command) == 2
-    assert "MODEL_SIGNING_KEY" in capsys.readouterr().err
+    assert setting in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("restore_root_logging")
 def test_evaluate_prints_report_without_signing_key(monkeypatch, capsys):
     import json
 
-    monkeypatch.setattr(main, "MODEL_SIGNING_KEY", None)
     assert main.main(["evaluate", "--windows", "20"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert set(report["layers"]) == {"sensor", "network", "application"}
@@ -279,7 +285,7 @@ def test_train_models_writes_signed_models(runtime_dirs, storage):
     model_dir, _ = runtime_dirs
     now = datetime(2026, 1, 2)
     _normal_history(storage, now)
-    bundles = main.train_models(storage, now=now)
+    bundles = main.train_models(storage, SIGNER, now=now)
     assert set(bundles) == {"sensor", "network", "application"}
     for layer in bundles:
         assert (model_dir / f"{layer}_model.pkl").exists()
@@ -291,7 +297,7 @@ def test_train_models_uses_only_the_training_window(runtime_dirs, storage, monke
     now = datetime(2026, 1, 2)
     monkeypatch.setitem(main.SERVICE, "train_window_hours", 1.0)
     _normal_history(storage, now, rows=200)
-    bundles = main.train_models(storage, now=now)
+    bundles = main.train_models(storage, SIGNER, now=now)
     # Records are one minute apart, so a one-hour window holds 60 of them.
     assert bundles["sensor"]["train_rows"] == 60
 
@@ -303,12 +309,13 @@ def test_train_refuses_when_a_layer_lacks_data(runtime_dirs, storage):
     storage.clear()
     _normal_history(storage, now, rows=10)
     with pytest.raises(main.TrainingDataError, match="need 50"):
-        main.train_models(storage, now=now)
+        main.train_models(storage, SIGNER, now=now)
     # Nothing is written when any layer is short.
     assert not model_dir.exists() or not list(model_dir.iterdir())
 
 
 @pytest.mark.usefixtures("restore_root_logging")
+@pytest.mark.usefixtures("trainer_keys")
 def test_train_command_exit_codes(runtime_dirs, storage):
     assert main.main(["train"]) == 1
     _normal_history(storage, datetime.now(UTC).replace(tzinfo=None))
@@ -369,13 +376,13 @@ def test_run_detect_exit_codes(storage, monkeypatch):
         raise ExceptionGroup("tasks failed", [RuntimeError("boom")])
 
     monkeypatch.setattr(main, "detect_forever", fail)
-    assert asyncio.run(main._run_detect(ingest=False)) == 1
+    assert asyncio.run(main._run_detect(False, TRUSTED)) == 1
 
     async def cancelled(*_args, **_kwargs):
         raise asyncio.CancelledError
 
     monkeypatch.setattr(main, "detect_forever", cancelled)
-    assert asyncio.run(main._run_detect(ingest=False)) == 0
+    assert asyncio.run(main._run_detect(False, TRUSTED)) == 0
 
 
 # ingest
@@ -402,7 +409,6 @@ def test_ingest_parses_layers():
     ],
 )
 def test_ingest_runs_selected_layers_without_signing_key(monkeypatch, argv, expected):
-    monkeypatch.setattr(main, "MODEL_SIGNING_KEY", None)
     monkeypatch.setitem(main.STATUS, "port", 0)
     seen = []
 
@@ -541,14 +547,14 @@ def recording_storage(storage, monkeypatch):
     return recording
 
 
-@pytest.mark.usefixtures("restore_root_logging")
+@pytest.mark.usefixtures("restore_root_logging", "trainer_keys")
 def test_train_applies_migrations_when_enabled(runtime_dirs, recording_storage, monkeypatch):
     monkeypatch.setitem(main.DATABASE, "auto_migrate", True)
     main.main(["train"])
     assert recording_storage.migrations == 1
 
 
-@pytest.mark.usefixtures("restore_root_logging")
+@pytest.mark.usefixtures("restore_root_logging", "trainer_keys")
 def test_train_skips_migrations_when_disabled(runtime_dirs, recording_storage, monkeypatch):
     monkeypatch.setitem(main.DATABASE, "auto_migrate", False)
     main.main(["train"])
@@ -641,7 +647,7 @@ def test_generator_sends_every_layer_per_source(monkeypatch):
     )
 
 
-@pytest.mark.usefixtures("restore_root_logging")
+@pytest.mark.usefixtures("restore_root_logging", "detector_keys")
 def test_detect_runs_without_signal_handler_support(storage, monkeypatch):
     # Windows event loops raise NotImplementedError for add_signal_handler.
     def unsupported(self, *args):
@@ -659,7 +665,7 @@ def test_detect_runs_without_signal_handler_support(storage, monkeypatch):
     assert main.main(["detect", "--no-ingest"]) == 0
 
 
-@pytest.mark.usefixtures("restore_root_logging")
+@pytest.mark.usefixtures("restore_root_logging", "detector_keys")
 def test_detect_handles_keyboard_interrupt(storage, monkeypatch):
     monkeypatch.setitem(main.STATUS, "port", 0)
 

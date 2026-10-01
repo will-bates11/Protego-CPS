@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import metrics, synthetic
 from protego_cps.detection.anomaly_detection import model_path, train_layer
@@ -13,7 +14,6 @@ from protego_cps.detection.service import DetectionService
 from protego_cps.layers import LAYERS
 from protego_cps.storage.mock_database import MockStorage
 
-KEY = b"k" * 32
 DETECTION = {
     "detector": "isolation_forest",
     "contamination": 0.01,
@@ -34,7 +34,7 @@ def trained_dir(tmp_path_factory):
         records = pd.DataFrame(synthetic.normal_records(layer, 2000, rng))
         records["timestamp"] = T0 - timedelta(hours=1)
         train_layer(
-            layer, records, DETECTION, model_path=model_path(str(directory), layer), signing_key=KEY
+            layer, records, DETECTION, model_path=model_path(str(directory), layer), signer=SIGNER
         )
     return directory
 
@@ -72,7 +72,7 @@ def _run(trained_dir, max_records, attack_at=None, backlog_max_seconds=600.0):
     service = DetectionService(
         store,
         str(trained_dir),
-        KEY,
+        TRUSTED,
         CORRELATION,
         clock=lambda: T0 + timedelta(hours=2),
         max_records=max_records,
@@ -107,7 +107,7 @@ def test_backlog_metrics(trained_dir):
     service = DetectionService(
         store,
         str(trained_dir),
-        KEY,
+        TRUSTED,
         CORRELATION,
         clock=lambda: T0 + timedelta(hours=2),
         max_records=50,
@@ -126,7 +126,7 @@ def test_a_layer_that_catches_up_stops_holding_windows_back(trained_dir):
     service = DetectionService(
         store,
         str(trained_dir),
-        KEY,
+        TRUSTED,
         CORRELATION,
         clock=lambda: T0 + timedelta(hours=2),
         max_records=10,
@@ -151,7 +151,7 @@ def test_a_lasting_backlog_falls_back_to_the_clock(trained_dir, caplog):
     service = DetectionService(
         store,
         str(trained_dir),
-        KEY,
+        TRUSTED,
         CORRELATION,
         clock=lambda: T0 + timedelta(hours=2),
         max_records=50,

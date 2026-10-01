@@ -56,7 +56,7 @@ class ServiceStatus:
         if self.detect:
             checks["detection_loop"] = self.live()
             for layer in LAYERS:
-                checks[f"model_{layer}"] = metrics.MODEL_LOADED.value(layer=layer) == 1
+                checks[f"model_{layer}"] = 1 in metrics.MODEL_LOADED.matching(layer=layer)
         if self.ingest:
             for layer in self.layers:
                 checks[f"consumer_{layer}"] = metrics.CONSUMER_UP.value(layer=layer) == 1

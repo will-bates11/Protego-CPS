@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import synthetic
 from protego_cps.detection import service as service_module
@@ -15,7 +16,6 @@ from protego_cps.feature_config import DEFAULTS, LayerFeatures
 from protego_cps.layers import FIELDS, LAYERS
 from protego_cps.storage.mock_database import MockStorage
 
-KEY = b"k" * 32
 DETECTION = {
     "detector": "isolation_forest",
     "contamination": 0.01,
@@ -48,7 +48,7 @@ def trained_dir(tmp_path_factory):
             records,
             DETECTION,
             model_path=model_path(str(directory), layer),
-            signing_key=KEY,
+            signer=SIGNER,
             features=FEATURES[layer],
         )
     return directory
@@ -94,7 +94,7 @@ def _service(storage, directory, clock):
     return DetectionService(
         storage,
         str(directory),
-        KEY,
+        TRUSTED,
         CORRELATION,
         clock=lambda: clock[0],
         max_records=25,
@@ -150,7 +150,9 @@ def test_restart_mid_drift_computes_the_same_history(trained_dir, caplog):
 def test_without_history_features_nothing_is_restored(trained_dir, caplog):
     store = MockStorage()
     clock = [T0 + timedelta(minutes=12)]
-    service = DetectionService(store, str(trained_dir), KEY, CORRELATION, clock=lambda: clock[0])
+    service = DetectionService(
+        store, str(trained_dir), TRUSTED, CORRELATION, clock=lambda: clock[0]
+    )
     store.insert_records("sensor", _readings(0, 30))
     # The models were trained with history features, so the default definition
     # does not match them; the point here is only that nothing is fetched.

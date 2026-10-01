@@ -70,6 +70,20 @@ class Gauge(_Metric):
         with _lock:
             self._values[key] = value
 
+    def _matches(self, key, match):
+        return all(key[self.labels.index(name)] == str(v) for name, v in match.items())
+
+    def matching(self, **match):
+        """:return: Values of the series whose labels include `match`."""
+        with _lock:
+            return [value for key, value in self._values.items() if self._matches(key, match)]
+
+    def clear(self, **match):
+        """Remove the series whose labels include `match`, for example an old key_id."""
+        with _lock:
+            for key in [key for key in self._values if self._matches(key, match)]:
+                del self._values[key]
+
 
 def _register(metric):
     with _lock:
@@ -125,11 +139,15 @@ CONSUMER_UP = gauge(
 )
 
 # Detection
-MODEL_LOADED = gauge("protego_model_loaded", "1 when a verified model is in use.", ["layer"])
+MODEL_LOADED = gauge(
+    "protego_model_loaded",
+    "1 when a verified model is in use, labelled with the id of the key that signed it.",
+    ["layer", "key_id"],
+)
 CLASS_MODEL_LOADED = gauge(
     "protego_class_model_loaded",
     "1 when a verified model for a device class is in use.",
-    ["layer", "device_class"],
+    ["layer", "device_class", "key_id"],
 )
 MODEL_TRAINED = gauge(
     "protego_model_trained_timestamp_seconds",
@@ -137,7 +155,9 @@ MODEL_TRAINED = gauge(
     ["layer"],
 )
 MODEL_REJECTED = counter(
-    "protego_model_rejected_total", "Model files that failed verification or checks.", ["layer"]
+    "protego_model_rejected_total",
+    "Model files that failed verification or checks, or whose key was revoked.",
+    ["layer", "reason"],
 )
 RECORDS_SCORED = counter("protego_records_scored_total", "Records scored.", ["layer"])
 RECORD_ANOMALIES = counter(

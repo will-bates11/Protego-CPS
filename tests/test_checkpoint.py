@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import synthetic
 from protego_cps.detection.anomaly_detection import model_path, train_layer
@@ -13,7 +14,6 @@ from protego_cps.detection.service import CHECKPOINT_SCOPE, DetectionService
 from protego_cps.layers import LAYERS
 from protego_cps.storage.mock_database import MockStorage
 
-KEY = b"k" * 32
 DETECTION = {
     "detector": "isolation_forest",
     "contamination": 0.01,
@@ -43,13 +43,13 @@ def trained_dir(tmp_path_factory):
         records = pd.DataFrame(synthetic.normal_records(layer, 2000, rng))
         records["timestamp"] = T0 - timedelta(hours=1)
         train_layer(
-            layer, records, DETECTION, model_path=model_path(str(directory), layer), signing_key=KEY
+            layer, records, DETECTION, model_path=model_path(str(directory), layer), signer=SIGNER
         )
     return directory
 
 
 def _service(storage, directory, clock, correlation=TUMBLING):
-    return DetectionService(storage, str(directory), KEY, correlation, clock=clock)
+    return DetectionService(storage, str(directory), TRUSTED, correlation, clock=clock)
 
 
 def _insert(storage, layer, when, scenario=None, seed=1):
@@ -198,7 +198,7 @@ def test_watermarks_never_go_below_training_records(storage, trained_dir, tmp_pa
         frame.insert(0, "id", int(records["id"].iloc[3]) if layer == "sensor" else 0)
         frame["timestamp"] = T0
         train_layer(
-            layer, frame, DETECTION, model_path=model_path(str(directory), layer), signing_key=KEY
+            layer, frame, DETECTION, model_path=model_path(str(directory), layer), signer=SIGNER
         )
     service = _service(storage, directory, Clock(T0 + timedelta(minutes=20)))
     service.run_cycle()

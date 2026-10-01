@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import metrics, synthetic
 from protego_cps.cli import main
@@ -32,7 +33,6 @@ from protego_cps.device_classes import (
 )
 from protego_cps.layers import LAYERS
 
-KEY = b"k" * 32
 DETECTION = {
     "detector": "isolation_forest",
     "contamination": 0.01,
@@ -174,15 +174,15 @@ def test_bundle_device_class_is_checked_on_load(tmp_path):
         _records("sensor", 200),
         DETECTION,
         model_path=path,
-        signing_key=KEY,
+        signer=SIGNER,
         device_class="pump",
     )
     assert bundle["device_class"] == "pump"
-    assert load_layer_model("sensor", path, signing_key=KEY, device_class="pump")
+    assert load_layer_model("sensor", path, trusted_keys=TRUSTED, device_class="pump")
     with pytest.raises(ModelMismatchError, match="device class 'pump', not None"):
-        load_layer_model("sensor", path, signing_key=KEY)
+        load_layer_model("sensor", path, trusted_keys=TRUSTED)
     with pytest.raises(ModelMismatchError, match="not 'boiler'"):
-        load_layer_model("sensor", path, signing_key=KEY, device_class="boiler")
+        load_layer_model("sensor", path, trusted_keys=TRUSTED, device_class="boiler")
 
 
 # training
@@ -210,7 +210,7 @@ def test_train_models_trains_shared_and_class_models(storage, model_dir, monkeyp
     now = datetime(2026, 1, 2)
     _history(storage, now, {"pump-1": "pump", "boiler-1": "boiler"})
     with caplog.at_level(logging.INFO):
-        bundles = main.train_models(storage, now=now)
+        bundles = main.train_models(storage, SIGNER, now=now)
     for layer in LAYERS:
         assert bundles[layer]["train_rows"] == 400
         assert bundles[layer]["device_class"] is None
@@ -218,7 +218,7 @@ def test_train_models_trains_shared_and_class_models(storage, model_dir, monkeyp
             bundle = load_layer_model(
                 layer,
                 model_path(str(model_dir), layer, device_class),
-                signing_key=main.MODEL_SIGNING_KEY,
+                trusted_keys=TRUSTED,
                 device_class=device_class,
             )
             assert bundle["train_rows"] == 200
@@ -231,7 +231,7 @@ def test_class_with_too_few_records_falls_back_and_loses_its_old_model(
     monkeypatch.setattr(main, "DEVICE_CLASSES", CLASSES)
     now = datetime(2026, 1, 2)
     _history(storage, now, {"pump-1": "pump", "boiler-1": "boiler"})
-    main.train_models(storage, now=now)
+    main.train_models(storage, SIGNER, now=now)
     old_boiler = model_path(str(model_dir), "sensor", "boiler")
     assert os.path.exists(old_boiler)
     # A retired class's model is removed too.
@@ -243,7 +243,7 @@ def test_class_with_too_few_records_falls_back_and_loses_its_old_model(
     _history(storage, now, {"pump-1": "pump"})
     _history(storage, now, {"boiler-1": "boiler"}, rows=10)
     with caplog.at_level(logging.INFO):
-        main.train_models(storage, now=now)
+        main.train_models(storage, SIGNER, now=now)
     assert os.path.exists(model_path(str(model_dir), "sensor", "pump"))
     assert not os.path.exists(old_boiler)
     assert not os.path.exists(stale)
@@ -254,7 +254,7 @@ def test_class_with_too_few_records_falls_back_and_loses_its_old_model(
 def test_without_device_classes_only_shared_models_are_trained(storage, model_dir):
     now = datetime(2026, 1, 2)
     _history(storage, now, {"pump-1": "pump", "boiler-1": "boiler"})
-    main.train_models(storage, now=now)
+    main.train_models(storage, SIGNER, now=now)
     assert class_model_files(str(model_dir)) == {}
 
 
@@ -273,7 +273,7 @@ class Clock:
 
 def _service(storage, model_dir, classes, clock):
     return DetectionService(
-        storage, str(model_dir), KEY, CORRELATION, clock=clock, device_classes=classes
+        storage, str(model_dir), TRUSTED, CORRELATION, clock=clock, device_classes=classes
     )
 
 
@@ -293,9 +293,8 @@ def trained_dir(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(main, "MODEL_DIR", str(directory))
         patch.setattr(main, "DEVICE_CLASSES", CLASSES)
-        patch.setattr(main, "MODEL_SIGNING_KEY", KEY)
         patch.setitem(main.SERVICE, "train_max_records", 10_000)
-        main.train_models(store, now=T_TRAIN)
+        main.train_models(store, SIGNER, now=T_TRAIN)
     return directory
 
 
@@ -343,7 +342,7 @@ def test_class_models_detect_what_the_shared_model_misses(storage, model_dir, tr
     assert finding["model_versions"]["sensor"] == pump_trained
     assert alerts.build_alert(finding)["device_class"] == "pump"
     for layer in LAYERS:
-        assert metrics.CLASS_MODEL_LOADED.value(layer=layer, device_class="pump") == 1
+        assert metrics.CLASS_MODEL_LOADED.matching(layer=layer, device_class="pump") == [1]
 
 
 def test_unclassified_sources_use_the_shared_model(storage, model_dir, trained_dir):
@@ -368,7 +367,7 @@ def test_removed_class_model_falls_back_to_shared(storage, model_dir, trained_di
     with caplog.at_level(logging.INFO):
         assert service.load_models()
     assert ("sensor", "boiler") not in service.class_bundles
-    assert metrics.CLASS_MODEL_LOADED.value(layer="sensor", device_class="boiler") == 0
+    assert metrics.CLASS_MODEL_LOADED.matching(layer="sensor", device_class="boiler") == []
     assert "its sources use the shared model" in caplog.text
 
 
@@ -381,7 +380,7 @@ def test_rejected_class_model_is_not_used(storage, model_dir, trained_dir):
     assert service.load_models()  # the shared models are enough
     assert ("network", "pump") not in service.class_bundles
     assert ("sensor", "pump") in service.class_bundles
-    assert metrics.MODEL_REJECTED.value(layer="network") == 1
+    assert metrics.MODEL_REJECTED.value(layer="network", reason="model_hash") == 1
 
 
 def test_class_model_watermark_skips_its_training_records(storage, model_dir, trained_dir):
@@ -439,7 +438,6 @@ def test_device_class_evaluation_shows_the_shared_model_failing():
 
 @pytest.mark.usefixtures("restore_root_logging")
 def test_evaluate_command_compares_device_classes(monkeypatch, capsys):
-    monkeypatch.setattr(main, "MODEL_SIGNING_KEY", None)
     assert main.main(["evaluate", "--device-classes", "--windows", "20"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert {"shared", "per_class", "parameters"} <= set(report)

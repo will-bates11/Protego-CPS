@@ -1,12 +1,50 @@
 # Local and single-host deployment stack.
 #
-# Secrets and settings come from .env (copy .env.example). DB_PASSWORD and
-# MODEL_SIGNING_KEY are required; compose refuses to start without them.
+# Secrets and settings come from .env (copy .env.example). DB_PASSWORD is
+# required; compose refuses to start without it.
+#
+# Models are signed with an Ed25519 key pair that the keygen service creates on
+# first start. Only the trainer mounts the private key (volume signing_key); the
+# detection service mounts the public keys only (volume trusted_keys), so it
+# cannot create models that it would accept.
 #
 # Backend ports are published on 127.0.0.1 only, for local tools. Kafka runs
 # without TLS or authentication inside the compose network; see DEPLOYMENT.md
 # before exposing this stack beyond a single trusted host.
 name: protego-cps
+
+# Settings shared by the detection service and the trainer.
+x-app-environment: &app-environment
+  DB_MOCK: "false"
+  DB_HOST: postgres
+  DB_PORT: 5432
+  DB_USER: ${DB_USER:-cps_user}
+  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+  DB_NAME: ${DB_NAME:-cps_data}
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  KAFKA_TOPIC_SENSOR: ${KAFKA_TOPIC_SENSOR:-sensor_data}
+  KAFKA_TOPIC_NETWORK: ${KAFKA_TOPIC_NETWORK:-network_data}
+  KAFKA_TOPIC_APP: ${KAFKA_TOPIC_APP:-app_data}
+  KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-protego-cps}
+  DETECTOR: ${DETECTOR:-isolation_forest}
+  DETECTOR_CONTAMINATION: ${DETECTOR_CONTAMINATION:-0.01}
+  DETECT_INTERVAL_SECONDS: ${DETECT_INTERVAL_SECONDS:-30}
+  DETECT_BACKLOG_MAX_SECONDS: ${DETECT_BACKLOG_MAX_SECONDS:-600}
+  CORRELATION_WINDOW_SECONDS: ${CORRELATION_WINDOW_SECONDS:-60}
+  CORRELATION_MIN_LAYERS: ${CORRELATION_MIN_LAYERS:-2}
+  CORRELATION_MODE: ${CORRELATION_MODE:-tumbling}
+  TRAIN_WINDOW_HOURS: ${TRAIN_WINDOW_HOURS:-24}
+  TRAIN_MIN_RECORDS: ${TRAIN_MIN_RECORDS:-50}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  # Logs go to stderr; read them with docker compose logs.
+  LOG_FILE: ""
+  ALERT_TOPIC: ${ALERT_TOPIC:-cps_alerts}
+  ALERT_MIN_SEVERITY: ${ALERT_MIN_SEVERITY:-medium}
+  ALERT_MAX_AGE_HOURS: ${ALERT_MAX_AGE_HOURS:-24}
+  RETENTION_DAYS: ${RETENTION_DAYS:-0}
+  # Status endpoints stay inside the container unless published.
+  STATUS_BIND: 127.0.0.1
+  STATUS_PORT: 8000
 
 services:
   kafka:
@@ -59,6 +97,32 @@ services:
       retries: 12
     restart: unless-stopped
 
+  # Creates the model signing key pair if it does not exist yet, then exits:
+  # the private key in signing_key, its public key appended to the trusted keys
+  # in trusted_keys. For a new key during rotation (see DEPLOYMENT.md):
+  #   docker compose run --rm keygen --name <new name>
+  keygen:
+    build: .
+    entrypoint:
+      - protego-cps
+      - keygen
+      - --out
+      - /app/keys/signing
+      - --trust
+      - /app/keys/trusted/trusted_keys.pem
+      - --if-missing
+    command: []
+    environment:
+      # keygen does not use the database.
+      DB_MOCK: "true"
+      LOG_FILE: ""
+    volumes:
+      - signing_key:/app/keys/signing
+      - trusted_keys:/app/keys/trusted
+    healthcheck:
+      disable: true
+    restart: "no"
+
   # Continuous ingestion and detection. Models are read-only here; only the
   # trainer can write them. Until a model exists the service ingests and waits.
   protego-cps:
@@ -69,40 +133,15 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
-    environment: &app-environment
-      DB_MOCK: "false"
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_USER: ${DB_USER:-cps_user}
-      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
-      DB_NAME: ${DB_NAME:-cps_data}
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      KAFKA_TOPIC_SENSOR: ${KAFKA_TOPIC_SENSOR:-sensor_data}
-      KAFKA_TOPIC_NETWORK: ${KAFKA_TOPIC_NETWORK:-network_data}
-      KAFKA_TOPIC_APP: ${KAFKA_TOPIC_APP:-app_data}
-      KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-protego-cps}
-      MODEL_SIGNING_KEY: ${MODEL_SIGNING_KEY:?Set MODEL_SIGNING_KEY in .env}
-      DETECTOR: ${DETECTOR:-isolation_forest}
-      DETECTOR_CONTAMINATION: ${DETECTOR_CONTAMINATION:-0.01}
-      DETECT_INTERVAL_SECONDS: ${DETECT_INTERVAL_SECONDS:-30}
-      DETECT_BACKLOG_MAX_SECONDS: ${DETECT_BACKLOG_MAX_SECONDS:-600}
-      CORRELATION_WINDOW_SECONDS: ${CORRELATION_WINDOW_SECONDS:-60}
-      CORRELATION_MIN_LAYERS: ${CORRELATION_MIN_LAYERS:-2}
-      CORRELATION_MODE: ${CORRELATION_MODE:-tumbling}
-      TRAIN_WINDOW_HOURS: ${TRAIN_WINDOW_HOURS:-24}
-      TRAIN_MIN_RECORDS: ${TRAIN_MIN_RECORDS:-50}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      # Logs go to stderr; read them with docker compose logs.
-      LOG_FILE: ""
-      ALERT_TOPIC: ${ALERT_TOPIC:-cps_alerts}
-      ALERT_MIN_SEVERITY: ${ALERT_MIN_SEVERITY:-medium}
-      ALERT_MAX_AGE_HOURS: ${ALERT_MAX_AGE_HOURS:-24}
-      RETENTION_DAYS: ${RETENTION_DAYS:-0}
-      # Status endpoints stay inside the container unless published.
-      STATUS_BIND: 127.0.0.1
-      STATUS_PORT: 8000
+      keygen:
+        condition: service_completed_successfully
+    environment:
+      <<: *app-environment
+      # Public keys only; the service refuses to start with a private key setting.
+      MODEL_TRUSTED_KEYS_FILE: /app/keys/trusted/trusted_keys.pem
     volumes:
       - models:/app/models:ro
+      - trusted_keys:/app/keys/trusted:ro
     # Ready means: detection loop running, all models loaded, consumers up.
     # Until the trainer has run this reports unhealthy, which is expected.
     healthcheck:
@@ -126,9 +165,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    environment: *app-environment
+      keygen:
+        condition: service_completed_successfully
+    environment:
+      <<: *app-environment
+      MODEL_SIGNING_KEY_FILE: /app/keys/signing/${MODEL_SIGNING_KEY_NAME:-model_signing_key}.pem
     volumes:
       - models:/app/models
+      - signing_key:/app/keys/signing:ro
     # One-shot job; the image's service health check does not apply.
     healthcheck:
       disable: true
@@ -171,3 +215,7 @@ services:
 volumes:
   postgres18_data:
   models:
+  # The trainer's private key; mounted by keygen and the trainer only.
+  signing_key:
+  # The public keys models must be signed with; read-only in the detection service.
+  trusted_keys:

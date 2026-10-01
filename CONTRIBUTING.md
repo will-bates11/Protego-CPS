@@ -41,6 +41,7 @@ The schema is created and changed only by the SQL files in `src/protego_cps/stor
 - Each migration runs in its own transaction under an advisory lock, so do not use statements that cannot run in a transaction (for example `CREATE INDEX CONCURRENTLY`). A failing migration is rolled back completely.
 - Keep migrations backwards compatible with existing rows (defaults for new columns) and make them idempotent where PostgreSQL allows (`IF NOT EXISTS`).
 - Add or extend an integration test in `tests/test_postgres_storage.py`.
+- A migration that adds a table, or a storage method that uses a table in a new way, must also update the grants in `sql/roles.sql` and the expected privileges in `tests/test_database_roles.py`.
 
 ## Code
 
