@@ -320,7 +320,12 @@ def _alerts(env):
     severity = _get(env, "ALERT_MIN_SEVERITY", "medium").lower()
     if severity not in _SEVERITIES:
         raise ConfigError(f"ALERT_MIN_SEVERITY must be one of {', '.join(_SEVERITIES)}")
-    return {"topic": topic or None, "min_severity": severity}
+    return {
+        "topic": topic or None,
+        "min_severity": severity,
+        # Pending alerts older than this are dropped instead of sent late; 0 never drops.
+        "max_age_hours": _float(env, "ALERT_MAX_AGE_HOURS", 24.0, 0.0, 24.0 * 366),
+    }
 
 
 def _device_classes(env):

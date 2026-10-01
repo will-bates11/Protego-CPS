@@ -148,7 +148,7 @@ def pg(pg_storage):
     def truncate(cur):
         cur.execute(
             "TRUNCATE cps_data.sensor_data, cps_data.network_data, "
-            "cps_data.application_data, cps_data.anomalies, "
+            "cps_data.application_data, cps_data.anomalies, cps_data.alert_deliveries, "
             "cps_data.detection_checkpoint RESTART IDENTITY"
         )
 
@@ -526,9 +526,14 @@ def test_finding_identity_migration_assigns_ids_and_merges_duplicates(pg_storage
         # earlier versions: one stored twice (a restart) and one late record
         # stored separately for the same window.
         def downgrade(cur):
+            # Later migrations depend on 0005, so they go too.
+            cur.execute("DROP TABLE cps_data.alert_deliveries")
             cur.execute("DROP INDEX cps_data.idx_anomalies_finding_id")
-            cur.execute("UPDATE cps_data.anomalies SET finding_id = NULL")
-            cur.execute("DELETE FROM cps_data.schema_migrations WHERE version = 5")
+            cur.execute(
+                "UPDATE cps_data.anomalies SET finding_id = NULL, alert_revision = NULL, "
+                "alert_at = NULL"
+            )
+            cur.execute("DELETE FROM cps_data.schema_migrations WHERE version >= 5")
             once = _finding(["sensor", "network"], window="2026-01-01T12:10:00")
             twice = _finding(["application"], window="2026-01-01T12:00:00", p=0.02, ids=(3,))
             late = _finding(["sensor"], window="2026-01-01T12:00:00", p=0.001, ids=(4,))
@@ -542,7 +547,7 @@ def test_finding_identity_migration_assigns_ids_and_merges_duplicates(pg_storage
                 )
 
         store._run(downgrade)
-        assert store.migrate() == ["0005_finding_identity.sql"]
+        assert store.migrate() == ["0005_finding_identity.sql", "0006_alert_outbox.sql"]
 
         def rows(cur):
             cur.execute(
@@ -616,6 +621,92 @@ def test_latest_per_source_matches_mock_storage(pg, before, max_sources):
 @pytest.mark.integration
 def test_latest_per_source_on_an_empty_table(pg):
     assert pg.fetch_latest_per_source("sensor", 3, after_id=0, max_id=10).empty
+
+
+@pytest.mark.integration
+def test_alert_outbox(pg):
+    from protego_cps.findings import merge_findings
+
+    def merge(stored, new):
+        return merge_findings(stored, new, 2, "2026-01-01T12:05:00")
+
+    checkpoint = {"watermarks": {}, "horizon": None, "state": {}}
+    medium = _finding(["sensor", "network"], window="2026-01-01T12:00:00")
+    low = _finding(["sensor"], window="2026-01-01T12:01:00")
+    for finding in (medium, low):
+        finding["alert_revision"] = 1
+        pg.save_cycle([{"layer": "x", "details": finding}], checkpoint, merge=merge)
+    severities = ["medium", "high"]
+    pending = pg.pending_alerts("kafka", severities)
+    assert [f["finding_id"] for f in pending] == [medium["finding_id"]]
+    count, oldest = pg.alert_backlog("kafka", severities)
+    assert count == 1 and oldest is not None
+    pg.mark_alert_delivered("kafka", medium["finding_id"], 1)
+    assert pg.pending_alerts("kafka", severities) == []
+    # Marking never moves a delivery backwards.
+    pg.mark_alert_delivered("kafka", medium["finding_id"], 0)
+    assert pg.pending_alerts("kafka", severities) == []
+
+    # A late layer escalates the low finding: alertable at revision 2.
+    late = _finding(["application"], window="2026-01-01T12:01:00")
+    late["alert_revision"] = 1
+    [outcome] = pg.save_cycle([{"layer": "x", "details": late}], checkpoint, merge=merge)
+    assert outcome.finding["alert_revision"] == 2
+    [pending] = pg.pending_alerts("kafka", severities)
+    assert pending["finding_id"] == low["finding_id"] and pending["revision"] == 2
+
+    # Expiry gives up on it; the syslog exporter still has everything pending.
+    assert pg.expire_alerts("kafka", severities, datetime.now() + timedelta(days=1)) == 1
+    assert pg.pending_alerts("kafka", severities) == []
+    assert len(pg.pending_alerts("syslog", severities)) == 2
+
+    def deliveries(cur):
+        cur.execute("SELECT status FROM cps_data.alert_deliveries ORDER BY status")
+        return [row[0] for row in cur.fetchall()]
+
+    assert pg._run(deliveries) == ["expired", "published"]
+    # Retention deletes findings and, through the foreign key, their deliveries.
+    pg.delete_before(datetime.now() + timedelta(days=1))
+    assert pg._run(deliveries) == []
+
+
+@pytest.mark.integration
+def test_alert_outbox_migration_marks_existing_findings_delivered(pg_storage):
+    database = _database()
+    _reset_schema(database)
+    store = PostgresStorage(database)
+    try:
+        store.migrate()
+        checkpoint = {"watermarks": {}, "horizon": None, "state": {}}
+        finding = _finding(["sensor", "network"])
+        store.save_cycle([{"layer": "sensor,network", "details": finding}], checkpoint)
+
+        # Back to before migration 0006: findings published directly when stored.
+        def downgrade(cur):
+            cur.execute("DROP TABLE cps_data.alert_deliveries")
+            cur.execute(
+                "UPDATE cps_data.anomalies SET alert_revision = NULL, alert_at = NULL, "
+                "anomaly_details = anomaly_details - 'alert_revision'"
+            )
+            cur.execute("DELETE FROM cps_data.schema_migrations WHERE version = 6")
+
+        store._run(downgrade)
+        assert store.migrate() == ["0006_alert_outbox.sql"]
+        # Not sent again after the upgrade.
+        assert store.pending_alerts("kafka", ["low", "medium", "high"]) == []
+
+        def row(cur):
+            cur.execute(
+                "SELECT a.alert_revision, a.alert_at IS NOT NULL, "
+                "a.anomaly_details->>'alert_revision', d.exporter, d.revision, d.status "
+                "FROM cps_data.anomalies a "
+                "JOIN cps_data.alert_deliveries d USING (finding_id)"
+            )
+            return cur.fetchall()
+
+        assert store._run(row) == [(1, True, "1", "kafka", 1, "migrated")]
+    finally:
+        store.close()
 
 
 @pytest.mark.integration

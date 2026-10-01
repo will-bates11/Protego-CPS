@@ -95,6 +95,7 @@ services:
       LOG_FILE: ""
       ALERT_TOPIC: ${ALERT_TOPIC:-cps_alerts}
       ALERT_MIN_SEVERITY: ${ALERT_MIN_SEVERITY:-medium}
+      ALERT_MAX_AGE_HOURS: ${ALERT_MAX_AGE_HOURS:-24}
       RETENTION_DAYS: ${RETENTION_DAYS:-0}
       # Status endpoints stay inside the container unless published.
       STATUS_BIND: 127.0.0.1

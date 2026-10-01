@@ -157,4 +157,24 @@ LAST_CYCLE = gauge(
 
 # Alerts
 ALERTS_PUBLISHED = counter("protego_alerts_published_total", "Alerts published to Kafka.")
-ALERT_ERRORS = counter("protego_alert_errors_total", "Alerts that failed to publish.")
+ALERTS_PENDING = gauge(
+    "protego_alerts_pending", "Alerts stored but not yet delivered.", ["exporter"]
+)
+ALERT_OLDEST_PENDING = gauge(
+    "protego_alert_oldest_pending_seconds",
+    "Age of the oldest alert not yet delivered; 0 when none is pending.",
+    ["exporter"],
+)
+ALERTS_EXPIRED = counter(
+    "protego_alerts_expired_total",
+    "Alerts dropped without delivery because they were older than ALERT_MAX_AGE_HOURS.",
+    ["exporter"],
+)
+ALERTS_FAILED = counter(
+    "protego_alerts_failed_total",
+    "Alerts the destination rejected as invalid; they are not retried.",
+    ["exporter"],
+)
+ALERT_ERRORS = counter(
+    "protego_alert_errors_total", "Failed attempts to deliver an alert; they are retried."
+)

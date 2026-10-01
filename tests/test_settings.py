@@ -309,18 +309,29 @@ def test_database_and_service_overrides():
 def test_status_and_alert_defaults():
     s = load(DB_MOCK="true")
     assert s.status == {"bind": "127.0.0.1", "port": 8000}
-    assert s.alerts == {"topic": None, "min_severity": "medium"}
+    assert s.alerts == {"topic": None, "min_severity": "medium", "max_age_hours": 24.0}
 
 
 def test_status_and_alert_overrides():
-    s = load(DB_MOCK="true", STATUS_PORT="0", ALERT_TOPIC="cps_alerts", ALERT_MIN_SEVERITY="HIGH")
+    s = load(
+        DB_MOCK="true",
+        STATUS_PORT="0",
+        ALERT_TOPIC="cps_alerts",
+        ALERT_MIN_SEVERITY="HIGH",
+        ALERT_MAX_AGE_HOURS="0",
+    )
     assert s.status["port"] == 0
-    assert s.alerts == {"topic": "cps_alerts", "min_severity": "high"}
+    assert s.alerts == {"topic": "cps_alerts", "min_severity": "high", "max_age_hours": 0.0}
 
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("ALERT_TOPIC", "bad topic!"), ("ALERT_MIN_SEVERITY", "critical"), ("STATUS_PORT", "70000")],
+    [
+        ("ALERT_TOPIC", "bad topic!"),
+        ("ALERT_MIN_SEVERITY", "critical"),
+        ("ALERT_MAX_AGE_HOURS", "-1"),
+        ("STATUS_PORT", "70000"),
+    ],
 )
 def test_invalid_status_and_alert_settings(name, value):
     with pytest.raises(ConfigError, match=name):

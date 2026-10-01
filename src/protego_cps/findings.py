@@ -14,6 +14,9 @@ row per id and merges new evidence into it:
 - revision increases, and revised_at is set, only when the merged content
   differs from what was stored. Re-evaluating identical evidence changes
   nothing.
+- alert_revision is the latest revision worth alerting on: the first one, or
+  a later one that raised severity or made the finding correlated. Exporters
+  deliver a finding when their last delivered revision is below it.
 
 The id deliberately leaves out the layers and the model versions: a late
 anomaly in another layer, or a retrained model, revises the incident
@@ -99,6 +102,12 @@ def merge_findings(
     merged["model_versions"] = versions
     merged["revision"] = int(existing.get("revision", 1)) + 1
     merged["revised_at"] = now
+    # The revision to alert on: this one if it raised severity or made the
+    # finding correlated, otherwise the one alerted on before.
+    if escalated(existing, merged):
+        merged["alert_revision"] = merged["revision"]
+    else:
+        merged["alert_revision"] = int(existing.get("alert_revision", existing.get("revision", 1)))
     return merged
 
 

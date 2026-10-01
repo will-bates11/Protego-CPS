@@ -222,12 +222,14 @@ def _service(storage):
 async def detect_forever(storage, ingest=True, service=None, publisher=None):
     """
     Run ingestion (optional) and periodic detection until cancelled or a task fails.
-    :param publisher: Optional started AlertPublisher for findings.
+    :param publisher: Optional started AlertPublisher; it delivers stored findings
+        in its own task, woken after each detection cycle.
     """
     service = service or _service(storage)
     interval = SERVICE["detect_interval_seconds"]
     retention_days = SERVICE["retention_days"]
     last_prune = None
+    alerts_due = asyncio.Event()
 
     async def detection_loop():
         nonlocal last_prune
@@ -235,8 +237,8 @@ async def detect_forever(storage, ingest=True, service=None, publisher=None):
             findings, more = await asyncio.to_thread(service.run_cycle)
             metrics.DETECTION_CYCLES.inc()
             metrics.LAST_CYCLE.set(time.time())
-            if publisher is not None and findings:
-                await publisher.publish(findings)
+            if findings:
+                alerts_due.set()
             if retention_days and (last_prune is None or time.monotonic() - last_prune >= 3600):
                 await asyncio.to_thread(prune, storage, retention_days)
                 last_prune = time.monotonic()
@@ -248,6 +250,8 @@ async def detect_forever(storage, ingest=True, service=None, publisher=None):
             for layer in LAYERS:
                 group.create_task(consume_layer(layer, storage=storage))
         group.create_task(detection_loop())
+        if publisher is not None:
+            group.create_task(publisher.run(storage, alerts_due))
 
 
 async def _serve(name, status, run):
@@ -302,7 +306,9 @@ async def _run_detect(ingest):
         publisher = None
         try:
             if ALERTS["topic"]:
-                publisher = AlertPublisher(ALERTS["topic"], ALERTS["min_severity"])
+                publisher = AlertPublisher(
+                    ALERTS["topic"], ALERTS["min_severity"], max_age_hours=ALERTS["max_age_hours"]
+                )
                 await publisher.start()
             await detect_forever(storage, ingest=ingest, publisher=publisher)
         finally:

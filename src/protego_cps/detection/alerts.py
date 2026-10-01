@@ -1,9 +1,10 @@
 """
 Publish findings as alerts to a Kafka topic (ALERT_TOPIC).
 
-Alerts are published after the finding is stored in cps_data.anomalies, so
-the database is the record of truth. A failed publish is logged and counted
-(protego_alert_errors_total) but does not stop detection.
+Alerts are delivered from the findings stored in cps_data.anomalies (an
+outbox): the database is the record of truth, and a crash or broker outage
+delays alerts instead of losing them. Delivery problems are logged, counted
+and retried; they never stop detection.
 
 Alert format (JSON, UTF-8), keyed by source_id so a source's alerts stay in
 order on one partition, with a "finding_id" header. A finding is published
@@ -30,8 +31,16 @@ New fields may be added within v1; a change to existing fields gets a new
 schema name.
 """
 
+import asyncio
 import logging
+from datetime import UTC, datetime, timedelta
 from typing import Any
+
+from aiokafka.errors import (
+    CorruptRecordException,
+    MessageSizeTooLargeError,
+    RecordTooLargeError,
+)
 
 from protego_cps import metrics
 
@@ -66,10 +75,59 @@ def build_alert(finding: dict[str, Any]) -> dict[str, Any]:
     return alert
 
 
+def severities_at_least(min_severity: str) -> list[str]:
+    """The severities an exporter with this minimum delivers."""
+    return [name for name, rank in _RANK.items() if rank >= _RANK[min_severity]]
+
+
+# Errors caused by the message itself: retrying cannot succeed, so the alert is
+# marked failed instead of blocking those behind it. Everything else (broker
+# down, timeouts, authorization) is retried, since giving up on those would
+# silently drop alerts during an outage or a misconfiguration.
+MESSAGE_ERRORS: tuple[type[BaseException], ...] = (
+    MessageSizeTooLargeError,
+    RecordTooLargeError,
+    CorruptRecordException,
+    TypeError,
+    ValueError,
+)
+# Alerts read from storage per query.
+DELIVERY_BATCH = 100
+# How often the outbox is checked when the detection loop has not signalled.
+POLL_SECONDS = 5.0
+MAX_BACKOFF_SECONDS = 60.0
+
+
+def _utcnow():
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+# Backoff sleep, replaceable in tests without patching asyncio itself.
+_sleep = asyncio.sleep
+
+
 class AlertPublisher:
-    def __init__(self, topic, min_severity, producer_factory=None):
+    """
+    Deliver findings from storage to a Kafka topic, at least once.
+
+    Findings are stored first; this publisher sends every finding whose
+    alertable revision it has not delivered (see protego_cps.findings), oldest
+    first, and records the delivery only after the broker acknowledged it. A
+    crash or outage therefore delays alerts but does not lose them, and an
+    alert acknowledged but not yet recorded may be sent once more with the
+    same finding_id and revision, which consumers deduplicate on.
+    """
+
+    exporter = "kafka"
+
+    def __init__(
+        self, topic, min_severity, producer_factory=None, max_age_hours=24.0, clock=_utcnow
+    ):
         self.topic = topic
         self.min_severity = min_severity
+        self.severities = severities_at_least(min_severity)
+        self.max_age = timedelta(hours=max_age_hours) if max_age_hours else None
+        self.clock = clock
         if producer_factory is None:
             from protego_cps.kafka_client import create_producer
 
@@ -83,30 +141,114 @@ class AlertPublisher:
     async def stop(self):
         await self._producer.stop()
 
-    async def publish(self, findings):
-        """Publish the findings that meet the minimum severity. :return: number sent."""
+    async def _send(self, alert):
+        await self._producer.send_and_wait(
+            self.topic,
+            alert,
+            key=str(alert["source_id"]).encode("utf-8"),
+            headers=[("finding_id", str(alert["finding_id"] or "").encode("ascii"))],
+        )
+
+    async def deliver(self, storage) -> int:
+        """
+        Send every pending alert, oldest first.
+        :return: Number of alerts sent.
+        :raises Exception: The first error that may succeed on retry; that alert and
+            the ones after it stay pending.
+        """
+        if self.max_age is not None:
+            expired = await asyncio.to_thread(
+                storage.expire_alerts, self.exporter, self.severities, self.clock() - self.max_age
+            )
+            if expired:
+                metrics.ALERTS_EXPIRED.inc(expired, exporter=self.exporter)
+                logger.warning(
+                    "Dropped %d alerts older than ALERT_MAX_AGE_HOURS without sending them",
+                    expired,
+                )
         sent = 0
-        for finding in findings:
-            if not should_alert(finding, self.min_severity):
-                continue
-            alert = build_alert(finding)
+        while True:
+            batch = await asyncio.to_thread(
+                storage.pending_alerts, self.exporter, self.severities, DELIVERY_BATCH
+            )
+            for finding in batch:
+                revision = int(finding.get("alert_revision", finding.get("revision", 1)))
+                alert = build_alert(finding)
+                try:
+                    await self._send(alert)
+                except MESSAGE_ERRORS as e:
+                    metrics.ALERTS_FAILED.inc(exporter=self.exporter)
+                    logger.error(
+                        "Kafka rejected the alert for finding %s (%s); it will not be retried",
+                        alert["finding_id"],
+                        e,
+                    )
+                    await asyncio.to_thread(
+                        storage.mark_alert_delivered,
+                        self.exporter,
+                        finding["finding_id"],
+                        revision,
+                        "failed",
+                    )
+                    continue
+                except Exception:
+                    metrics.ALERT_ERRORS.inc()
+                    raise
+                await asyncio.to_thread(
+                    storage.mark_alert_delivered, self.exporter, finding["finding_id"], revision
+                )
+                metrics.ALERTS_PUBLISHED.inc()
+                sent += 1
+            if len(batch) < DELIVERY_BATCH:
+                return sent
+
+    async def _update_backlog(self, storage):
+        count, oldest = await asyncio.to_thread(
+            storage.alert_backlog, self.exporter, self.severities
+        )
+        metrics.ALERTS_PENDING.set(count, exporter=self.exporter)
+        age = (self.clock() - oldest).total_seconds() if oldest is not None else 0.0
+        metrics.ALERT_OLDEST_PENDING.set(max(age, 0.0), exporter=self.exporter)
+
+    async def _measure(self, storage):
+        try:
+            await self._update_backlog(storage)
+        except Exception as e:
+            logger.debug("Could not measure the alert backlog: %s", e)
+
+    async def run(self, storage, wake: asyncio.Event) -> None:
+        """
+        Deliver pending alerts until cancelled.
+
+        Runs after each detection cycle (when `wake` is set) and at least every
+        POLL_SECONDS. Errors are logged and retried with exponential backoff up
+        to MAX_BACKOFF_SECONDS; they never stop detection.
+        """
+        backoff = 1.0
+        while True:
+            # Measured before delivering too: a send to an unreachable broker can
+            # block for the producer's request timeout.
+            await self._measure(storage)
             try:
-                await self._producer.send_and_wait(
-                    self.topic,
-                    alert,
-                    key=str(alert["source_id"]).encode("utf-8"),
-                    headers=[("finding_id", str(alert["finding_id"] or "").encode("ascii"))],
-                )
+                await self.deliver(storage)
+                failed = False
             except Exception as e:
-                metrics.ALERT_ERRORS.inc()
-                logger.error(
-                    "Failed to publish %s alert for %s window %s: %s",
-                    alert["severity"],
-                    alert["source_id"],
-                    alert["window_start"],
+                failed = True
+                logger.warning(
+                    "Alert delivery to %s paused: %s: %s; retrying in %.0fs",
+                    self.topic,
+                    type(e).__name__,
                     e,
+                    backoff,
                 )
+            await self._measure(storage)
+            if failed:
+                await _sleep(backoff)
+                backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
                 continue
-            metrics.ALERTS_PUBLISHED.inc()
-            sent += 1
-        return sent
+            backoff = 1.0
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=POLL_SECONDS)
+            except TimeoutError:
+                pass
+            wake.clear()

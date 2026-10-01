@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 from datetime import datetime, timedelta
 
@@ -7,7 +6,7 @@ import pandas as pd
 import pytest
 
 from protego_cps import synthetic
-from protego_cps.detection.alerts import AlertPublisher, build_alert
+from protego_cps.detection.alerts import build_alert
 from protego_cps.detection.anomaly_detection import model_path, train_layer
 from protego_cps.detection.service import DetectionService
 from protego_cps.findings import (
@@ -220,28 +219,8 @@ def test_replaying_the_same_records_reports_nothing_new(storage, trained_dir, mo
 # alerts
 
 
-class Producer:
-    def __init__(self):
-        self.messages = []
-
-    async def start(self):
-        pass
-
-    async def stop(self):
-        pass
-
-    async def send_and_wait(self, topic, value, key=None, headers=None):
-        self.messages.append((value, key, headers))
-
-
 def test_alerts_carry_finding_id_and_revision():
     finding = {**_finding({"sensor": _stats(), "network": _stats()}), "finding_id": "abc"}
     finding["revision"] = 2
     alert = build_alert(finding)
     assert alert["finding_id"] == "abc" and alert["revision"] == 2
-    producer = Producer()
-    publisher = AlertPublisher("alerts", "low", producer_factory=lambda: producer)
-    asyncio.run(publisher.publish([finding]))
-    [(value, key, headers)] = producer.messages
-    assert key == b"plc-7"
-    assert headers == [("finding_id", b"abc")]
