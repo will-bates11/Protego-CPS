@@ -22,6 +22,7 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 - `/healthz`, `/readyz` and Prometheus `/metrics` endpoints; `protego-cps-health --service` as the container health check.
 - Kafka TLS, SASL (PLAIN and SCRAM) and a compose override with TLS and SCRAM authentication.
 - Synthetic labelled attack scenarios, `protego-cps demo` and `protego-cps evaluate`.
+- `protego-cps evaluate --dataset hai|batadal|swat|wadi`: evaluation on public CPS datasets, with per-reading and per-attack metrics (attacks detected, time to detection, false alarms per day, and a chance baseline). HAI is downloaded with pinned checksums; results for HAI 21.03 and 22.04 are in DEPLOYMENT.md. Feature definitions allow up to 128 fields per layer (was 32), since real plants report dozens of tags (#43).
 - Test suite (unit tests on Python 3.11 to 3.14 and PostgreSQL integration tests), ruff, mypy, pip-audit, and a Makefile gate that CI mirrors.
 - Hash-pinned `requirements.txt` for the image, Dependabot configuration.
 - MIT licence, SECURITY.md, CONTRIBUTING.md and this changelog.

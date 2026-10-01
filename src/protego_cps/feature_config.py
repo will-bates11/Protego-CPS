@@ -54,7 +54,8 @@ RESERVED_NAMES = frozenset(
 )
 PER_FIELD_HISTORY = ("delta", "rolling_mean", "rolling_std")
 HISTORY_TYPES = (*PER_FIELD_HISTORY, "interval")
-MAX_FIELDS = 32
+# Real plants report dozens of tags per device; 128 bounds message size and model width.
+MAX_FIELDS = 128
 MAX_HISTORY = 16
 MIN_ROLLING, MAX_ROLLING = 2, 1000
 MAX_FILE_BYTES = 256 * 1024

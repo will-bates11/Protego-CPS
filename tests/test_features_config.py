@@ -116,7 +116,7 @@ def test_listing_the_built_in_fields_keeps_the_built_in_features():
         ('{"plc": {}}', "unknown layers: plc"),
         ('{"sensor": []}', "must be an object"),
         ('{"sensor": {"field": ["x"]}}', "unknown keys: field"),
-        ('{"sensor": {"fields": []}}', "list of 1 to 32 names"),
+        ('{"sensor": {"fields": []}}', "list of 1 to 128 names"),
         ('{"sensor": {"fields": ["Temp"]}}', "not a valid field name"),
         ('{"sensor": {"fields": ["1x"]}}', "not a valid field name"),
         ('{"sensor": {"fields": ["timestamp"]}}', "not a valid field name"),

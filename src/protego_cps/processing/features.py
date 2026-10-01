@@ -222,10 +222,14 @@ def calibrate(
     :param pipeline: The final pipeline, already fitted on all records.
     :param features: The layer's feature definition; the built-in one when None.
         History features are computed on all records before the split, so each
-        record keeps the history it has in production.
+        record keeps the history it has in production. History columns already
+        present are kept, as in derive_features, so records sampled from a longer
+        series keep the history they had in it.
     :return: {"fp_rate", "strong_threshold", "holdout_records"}
     """
-    records = add_history(records, layer, features)
+    definition = _definition(layer, features)
+    if not all(name in records.columns for name in definition.history_names()):
+        records = add_history(records, layer, definition)
     n = len(records)
     holdout = int(n * HOLDOUT_SHARE)
     if holdout < MIN_HOLDOUT_RECORDS:

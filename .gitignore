@@ -63,3 +63,6 @@ htmlcov/
 
 # Development TLS material from scripts/gen-dev-certs.sh
 certs/
+
+# Public datasets downloaded or copied for `protego-cps evaluate --dataset`
+/datasets/
