@@ -13,6 +13,9 @@ are replaced by how far each is from what the others imply, before scaling
 
     derive features -> impute -> relation errors -> robust scaling -> detector
 
+With lag features as well, each scaled error is divided by its training
+reach before the detector (see TailScaler).
+
 RobustScaler maps a constant column to zero instead of dividing by zero, and
 the imputer keeps every feature even when a column is entirely empty, so the
 model never sees NaN or infinite values.
@@ -30,7 +33,7 @@ from sklearn.svm import OneClassSVM
 
 from protego_cps.feature_config import BUILTIN_DERIVED, DEFAULTS, LayerFeatures
 from protego_cps.layers import FIELDS, check_layer
-from protego_cps.processing.detectors import MaxDeviation, RelationResiduals
+from protego_cps.processing.detectors import MaxDeviation, RelationResiduals, TailScaler
 
 DERIVED = BUILTIN_DERIVED
 
@@ -89,6 +92,12 @@ def add_history(
             by_source = values[field].groupby(groups)
             if kind == "delta":
                 columns[f"{field}_delta"] = by_source.diff()
+            elif kind == "lag":
+                # Before a source has that many earlier records, assume its
+                # earliest known value: imputing a training median instead
+                # makes every new source's first forecasts wrong.
+                first = by_source.transform("first")
+                columns[f"{field}_lag_{records}"] = by_source.shift(records).fillna(first)
             else:
                 rolling = by_source.rolling(records, min_periods=records)
                 result = rolling.mean() if kind == "rolling_mean" else rolling.std(ddof=0)
@@ -176,9 +185,20 @@ def build_pipeline(
     ]
     if definition.relations == "linear":
         # Before scaling, so the errors are in each field's own units and are
-        # then scaled by their own spread.
-        steps.append(("relations", RelationResiduals(fields=list(range(len(definition.fields))))))
+        # then scaled by their own spread. Lag features are predictors only.
+        names = list(definition.feature_names(layer))
+        steps.append(
+            (
+                "relations",
+                RelationResiduals(
+                    fields=list(range(len(definition.fields))),
+                    context=[names.index(name) for name in definition.lag_names()],
+                ),
+            )
+        )
     steps.append(("scale", RobustScaler()))
+    if definition.relations == "linear" and definition.lag_names():
+        steps.append(("equalise", TailScaler()))
     steps.append(("detector", build_detector(detection)))
     return Pipeline(steps)
 

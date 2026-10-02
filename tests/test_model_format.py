@@ -50,6 +50,7 @@ HISTORY = LayerFeatures(
 )
 
 RELATIONS = replace(HISTORY, relations="linear")
+LAGGED = replace(RELATIONS, history=(("lag", 1), ("lag", 5)))
 
 
 def _records(layer, rng, custom=False, empty_column=False):
@@ -76,6 +77,7 @@ def _all_pipelines():
             custom = _records("sensor", rng, custom=True)
             yield build_pipeline("sensor", detection, HISTORY).fit(custom)
             yield build_pipeline("sensor", detection, RELATIONS).fit(custom)
+            yield build_pipeline("sensor", detection, LAGGED).fit(custom)
 
 
 def _schema(data):

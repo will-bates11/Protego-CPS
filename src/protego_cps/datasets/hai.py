@@ -5,14 +5,20 @@ A boiler, turbine and water treatment testbed joined by a hardware-in-the-loop
 simulator, sampled once a second. Published under CC BY-SA 4.0 by the
 Affiliated Institute of ETRI. Process stages P1 to P4 are taken from the tag
 prefixes. The SHA-256 values below were taken from the published files (for
-22.04, from the repository's Git LFS pointers).
+22.04 and 23.05, from the repository's Git LFS pointers).
+
+Versions differ in format: 20.07 separates columns with ";", and 23.05 keeps
+each test file's labels in a separate file (label-test1.csv for
+hai-test1.csv), whose rows must match the test file's timestamps (see
+_labels_match).
 """
 
 import os
+from typing import NamedTuple
 
 import pandas as pd
 
-from protego_cps.datasets import Dataset
+from protego_cps.datasets import Dataset, DatasetError
 from protego_cps.datasets.common import (
     check_same_tags,
     download,
@@ -26,9 +32,61 @@ DEFAULT_VERSION = "21.03"
 RAW = "https://raw.githubusercontent.com/icsdataset/hai/master"
 LFS = "https://media.githubusercontent.com/media/icsdataset/hai/master"
 
-# version -> (base URL, time column, label column, {file: (sha256, bytes)} for train and test)
+
+# Label files of versions that keep labels apart from the readings: file -> (sha256, bytes).
+LABEL_FILES = {
+    "label-test1.csv": (
+        "eaf69edb9c5834bc393afd7bf658b5e408d34fd7bfc3261f80516765fb818fbc",
+        1242017,
+    ),
+    "label-test2.csv": (
+        "8090c44981176e39b0f01a7126a80248ac0b93355c00f9db4d4e2f2106452b92",
+        4500018,
+    ),
+}
+
+
+class Version(NamedTuple):
+    """Where a version's files are and how they are laid out; files map to (sha256, bytes)."""
+
+    base: str
+    time_column: str
+    label_column: str
+    train: dict[str, tuple[str, int]]
+    test: dict[str, tuple[str, int]]
+    separator: str = ","
+    # Test file -> the file holding its labels, in a column named label_column.
+    labels: dict[str, str] = {}
+
+
 VERSIONS = {
-    "21.03": (
+    "20.07": Version(
+        RAW,
+        "time",
+        "attack",
+        {
+            "train1.csv.gz": (
+                "376e8288a5e3cf69bc5c506f75d6fb9cebb30ff43326c60ed675ccea37700844",
+                35252451,
+            ),
+            "train2.csv.gz": (
+                "30caafaeba9736238fe746a780c0baf3aa71ee7bcf494fb3daf721128ad7fdde",
+                26725939,
+            ),
+        },
+        {
+            "test1.csv.gz": (
+                "68cc18af44efcd756e9eaaa81790855836e8aee3f2ce9c4d9dd95a0ada36c2e4",
+                32813703,
+            ),
+            "test2.csv.gz": (
+                "427841d8240d5fa557fb28ed58da21bb93d0a3c2b30e43b82ab2d816330185e2",
+                16907509,
+            ),
+        },
+        separator=";",
+    ),
+    "21.03": Version(
         RAW,
         "time",
         "attack",
@@ -69,7 +127,7 @@ VERSIONS = {
             ),
         },
     ),
-    "22.04": (
+    "22.04": Version(
         LFS,
         "timestamp",
         "Attack",
@@ -118,16 +176,72 @@ VERSIONS = {
             ),
         },
     ),
+    "23.05": Version(
+        LFS,
+        "timestamp",
+        "label",
+        {
+            "hai-train1.csv": (
+                "53007b0ba604fbf338e7ac2e08cd81d874b5d1388f3aecb213ddcba5bf2bec4a",
+                162418984,
+            ),
+            "hai-train2.csv": (
+                "0e520e82bf78a661ab19ce4967f3c766bd809820f457a9c90c365102d4534c56",
+                169121615,
+            ),
+            "hai-train3.csv": (
+                "bfcec2dc05adea103e7491546b0e28268faaa26d3cc717d10f4595c94b81e85d",
+                72774793,
+            ),
+            "hai-train4.csv": (
+                "56658c83657d42a65db982b864362e0d0ffeb96d1f7b357d5e76e3a5c522d940",
+                114494940,
+            ),
+        },
+        {
+            "hai-test1.csv": (
+                "78c7f1d4de1f2ab9ccc2f8c719f80f831033543adb0c81d0d78f84f40838d4be",
+                31255559,
+            ),
+            "hai-test2.csv": (
+                "b2b8dd295aefd87e39260fe43cb4c73ee86d6264b0ac4b0761e7efb0c2b545c3",
+                132946575,
+            ),
+        },
+        labels={"hai-test1.csv": "label-test1.csv", "hai-test2.csv": "label-test2.csv"},
+    ),
 }
 
 
-def _read(path, time_column, label_column, segment):
-    frame = pd.read_csv(path)
+def _labels_match(labels, times, version):
+    """
+    Whether a label file has one row per reading, at the same times. 23.05's
+    label-test2.csv writes its times to the minute only ("2022-08-17 0:00"),
+    so times that equal the readings' times truncated to the minute match too.
+    """
+    if len(labels) != len(times) or version.label_column not in labels:
+        return False
+    label_times = pd.to_datetime(labels[version.time_column], format="mixed").to_numpy()
+    return bool(
+        (label_times == times.to_numpy()).all()
+        or (label_times == times.dt.floor("min").to_numpy()).all()
+    )
+
+
+def _read(path, version, segment, label_path=None):
+    frame = pd.read_csv(path, sep=version.separator)
     frame.columns = [str(c).strip() for c in frame.columns]
     labels = [c for c in frame.columns if c.lower().startswith("attack")]
-    result = frame.drop(columns=[time_column, *labels])
-    result.insert(0, "timestamp", pd.to_datetime(frame[time_column]))
+    result = frame.drop(columns=[version.time_column, *labels])
+    result.insert(0, "timestamp", pd.to_datetime(frame[version.time_column]))
     result.insert(1, "segment", segment)
+    label_column = version.label_column
+    if label_path is not None:
+        label_frame = pd.read_csv(label_path, sep=version.separator)
+        label_frame.columns = [str(c).strip() for c in label_frame.columns]
+        if not _labels_match(label_frame, result["timestamp"], version):
+            raise DatasetError(f"{label_path} does not match the rows of {path}")
+        frame = label_frame
     result["attack"] = frame[label_column].astype(int) == 1 if label_column in frame else False
     return result
 
@@ -136,29 +250,37 @@ def load(directory: str, version: str | None = None, fetch: bool = False) -> Dat
     version = version or DEFAULT_VERSION
     if version not in VERSIONS:
         raise ValueError(f"HAI version must be one of {', '.join(VERSIONS)}")
-    base, time_column, label_column, train_files, test_files = VERSIONS[version]
+    layout = VERSIONS[version]
     directory = os.path.join(directory, f"hai-{version}")
-    pinned = {**train_files, **test_files}
+    pinned = {
+        **layout.train,
+        **layout.test,
+        **{name: LABEL_FILES[name] for name in layout.labels.values()},
+    }
     if fetch:
         for name, (sha, size) in pinned.items():
-            download(f"{base}/hai-{version}/{name}", os.path.join(directory, name), sha, size)
+            download(
+                f"{layout.base}/hai-{version}/{name}", os.path.join(directory, name), sha, size
+            )
     require_files(
         directory, list(pinned), "Pass --download, or copy the files from the HAI repository."
     )
     files = {name: verify(os.path.join(directory, name), sha) for name, (sha, _) in pinned.items()}
     train = pd.concat(
-        [
-            _read(os.path.join(directory, n), time_column, label_column, i)
-            for i, n in enumerate(train_files)
-        ],
+        [_read(os.path.join(directory, n), layout, i) for i, n in enumerate(layout.train)],
         ignore_index=True,
     )
     # Training must be attack-free; drop any labelled rows.
     train = train[~train["attack"]].drop(columns="attack").reset_index(drop=True)
     test = pd.concat(
         [
-            _read(os.path.join(directory, n), time_column, label_column, i)
-            for i, n in enumerate(test_files)
+            _read(
+                os.path.join(directory, n),
+                layout,
+                i,
+                os.path.join(directory, layout.labels[n]) if n in layout.labels else None,
+            )
+            for i, n in enumerate(layout.test)
         ],
         ignore_index=True,
     )

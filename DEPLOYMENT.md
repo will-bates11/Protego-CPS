@@ -204,7 +204,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `FEATURES_FILE` | JSON file defining each layer's measurement fields and history features; see "Measurement fields and features". Unset: the built-in fields and features. | none |
 | `DEVICE_CLASSES_FILE` | JSON file assigning sources to device classes that get their own models; see "Device classes". Unset: one shared model per layer. | none |
 | `DETECTOR` | `deviation`, `isolation_forest` or `one_class_svm`; see "Detection models" | deviation |
-| `DETECTOR_CONTAMINATION` | Target share of normal records flagged (0.0001-0.5). Deviation: set on held-out training records. Isolation Forest: share of training records treated as anomalous, or `auto` | 0.0003 for deviation, 0.01 otherwise |
+| `DETECTOR_CONTAMINATION` | Target share of normal records flagged (0.000001-0.5; 0.00003 is recommended with relations and lag features). Deviation: set on held-out training records. Isolation Forest: share of training records treated as anomalous, or `auto` | 0.0003 for deviation, 0.01 otherwise |
 | `DETECTOR_N_ESTIMATORS` | Isolation Forest: number of trees | 200 |
 | `DETECTOR_NU` | One-Class SVM: upper bound on the share of training records treated as outliers | 0.01 |
 | `DETECTOR_STRONG_QUANTILE` | Training score quantile at or below which a single record counts as a strong anomaly in correlation | 0.0002 |
@@ -427,7 +427,8 @@ Each layer has one shared model file (`<layer>_model.skops`), plus optional per-
 2. Median imputation of missing values.
 3. With `"relations": "linear"` in the feature definition, each field replaced by how far it is from what the other fields imply (see "Relations between tags").
 4. Robust scaling, fitted on the training data. A constant column scales to zero rather than producing NaN.
-5. The detector (`DETECTOR`).
+5. With relations and `lag` features, each scaled error divided by its training reach (see "With earlier values (dynamics)").
+6. The detector (`DETECTOR`).
 
 Detectors:
 
@@ -437,7 +438,7 @@ Detectors:
 
 Calibration holds out the last 20% of each source's training records in time, not a random 20%: the model is judged on data that comes after what it was fitted on, as production data does, so drift during the training period shows up in the measured false positive rate. The deviation detector is fitted on the first 80% only and its threshold set on the last 20%; the other detectors are fitted on all records and calibrated with a second model fitted on the first 80%. With fewer than 250 training records in total no records are held out, and the model is calibrated on the records it was fitted on. A threshold of 0.0003 rests on the most extreme few held-out records unless training holds tens of thousands of records per source; with less data the share of flagged records is less certain.
 
-Use one feature definition per group of tags that belong together (a process stage, a machine), with `"relations": "linear"` (see "Relations between tags"). On HAI and BATADAL this detected as many or more attacks than per-stage models with history features, with fewer false alarms on HAI and two in 174 days on BATADAL, where there were none. One deviation model over every tag of a plant with history features can fail: on HAI it detected nothing, because one tag that varies more in the held-out period than before sets the threshold for all. Stages with different tags currently need separate feature definitions, that is separate deployments (#53).
+Use one feature definition per group of tags that belong together (a process stage, a machine). Judging each tag by its own range (no `relations`) is the robust choice: it held up on every dataset, including held-out ones whose operating regime departed from training. Relation models (see "Relations between tags") detect far more attacks when training covers the plant's operating regimes, and fail badly when it does not; use them only after checking them on recent normal data from the plant, and watch the share of records flagged. One deviation model over every tag of a plant with history features can fail: on HAI it detected nothing, because one tag that varies more in the held-out period than before sets the threshold for all. Stages with different tags currently need separate feature definitions, that is separate deployments (#53).
 
 The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did. Without history features a record's score depends only on that record; with them, also on its source's earlier records. The signed manifest next to it records the layer, device class (none for shared models), feature definition and names, detector settings, calibration, and the id and time range of the training records. Loading a model for the wrong layer, or one trained with a different feature definition, is refused with a message listing both feature sets and asking to retrain.
 
@@ -459,8 +460,8 @@ By default each layer has its built-in fields (see the message format in the REA
 ```
 
 - `fields`: the numeric fields every message for the layer must carry; messages without them are rejected. Names are lowercase letters, digits and `_`, starting with a letter, up to 63 characters (not `id`, `timestamp`, `source_id` and a few other reserved names), at most 128 per layer. Omit `fields` to keep the built-in fields and their derived values; custom fields have no derived values of their own.
-- `history`, up to 16 entries: `delta` (change since the source's previous record), `rolling_mean` and `rolling_std` over the source's last `records` records (2 to 1000, including the current record), each computed per field, and `interval` (seconds since the source's previous record), once per layer.
-- `relations`: `"linear"` replaces each field by how far it is from what the layer's other fields imply (see "Relations between tags"). Omit it to model the values themselves.
+- `history`, up to 16 entries: `delta` (change since the source's previous record), `lag` (the value `records` records earlier, 1 to 1000; before a source has that many, its earliest known value), `rolling_mean` and `rolling_std` over the source's last `records` records (2 to 1000, including the current record), each computed per field, and `interval` (seconds since the source's previous record), once per layer.
+- `relations`: `"linear"` replaces each field by how far it is from what the layer's other fields imply, and with `lag` features also from earlier values (see "Relations between tags"). Omit it to model the values themselves.
 - Layers not in the file keep their defaults. The file is validated at startup (at most 256 KiB).
 
 History is computed per `source_id` in event-time order. A source's first records, before enough earlier ones exist, get missing values, which are imputed. The detection service keeps the latest records of up to 10,000 sources between cycles to continue their history, and restores them from the database after a restart. A source that drops out of the 10,000 most recently seen starts its history afresh when it returns.
@@ -479,9 +480,33 @@ The deviation detector looks at each feature on its own, so it misses an attack 
 
 A change that the related tags follow, such as a new setpoint, is explained by the other tags and gives a small error; a tag that stops agreeing with the others gives a large one. A tag related to nothing keeps its own deviation as its error, so out-of-range values are still detected. The errors then go through the usual scaling and detector. All predictions come from one regularised inverse covariance matrix (ridge penalty 0.01 on standardised fields), which costs one matrix product per record, and the model stores one weight per pair of fields.
 
-Measured on HAI and BATADAL (see "Evaluation on public datasets", configuration `relations`), per-stage relation models detected as many attacks as per-stage models with history features on HAI 21.03, 47% instead of 33% on HAI 22.04 and six of seven instead of five on BATADAL. False alarms fell on both HAI versions (from 3.9 to 1.7 and from 5.5 to 0.96 episodes a day) and rose from none to two in 174 days on BATADAL. Limitations:
+#### With earlier values (dynamics)
 
-- The relations are linear and fixed at training. Relations that change with the operating mode (a pump switching between two regimes) are learned as an average, and a lasting change in how tags relate, after maintenance or recalibration, needs retraining.
+Adding `lag` history features makes every field's earlier values further predictors: each field is then predicted from the other fields now and from every field's values some records earlier, so an attack that keeps the relations at each instant but changes how the process evolves (a reading replayed from another time, a controller that stops responding) is seen too:
+
+```json
+{"sensor": {"fields": ["p1_fcv01d", "p1_fcv01z", "p1_ft01", "p1_lit01", "p1_pit01"],
+            "history": [{"type": "lag", "records": 1}, {"type": "lag", "records": 5}, {"type": "lag", "records": 30}],
+            "relations": "linear"}}
+```
+
+Lag features are predictors only; they are not judged themselves. Because errors predicted from earlier values have very different tails (a setpoint that steps when an operator changes it, a smooth level that never jumps), each scaled error is divided by its training reach (its 99.99th percentile) before the detector, so one threshold fits all. Set `DETECTOR_CONTAMINATION=0.00003` with these models: the threshold is then about the most extreme held-out record, which on HAI kept false alarms at one or two episodes a day. Lags count records, not time: a source whose data pauses for long resumes with forecasts from before the pause, which can raise a false alarm once.
+
+#### Results and when to use them
+
+Per-stage models on public datasets (see "Evaluation on public datasets"; configurations `per_stage`, `relations` and `dynamics`, the last two chosen on HAI 21.03 and 22.04):
+
+| | per_stage (values) | relations | dynamics, contamination 0.00003 |
+|---|---|---|---|
+| HAI 21.03 | 88%, 3.9 false alarm episodes a day | 88%, 1.7 a day | **98%, 1.7 a day** |
+| HAI 22.04 | 33%, 5.5 a day | 47%, 0.96 a day | **64%, 0.72 a day** |
+| BATADAL | 5 of 7, none in 174 days | 6 of 7, 2 in 174 days | 6 of 7, 1 in 174 days |
+| HAI 23.05 (held out) | 12%, 7.0 a day | 29%, but chance 32% | **29%, 2.1 a day** |
+| HAI 20.07 (held out) | **53%, 3.5 a day** | fails: 34% of normal readings flagged | fails: 35% of normal readings flagged |
+
+On data their settings were not chosen on, relation models were the best on HAI 23.05 (dynamics) but failed on HAI 20.07. There, stage P1 runs in normal operation at valve positions training never saw (`p1_pcv02z` down to 11.61, against 11.98 to 12.24 in training), and the relations learned in the narrow training regime do not hold (#59). Values alone barely notice such a shift. So: train relation models only on data that covers every regime the plant runs in, check the share of records flagged (`protego_record_anomalies_total` divided by `protego_records_scored_total`) on recent normal operation before relying on them, and retrain or fall back to values-only models when it rises above about 1%. Limitations:
+
+- The relations are linear and fixed at training. Relations that change with the operating mode (a pump switching between two regimes) are learned as an average, and a lasting change in how tags relate, after maintenance, recalibration or a move to a new operating regime, raises false alarms until retraining (#59). In a diagnostic on HAI 22.04, fitting separate relations per combination of on/off tags separated attacks no better.
 - A tag that the others predict almost exactly is watched very closely, so readings reported with fewer decimals than in training (after a historian, gateway or export change) could look anomalous through rounding alone. Each reading's resolution is the coarsest decimal grid it lies on (0.01 for 2.98). When more than half of a record's non-zero readings are at least 1000 times coarser than their tag's typical resolution in training, each relation error is reduced by the most that rounding those readings can explain (half a grid step each, times its weight in the error) and only the excess counts. Single round values, such as a setpoint of 25, are taken as exact, because a resolution change affects a source's readings together. On BATADAL, whose test file has two decimals and training file up to nine, relations without this flagged 33% of normal readings (59 false alarm episodes, two junction pressures that vary by less than 0.01); with it, the attacks detected, false alarm episodes and time to detection equal those with the training data rounded to two decimals (and the share of normal readings flagged is 0.43% instead of 0.57%). Relations that lean on a rounded tag become less sensitive, since rounding hides what that tag said: such records are counted in `protego_relation_rounded_records_total`, and the first ones per layer are logged as a warning, so retrain on data at the new resolution when they appear. A recalibration offset is not a resolution change and still needs retraining.
 - Errors replace the values; history features listed in the same definition are kept. Combining relations with the rolling mean and standard deviation of 20 readings detected no more attacks on HAI and BATADAL, but raised HAI 22.04's false alarms to 6.5 episodes a day, so keep drift and frozen-sensor features (see above) for the tags that need them, in their own definition.
 - Each source needs training records well beyond the number of fields; with fewer, the ridge penalty keeps the predictions stable but weak.
@@ -567,42 +592,83 @@ Records that arrive after every window containing them has been reported are cor
 - **records**: precision, recall and false positive rate per reading; with several models, a reading is flagged when any model flagged it.
 - **events**: the share of attacks with a finding while the attack ran or within one window after it; the time from an attack's start to the end of that first window, when the finding can be stored; and findings outside any attack per day of test data. `detection_rate_by_chance` is the share of attacks the same false alarms would hit at random times, so a detection rate is only meaningful well above it.
 
-Four configurations are compared, all with every tag that varies during training (constant tags carry nothing):
+Five configurations are compared, all with every tag that varies during training (constant tags carry nothing):
 
 - **per_record**: one model over all tags, each reading on its own.
 - **history**: the same, plus each tag's mean and standard deviation over the last 20 readings.
 - **per_stage**: one model per process stage, over that stage's tags, with history. The stages have different tags, and device classes share their layer's fields, so stages are separate feature definitions, as separate deployments would be (#53).
 - **relations**: one model per stage, each tag replaced by how far it is from what the stage's other tags imply (`"relations": "linear"`, no history; see "Relations between tags").
+- **dynamics**: the same, with every tag's values 1, 5 and 30 records earlier as further predictors (`lag` history features; see "With earlier values (dynamics)").
 
 These datasets hold process readings only, so everything runs on the sensor layer and a finding needs one significant layer. Cross-layer correlation, which distinguishes this project, is not measured by them; the synthetic evaluation remains the only measure of it.
 
 | Dataset | Access | Command |
 |---------|--------|---------|
-| HAI 21.03, 22.04 ([icsdataset/hai](https://github.com/icsdataset/hai), CC BY-SA 4.0) | Downloaded by the command; every file's SHA-256 is pinned in `protego_cps/datasets/hai.py` and checked on every run | `protego-cps evaluate --dataset hai --version 21.03 --download` |
+| HAI 20.07, 21.03, 22.04, 23.05 ([icsdataset/hai](https://github.com/icsdataset/hai), CC BY-SA 4.0) | Downloaded by the command; every file's SHA-256 is pinned in `protego_cps/datasets/hai.py` and checked on every run. 23.05's labels come from its separate label files, whose rows must match the readings | `protego-cps evaluate --dataset hai --version 21.03 --download` |
 | BATADAL ([batadal.net](https://www.batadal.net/data.html)) | Downloaded by the command from the copies published by one of the competition's organisers with the AEED code ([rtaormina/aeed](https://github.com/rtaormina/aeed), `data/dataset03.csv` for training, `dataset04.csv` for testing with seven labelled attacks), with pinned SHA-256 values. Files copied from batadal.net under their own names (`BATADAL_dataset03.csv`, `BATADAL_dataset04.csv`) are used instead when present | `protego-cps evaluate --dataset batadal --download` |
 | SWaT A1 (2015), WADI A2 (2019) | On request from iTrust, SUTD, under terms that forbid redistribution; place the CSV files in `datasets/swat/` or `datasets/wadi/` (file names in the loaders). Do not publish results without iTrust's permission; the command prints this reminder | `protego-cps evaluate --dataset swat` |
 
 Files go to `datasets/` under the working directory (`--path` to change it); the directory is ignored by git and nothing from a dataset is ever committed. `--train-max-records` sets the training records per model (default `TRAIN_MAX_RECORDS`, spread evenly over the training split), and `--window-seconds` the window (default 60 for HAI, SWaT and WADI, which record once a second, and 12 hours for BATADAL, which records hourly). A run on HAI took about three minutes and at most 4.6 GB of memory on a four-core machine.
 
-Results at the default settings (`DETECTOR=deviation`, `DETECTOR_CONTAMINATION` 0.0003, `CORRELATION_ALPHA` 1e-9, 200,000 training records per model, 60-second windows). "False alarm episodes" counts false alarms as an operator meets them: a source's false findings in consecutive windows, or with one quiet window between them, are one episode. This is the service's incident rule with the default `ALERT_INCIDENT_GAP_WINDOWS` (see "Incidents"), so each episode is one alert.
+Results at the default settings (`DETECTOR=deviation`, `DETECTOR_CONTAMINATION` 0.0003, `CORRELATION_ALPHA` 1e-9, 200,000 training records per model, 60-second windows). "False alarm episodes" counts false alarms as an operator meets them: a source's false findings in consecutive windows, or with one quiet window between them, are one episode. This is the service's incident rule with the default `ALERT_INCIDENT_GAP_WINDOWS` (see "Incidents"), so each episode is one alert. BATADAL records hourly and uses 12-hour windows.
 
-| HAI | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarm episodes per day | Record precision / recall / FPR |
-|-----|---------------|------|------------------|-----------|--------------------------|----------------------|---------------------------------|
-| 21.03: 50 attacks, 4.7 test days | per_record | 57 | 66% (33) | 0.4% | 59 s | 1.1 | 0.82 / 0.26 / 0.13% |
-| | history | 57 | 0% | 0.6% | | 1.1 | 0.00 / 0.00 / 0.02% |
-| | per_stage | 30, 10, 5, 12 | 88% (44) | 1.7% | 58 s | 3.9 | 0.75 / 0.34 / 0.26% |
-| | **relations** | 30, 10, 5, 12 | **88% (44)** | 0.9% | 58 s | **1.7** | 0.80 / 0.45 / 0.26% |
-| 22.04: 58 attacks, 4.2 test days | per_record | 68 | 0% | 0% | | 0 | 0.00 / 0.00 / 0.00% |
-| | history | 68 | 0% | 1.2% | | 2.9 | 0.00 / 0.00 / 0.05% |
-| | per_stage | 34, 16, 7, 11 | 33% (19) | 2.4% | 52 s | 5.5 | 0.58 / 0.07 / 0.17% |
-| | **relations** | 34, 16, 7, 11 | **47% (27)** | 0.5% | 53 s | **0.96** | 0.87 / 0.27 / 0.13% |
+| Dataset | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarm episodes | Record precision / recall / FPR |
+|---------|---------------|------|------------------|-----------|--------------------------|----------------------|---------------------------------|
+| HAI 21.03: 50 attacks, 4.7 test days | per_record | 57 | 66% (33) | 0.4% | 59 s | 1.1 a day | 0.82 / 0.26 / 0.13% |
+|  | history | 57 | 0% | 0.6% |  | 1.1 a day | 0.00 / 0.00 / 0.02% |
+|  | per_stage | 30, 10, 5, 12 | 88% (44) | 1.7% | 58 s | 3.9 a day | 0.75 / 0.34 / 0.26% |
+|  | relations | 30, 10, 5, 12 | 88% (44) | 0.9% | 58 s | 1.7 a day | 0.80 / 0.45 / 0.26% |
+|  | dynamics | 30, 10, 5, 12 | 100% (50) | 1.5% | 57 s | 3.9 a day | 0.81 / 0.67 / 0.36% |
+| HAI 22.04: 58 attacks, 4.2 test days | per_record | 68 | 0% | 0.0% |  | 0 a day | 0.00 / 0.00 / 0.00% |
+|  | history | 68 | 0% | 1.2% |  | 2.9 a day | 0.00 / 0.00 / 0.05% |
+|  | per_stage | 34, 16, 7, 11 | 33% (19) | 2.4% | 52 s | 5.5 a day | 0.58 / 0.07 / 0.17% |
+|  | relations | 34, 16, 7, 11 | 47% (27) | 0.5% | 53 s | 0.96 a day | 0.87 / 0.27 / 0.13% |
+|  | dynamics | 34, 16, 7, 11 | 69% (40) | 1.3% | 52 s | 3.6 a day | 0.85 / 0.29 / 0.17% |
+| BATADAL: 7 attacks, 174.0 test days | per_record | 36 | 29% (2) | 0.0% | 24 h | 0 in 174 days | 0.96 / 0.16 / 0.08% |
+|  | history | 36 | 29% (2) | 0.0% | 24 h | 0 in 174 days | 0.97 / 0.19 / 0.08% |
+|  | per_stage | 12, 15, 7, 2 | 71% (5) | 0.0% | 49 h | 0 in 174 days | 0.81 / 0.25 / 0.81% |
+|  | relations | 12, 15, 7, 2 | 86% (6) | 5.4% | 17 h | 2 in 174 days | 0.91 / 0.34 / 0.43% |
+|  | dynamics | 12, 15, 7, 2 | 86% (6) | 2.7% | 13 h | 1 in 174 days | 0.97 / 0.48 / 0.22% |
+| HAI 23.05 (held out): 52 attacks, 3.3 test days | per_record | 66 | 4% (2) | 0.0% | 59 s | 0 a day | 0.58 / 0.01 / 0.03% |
+|  | history | 66 | 6% (3) | 0.5% | 179 s | 0.91 a day | 0.65 / 0.02 / 0.04% |
+|  | per_stage | 27, 16, 5, 11, 2, 2, 3 | 12% (6) | 3.7% | 59 s | 7 a day | 0.45 / 0.04 / 0.19% |
+|  | relations | 27, 16, 5, 11, 2, 2, 3 | 29% (15) | 32.5% | 59 s | 6.7 a day | 0.10 / 0.18 / 6.46% |
+|  | dynamics | 27, 16, 5, 11, 2, 2, 3 | 56% (29) | 4.7% | 59 s | 9.4 a day | 0.72 / 0.28 / 0.45% |
+| HAI 20.07 (held out): 38 attacks, 5.2 test days | per_record | 51 | 8% (3) | 0.0% | 236 s | 0 a day | 0.26 / 0.00 / 0.04% |
+|  | history | 51 | 0% | 1.3% |  | 1.8 a day | 0.00 / 0.00 / 0.04% |
+|  | per_stage | 30, 8, 3, 10 | 53% (20) | 2.6% | 59 s | 3.5 a day | 0.90 / 0.36 / 0.16% |
+|  | relations | 30, 8, 3, 10 | 92% (35) | 97.1% | 57 s | 17 a day | 0.08 / 0.75 / 34.27% |
+|  | dynamics | 30, 8, 3, 10 | 92% (35) | 98.2% | 56 s | 9.9 a day | 0.08 / 0.79 / 37.90% |
 
-| BATADAL (hourly, 12-hour windows) | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarm episodes in 174 test days | Record precision / recall / FPR |
-|-----|---------------|------|------------------|-----------|--------------------------|----------------------|---------------------------------|
-| 7 attacks | per_record | 36 | 29% (2) | 0% | 24 h | 0 | 0.96 / 0.16 / 0.08% |
-| | history | 36 | 29% (2) | 0% | 24 h | 0 | 0.97 / 0.19 / 0.08% |
-| | per_stage | 12, 15, 7, 2 | 71% (5) | 0% | 49 h | 0 | 0.81 / 0.25 / 0.81% |
-| | **relations** | 12, 15, 7, 2 | **86% (6)** | 5.4% | 17 h | 2 | 0.91 / 0.34 / 0.43% |
+With `DETECTOR_CONTAMINATION=0.00003`, recommended for `dynamics` (see "Relations between tags"):
+
+| Dataset | Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarm episodes | Record precision / recall / FPR |
+|---------|---------------|------|------------------|-----------|--------------------------|----------------------|---------------------------------|
+| HAI 21.03: 50 attacks, 4.7 test days | per_record | 57 | 24% (12) | 0.0% | 85 s | 0 a day | 0.93 / 0.08 / 0.01% |
+|  | history | 57 | 0% | 0.1% |  | 0.21 a day | 0.00 / 0.00 / 0.00% |
+|  | per_stage | 30, 10, 5, 12 | 64% (32) | 0.2% | 58 s | 0.43 a day | 0.79 / 0.22 / 0.13% |
+|  | relations | 30, 10, 5, 12 | 80% (40) | 0.2% | 58 s | 0.43 a day | 0.86 / 0.34 / 0.12% |
+|  | dynamics | 30, 10, 5, 12 | 98% (49) | 0.7% | 57 s | 1.7 a day | 0.85 / 0.53 / 0.22% |
+| HAI 22.04: 58 attacks, 4.2 test days | per_record | 68 | 0% | 0.0% |  | 0 a day | 0.00 / 0.00 / 0.00% |
+|  | history | 68 | 0% | 0.8% |  | 1.9 a day | 0.00 / 0.00 / 0.03% |
+|  | per_stage | 34, 16, 7, 11 | 21% (12) | 1.0% | 52 s | 2.4 a day | 0.64 / 0.03 / 0.06% |
+|  | relations | 34, 16, 7, 11 | 41% (24) | 0.3% | 53 s | 0.48 a day | 0.98 / 0.27 / 0.02% |
+|  | dynamics | 34, 16, 7, 11 | 64% (37) | 0.5% | 53 s | 0.72 a day | 0.91 / 0.21 / 0.08% |
+| BATADAL: 7 attacks, 174.0 test days | per_record | 36 | 29% (2) | 0.0% | 24 h | 0 in 174 days | 0.98 / 0.16 / 0.05% |
+|  | history | 36 | 29% (2) | 0.0% | 24 h | 0 in 174 days | 0.98 / 0.19 / 0.05% |
+|  | per_stage | 12, 15, 7, 2 | 71% (5) | 0.0% | 49 h | 0 in 174 days | 0.81 / 0.24 / 0.76% |
+|  | relations | 12, 15, 7, 2 | 86% (6) | 5.4% | 17 h | 2 in 174 days | 0.92 / 0.34 / 0.38% |
+|  | dynamics | 12, 15, 7, 2 | 86% (6) | 2.7% | 13 h | 1 in 174 days | 0.97 / 0.47 / 0.19% |
+| HAI 23.05 (held out): 52 attacks, 3.3 test days | per_record | 66 | 4% (2) | 0.0% | 59 s | 0 a day | 0.98 / 0.01 / 0.00% |
+|  | history | 66 | 6% (3) | 0.0% | 179 s | 0 a day | 0.77 / 0.02 / 0.02% |
+|  | per_stage | 27, 16, 5, 11, 2, 2, 3 | 12% (6) | 0.8% | 59 s | 1.8 a day | 0.73 / 0.03 / 0.05% |
+|  | relations | 27, 16, 5, 11, 2, 2, 3 | 19% (10) | 31.8% | 59 s | 4.2 a day | 0.09 / 0.15 / 6.34% |
+|  | dynamics | 27, 16, 5, 11, 2, 2, 3 | 29% (15) | 1.2% | 59 s | 2.1 a day | 0.84 / 0.19 / 0.15% |
+| HAI 20.07 (held out): 38 attacks, 5.2 test days | per_record | 51 | 8% (3) | 0.0% | 236 s | 0 a day | 0.68 / 0.00 / 0.01% |
+|  | history | 51 | 0% | 0.7% |  | 0.97 a day | 0.00 / 0.00 / 0.01% |
+|  | per_stage | 30, 8, 3, 10 | 50% (19) | 0.9% | 59 s | 1.2 a day | 0.96 / 0.36 / 0.06% |
+|  | relations | 30, 8, 3, 10 | 89% (34) | 96.9% | 58 s | 11 a day | 0.08 / 0.72 / 33.97% |
+|  | dynamics | 30, 8, 3, 10 | 92% (35) | 98.1% | 56 s | 4.1 a day | 0.08 / 0.75 / 34.75% |
 
 With `DETECTOR=isolation_forest` (contamination 0.01, `CORRELATION_ALPHA` auto), the previous default, on the same data:
 
@@ -620,11 +686,12 @@ With `DETECTOR=isolation_forest` (contamination 0.01, `CORRELATION_ALPHA` auto),
 
 What this shows:
 
-- Per-stage relation models are the best configuration on all three datasets: 88% of HAI 21.03's attacks within a minute at under two false alarm episodes a day, 47% of HAI 22.04's at about one a day, and six of BATADAL's seven attacks with two false alarm episodes in 174 days, detected in a median 17 hours instead of 49. Isolation Forest's best HAI 21.03 configuration detected 74% at 20 a day, and most of its per-stage "detections" were chance: 64% of attacks would be hit by its false alarms at random times.
-- How the settings were chosen. The deviation detector's threshold (0.0003) and window significance (1e-9) were chosen on HAI 21.03's test split. Several ways of modelling relations were then compared on both HAI versions (forecasting each tag from the previous readings, conditioning on the other tags' changes, keeping the values next to the errors, and the linear relations shipped here, with ridge penalties from 0.001 to 0.1); the shipped form was the best on both and changed little between penalties of 0.001 and 0.03. HAI 22.04 was therefore seen during that choice and is no longer a held-out measure for it. BATADAL was run once with the chosen form; it exposed the resolution difference between its files, which the relation errors now allow for (see "Relations between tags"), on the files as published.
-- Per-stage deviation models without relations detect a third of HAI 22.04's attacks, whose values stay plausible, at about five false alarm episodes a day, and five of BATADAL's seven after about two days.
+- How the settings were chosen. The deviation detector's threshold (0.0003) and window significance (1e-9) were chosen on HAI 21.03's test split. For `relations` (#55), several forms were compared on HAI 21.03 and 22.04 and the best kept; BATADAL was then run once, which exposed the resolution difference between its files that relation errors now allow for. For `dynamics` (#57), the missed HAI 22.04 attacks were diagnosed and variants compared on HAI 21.03 and 22.04 only: same-instant relations, earlier values alone, earlier values with same-instant relations, relations per combination of on/off tags, per-feature tail equalisation, lags of 1, 5 and 30 or 1, 10 and 60 records, ridge penalties 0.01 and 0.001, and contamination 0.0003, 0.0001 and 0.00003. Before any of them was evaluated, HAI 20.07 and 23.05 were set aside as held-out data, and after the choice both were run exactly once at the two contamination settings above, with no changes afterwards.
+- On the data they were chosen on, relation models are far ahead: `dynamics` at 0.00003 detects 98% of HAI 21.03's attacks and 64% of HAI 22.04's at under two false alarm episodes a day, against 88% and 33% for per-stage values at the default settings, and six of BATADAL's seven attacks with one false alarm in 174 days.
+- On held-out data the picture is mixed. On HAI 23.05, `dynamics` is the best configuration, 29% of attacks at about two false alarm episodes a day against 12% for per-stage values, but far below its HAI 22.04 result. On HAI 20.07, both relation configurations fail: stage P1 runs in normal operation at valve positions never seen in training, and a third of normal readings are flagged, so their high detection rates are chance. Per-stage values detect half of HAI 20.07's attacks at about one false alarm episode a day. Relation models therefore need training data that covers every operating regime (#59); see "Relations between tags" for how to check this before relying on them.
+- Isolation Forest's best HAI 21.03 configuration detected 74% at 20 false alarm episodes a day, and most of its per-stage "detections" were chance: 64% of attacks would be hit by its false alarms at random times.
 - One deviation model over all tags with history features detects nothing on HAI: one tag that varies more in the held-out period sets the threshold for all. Group tags by stage (see "Detection models").
-- These remain single-layer results on three testbeds. Half of HAI 22.04's attacks are still missed; relations that change with the operating mode, or that only show over time, need models beyond linear relations at one instant.
+- These remain single-layer results on testbeds, not plants, and most configurations miss many attacks.
 
 ## Model integrity
 

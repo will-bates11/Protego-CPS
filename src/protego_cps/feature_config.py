@@ -29,6 +29,7 @@ protego_cps.processing.detectors.RelationResiduals).
   omitted, the built-in fields and their built-in derived features are used;
   custom fields have no built-in derived features.
 - "history", per field: "delta" (change since the source's previous record),
+  "lag" (the value "records" records earlier, 1 to 1000),
   "rolling_mean" and "rolling_std" over the source's last "records" records
   (2 to 1000, including the current one). "interval" adds the seconds since
   the source's previous record, once per layer.
@@ -57,7 +58,7 @@ FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")
 RESERVED_NAMES = frozenset(
     {"id", "timestamp", "source_id", "measurements", "label", "scenario", "score", "is_anomaly"}
 )
-PER_FIELD_HISTORY = ("delta", "rolling_mean", "rolling_std")
+PER_FIELD_HISTORY = ("delta", "lag", "rolling_mean", "rolling_std")
 HISTORY_TYPES = (*PER_FIELD_HISTORY, "interval")
 # Real plants report dozens of tags per device; 128 bounds message size and model width.
 MAX_FIELDS = 128
@@ -85,6 +86,8 @@ class LayerFeatures:
                 names.append("interval_seconds")
             elif kind == "delta":
                 names.extend(f"{field}_delta" for field in self.fields)
+            elif kind == "lag":
+                names.extend(f"{field}_lag_{records}" for field in self.fields)
             else:
                 suffix = "mean" if kind == "rolling_mean" else "std"
                 names.extend(f"{field}_{suffix}_{records}" for field in self.fields)
@@ -97,8 +100,20 @@ class LayerFeatures:
     def history_depth(self) -> int:
         """Earlier records per source needed to compute every history feature."""
         return max(
-            (records - 1 if records else 1 for _, records in self.history),
+            (
+                records if kind == "lag" else records - 1 if records else 1
+                for kind, records in self.history
+            ),
             default=0,
+        )
+
+    def lag_names(self) -> tuple[str, ...]:
+        """Names of the lag features, which relations use as predictors only."""
+        return tuple(
+            f"{field}_lag_{records}"
+            for kind, records in self.history
+            if kind == "lag"
+            for field in self.fields
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -167,18 +182,17 @@ def _layer(layer: str, data: Any) -> LayerFeatures:
         if not isinstance(item, dict) or item.get("type") not in HISTORY_TYPES:
             raise ValueError(f'{layer}.history entries need a "type" of {", ".join(HISTORY_TYPES)}')
         kind = item["type"]
-        if kind in ("rolling_mean", "rolling_std"):
+        if kind in ("rolling_mean", "rolling_std", "lag"):
             if set(item) != {"type", "records"}:
                 raise ValueError(f'{layer}.history {kind} needs "records" and nothing else')
             records = item["records"]
+            least = 1 if kind == "lag" else MIN_ROLLING
             if (
                 isinstance(records, bool)
                 or not isinstance(records, int)
-                or not MIN_ROLLING <= records <= MAX_ROLLING
+                or not least <= records <= MAX_ROLLING
             ):
-                raise ValueError(
-                    f"{layer}.history {kind} records must be {MIN_ROLLING} to {MAX_ROLLING}"
-                )
+                raise ValueError(f"{layer}.history {kind} records must be {least} to {MAX_ROLLING}")
         else:
             if set(item) != {"type"}:
                 raise ValueError(f"{layer}.history {kind} takes no other keys")

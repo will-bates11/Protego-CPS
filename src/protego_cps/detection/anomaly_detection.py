@@ -29,7 +29,7 @@ from protego_cps.model_signing import (
     TrustedKeys,
     verify_manifest,
 )
-from protego_cps.processing.detectors import MaxDeviation, RelationResiduals
+from protego_cps.processing.detectors import MaxDeviation, RelationResiduals, TailScaler
 from protego_cps.processing.features import derive_features, fit_layer
 
 logger = logging.getLogger(__name__)
@@ -368,10 +368,13 @@ def _check_pipeline(path, pipeline, metadata):
         expected = ["features", "impute", "scale", "detector"]
         if relations == "linear":
             expected[2:2] = ["relations"]
+            if LayerFeatures.from_dict(metadata["features"]).lag_names():
+                expected[4:4] = ["equalise"]
         first = steps["relations"] if relations == "linear" else steps["scale"]
         consistent = (
             list(steps) == expected
             and (relations is None or type(steps["relations"]) is RelationResiduals)
+            and ("equalise" not in steps or type(steps["equalise"]) is TailScaler)
             and features.func is derive_features
             and features.kw_args == {"layer": metadata["layer"], "spec": metadata["features"]}
             and detector is not None

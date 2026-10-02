@@ -101,9 +101,15 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
     the tank rises), shows up as a large error, while a change the related
     tags follow, such as a new setpoint, does not.
 
-    All predictions come from one regularized inverse covariance matrix: for
-    standardized fields z, the error of field j is (P z)_j / P_jj, with
-    P = inverse(covariance + ridge * I).
+    Context columns (lag features: each field's value some records earlier)
+    are predictors only: each field is then predicted from the other fields
+    now and from every field's earlier values, which captures how the
+    process evolves, not only how it stands. Context columns are not in the
+    output.
+
+    All predictions come from one regularized inverse covariance matrix over
+    the fields and the context: for standardized inputs z, the error of field
+    j is (P z)_j / P_jj, with P = inverse(covariance + ridge * I).
 
     A field that the others predict almost exactly is watched very closely,
     so readings reported more coarsely than in training (fewer decimals, as
@@ -114,24 +120,30 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
     weight in the error, and only the excess counts.
 
     :param fields: Column positions of the fields.
-    :param ridge: Penalty relative to the standardized fields' variance.
+    :param context: Column positions of predictor-only columns (lag features).
+    :param ridge: Penalty relative to the standardized inputs' variance.
     """
 
-    def __init__(self, fields=(), ridge: float = RELATIONS_RIDGE):
+    def __init__(self, fields=(), context=(), ridge: float = RELATIONS_RIDGE):
         self.fields = fields
+        self.context = context
         self.ridge = ridge
 
     def _split(self, X):
+        """:return: (fields followed by context columns, the other columns)."""
         X = np.nan_to_num(np.asarray(X, dtype=float), nan=0.0, posinf=CLIP, neginf=-CLIP)
         X = np.clip(X, -CLIP, CLIP)
         fields = list(self.fields)
         if not fields:
             raise ValueError("RelationResiduals needs at least one field")
-        others = [i for i in range(X.shape[1]) if i not in set(fields)]
-        return X[:, fields], X[:, others]
+        # Fitted before context columns existed: none.
+        inputs = fields + list(getattr(self, "context", ()))
+        others = [i for i in range(X.shape[1]) if i not in set(inputs)]
+        return X[:, inputs], X[:, others]
 
     def fit(self, X, y=None):
         values, _ = self._split(X)
+        targets = len(list(self.fields))
         self.n_features_in_ = int(np.asarray(X).shape[1])
         self.mean_ = values.mean(axis=0)
         spread = values.std(axis=0)
@@ -139,7 +151,8 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
         standardized = (values - self.mean_) / self.spread_
         covariance = standardized.T @ standardized / len(standardized)
         precision = np.linalg.inv(covariance + self.ridge * np.eye(len(covariance)))
-        self.weights_ = precision / np.diag(precision)[:, None]
+        # One row per field: its error from all fields and context columns.
+        self.weights_ = precision[:targets] / np.diag(precision)[:targets, None]
         # Typical grid step of each field's non-zero training readings.
         steps = reading_steps(values)
         self.resolution_ = np.full(values.shape[1], 10.0**-MAX_DECIMALS)
@@ -169,13 +182,46 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
     def _rounding(self, values):
         """Per record and field, the most of its error that coarse readings can explain."""
         rounded = self._coarse_steps(values)
-        # Field i enters field j's error with weight w_ji * spread_j / spread_i.
-        weight = np.abs(self.weights_) * self.spread_[:, None] / self.spread_[None, :]
+        # Input i enters field j's error with weight w_ji * spread_j / spread_i.
+        targets = self.weights_.shape[0]
+        weight = np.abs(self.weights_) * self.spread_[:targets, None] / self.spread_[None, :]
         return 0.5 * rounded @ weight.T
 
     def transform(self, X):
         values, others = self._split(X)
         standardized = (values - self.mean_) / self.spread_
-        errors = (standardized @ self.weights_.T) * self.spread_
+        errors = (standardized @ self.weights_.T) * self.spread_[: self.weights_.shape[0]]
         errors = np.sign(errors) * np.maximum(np.abs(errors) - self._rounding(values), 0.0)
         return np.hstack([errors, others])
+
+
+class TailScaler(TransformerMixin, BaseEstimator):
+    """
+    Divide each feature by how far its training values reach (the `quantile`
+    of their absolute values), so that every feature's tail ends at about 1.
+
+    MaxDeviation compares the largest feature against one threshold. That
+    suits values and same-time relation errors, whose scaled tails are
+    alike, but errors predicted from earlier values (lag features) are not:
+    a setpoint that steps when an operator changes it has rare large errors,
+    a smooth level has none, and the threshold set by the first would hide
+    deviations of the second. Used after robust scaling in relation models
+    with lag features.
+
+    :param quantile: Share of training values each feature's tail is measured at.
+    """
+
+    def __init__(self, quantile: float = 0.9999):
+        self.quantile = quantile
+
+    def fit(self, X, y=None):
+        values = np.abs(np.nan_to_num(np.asarray(X, dtype=float), posinf=CLIP, neginf=CLIP))
+        self.n_features_in_ = int(values.shape[1])
+        reach = (
+            np.quantile(values, self.quantile, axis=0) if len(values) else np.ones(values.shape[1])
+        )
+        self.reach_ = np.where(reach > 1e-9, reach, 1.0)
+        return self
+
+    def transform(self, X):
+        return np.asarray(X, dtype=float) / self.reach_
