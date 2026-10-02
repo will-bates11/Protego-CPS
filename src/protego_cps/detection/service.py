@@ -170,6 +170,8 @@ class DetectionService:
         self._busy_warned = False
         # Layers already warned about coarsely reported readings (see _report_rounding).
         self._rounding_warned: set[str] = set()
+        # Layers already warned about readings outside the training regime.
+        self._outside_warned: set[str] = set()
 
     # Models
 
@@ -413,6 +415,7 @@ class DetectionService:
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
             self._report_rounding(layer, scored)
+            self._report_outside(layer, scored)
         # Correlation needs every window's record count, not only its anomalies.
         self._totals[layer].update(window_totals(scored, self.hop))
         busiest = self._busiest_window(layer)
@@ -450,6 +453,24 @@ class DetectionService:
                 layer,
             )
             self._rounding_warned.add(layer)
+
+    def _report_outside(self, layer, scored):
+        """Count records outside the training regime of a relation model."""
+        if "outside" not in scored:
+            return
+        outside = int(scored["outside"].eq(True).sum())
+        if not outside:
+            return
+        metrics.RELATION_OUTSIDE.inc(outside, layer=layer)
+        if layer not in self._outside_warned:
+            logger.warning(
+                "%d %s records had readings outside the range the relation model was trained "
+                "on. Relations are not judged there, only how far readings are outside it; if "
+                "the plant now runs in this regime, retrain on data that covers it.",
+                outside,
+                layer,
+            )
+            self._outside_warned.add(layer)
 
     # Checkpoint
 

@@ -8,7 +8,7 @@ only, so everything runs on the sensor layer and correlation looks for
 significant single-layer windows (min_layers 1). Cross-layer correlation, which
 the synthetic benchmark measures, is not exercised; the report says so.
 
-Five configurations are compared:
+Six configurations are compared:
 
 - per_record: one model over every tag that varies in training, features of
   each reading on its own;
@@ -24,7 +24,9 @@ Five configurations are compared:
   relate are seen;
 - dynamics: the same, with every tag's values LAGS records earlier as
   further predictors, so attacks that change how the process evolves are
-  seen too.
+  seen too. Records outside the training regime are judged by values;
+- dynamics_unchecked: the same, with relations judging every record
+  ("relation_envelope": false).
 
 Metrics are reported per reading (a reading is flagged when any model flagged
 it) and per attack: the share of attacks with a finding while they ran or
@@ -50,7 +52,14 @@ from protego_cps.processing.features import add_history, fit_layer, score_record
 logger = logging.getLogger(__name__)
 
 LAYER = "sensor"
-CONFIGURATIONS = ("per_record", "history", "per_stage", "relations", "dynamics")
+CONFIGURATIONS = (
+    "per_record",
+    "history",
+    "per_stage",
+    "relations",
+    "dynamics",
+    "dynamics_unchecked",
+)
 # Records back (seconds on HAI, SWaT and WADI) of the lag features in "dynamics".
 LAGS = (1, 5, 30)
 SINGLE_LAYER_NOTE = (
@@ -70,6 +79,7 @@ def _definition(
     history_records: int | None,
     relations: bool = False,
     lags: tuple[int, ...] = (),
+    envelope: bool = True,
 ) -> LayerFeatures:
     """A sensor-layer feature definition, validated as a FEATURES_FILE would be."""
     spec: dict[str, Any] = {"fields": fields}
@@ -82,6 +92,8 @@ def _definition(
         spec["relations"] = "linear"
     if lags:
         spec["history"] = [{"type": "lag", "records": lag} for lag in lags]
+    if not envelope:
+        spec["relation_envelope"] = False
     return parse_features(json.dumps({LAYER: spec}))[LAYER]
 
 
@@ -94,7 +106,7 @@ def model_definitions(
         return {"plant": _definition(varying(dataset.train, tags), None)}
     if configuration == "history":
         return {"plant": _definition(varying(dataset.train, tags), history_records)}
-    if configuration in ("per_stage", "relations", "dynamics"):
+    if configuration in ("per_stage", "relations", "dynamics", "dynamics_unchecked"):
         definitions = {}
         for stage, columns in sorted(dataset.stages.items()):
             fields = varying(dataset.train, columns)
@@ -103,6 +115,10 @@ def model_definitions(
                     definitions[stage] = _definition(fields, None, relations=True)
                 elif configuration == "dynamics":
                     definitions[stage] = _definition(fields, None, relations=True, lags=LAGS)
+                elif configuration == "dynamics_unchecked":
+                    definitions[stage] = _definition(
+                        fields, None, relations=True, lags=LAGS, envelope=False
+                    )
                 else:
                     definitions[stage] = _definition(fields, history_records)
         return definitions

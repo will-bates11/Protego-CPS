@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from protego_cps.cli import main
-from protego_cps.datasets import DatasetError, batadal, hai, swat, wadi
+from protego_cps.datasets import DatasetError, batadal, hai, skab, swat, tep, wadi
 from protego_cps.datasets.common import attack_events, download, field_names
 from protego_cps.detection.dataset_evaluation import (
     evaluate_dataset,
@@ -346,6 +346,78 @@ def test_batadal_reads_the_organisers_copies_with_pinned_checksums(tmp_path, mon
         batadal.load(str(tmp_path / "missing"))
 
 
+def _skab_frame(rows, rng, start, anomaly=None):
+    frame = pd.DataFrame(
+        {
+            "datetime": pd.date_range(start, periods=rows, freq="s").strftime("%Y-%m-%d %H:%M:%S"),
+            "Accelerometer1RMS": rng.normal(0.2, 0.01, rows),
+            "Current": rng.normal(2.0, 0.1, rows),
+            "Volume Flow RateRMS": rng.normal(120, 1, rows),
+        }
+    )
+    if anomaly is not None:
+        frame["anomaly"] = 0.0
+        frame.loc[anomaly[0] : anomaly[1], "anomaly"] = 1.0
+        frame["changepoint"] = 0.0
+    return frame
+
+
+def test_skab_loader(tmp_path, monkeypatch):
+    rng = np.random.default_rng(4)
+    frames = {
+        "anomaly-free/anomaly-free.csv": _skab_frame(300, rng, START),
+        "valve1/0.csv": _skab_frame(200, rng, START + pd.Timedelta(days=1), anomaly=(50, 89)),
+        "other/1.csv": _skab_frame(200, rng, START + pd.Timedelta(days=2), anomaly=(120, 139)),
+    }
+    pinned = {}
+    for name, frame in frames.items():
+        path = tmp_path / "skab" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_csv(path, sep=";", index=False)
+        pinned[name] = (_sha(path), path.stat().st_size)
+    monkeypatch.setattr(skab, "FILES", pinned)
+    dataset = skab.load(str(tmp_path))
+    assert dataset.stages == {"pump": ["accelerometer1rms", "current", "volume_flow_raterms"]}
+    assert len(dataset.train) == 300 and set(dataset.test["segment"]) == {1, 2}
+    assert int(dataset.test["attack"].sum()) == 40 + 20
+    assert len(attack_events(dataset.test)) == 2
+    assert "changepoint" not in dataset.test
+
+
+def test_tep_loader(tmp_path, monkeypatch):
+    rng = np.random.default_rng(5)
+    directory = tmp_path / "tep"
+    directory.mkdir()
+    np.savetxt(directory / "d00.dat", rng.normal(0, 1, (52, 40)))
+    np.savetxt(directory / "d00_te.dat", rng.normal(0, 1, (200, 52)))
+    np.savetxt(directory / "d01_te.dat", rng.normal(0, 1, (200, 52)))
+    pinned = {
+        name: (_sha(directory / name), (directory / name).stat().st_size)
+        for name in ("d00.dat", "d00_te.dat", "d01_te.dat")
+    }
+    monkeypatch.setattr(tep, "FILES", pinned)
+    dataset = tep.load(str(tmp_path))
+    # The training file is stored transposed: 40 samples of 52 variables.
+    assert dataset.train.shape == (40, 54)
+    assert list(dataset.stages) == ["plant"] and len(dataset.stages["plant"]) == 52
+    # The normal test file has no faulty samples; the fault file's start at sample 161.
+    test = dataset.test
+    assert int(test["attack"].sum()) == 200 - tep.FAULT_START
+    assert not test[test["segment"] == 1]["attack"].any()
+    assert (test["timestamp"].diff().dropna().dt.total_seconds() > 0).all()
+    assert dataset.interval_seconds == 180 and dataset.window_seconds == 3600
+    np.savetxt(directory / "d01_te.dat", rng.normal(0, 1, (200, 50)))
+    monkeypatch.setitem(tep.FILES, "d01_te.dat", (_sha(directory / "d01_te.dat"), 1))
+    with pytest.raises(DatasetError, match="52 variables"):
+        tep.load(str(tmp_path))
+
+
+def test_new_datasets_pin_every_file():
+    assert len(skab.FILES) == 35 and len(tep.FILES) == 23
+    for name, (sha, size) in {**skab.FILES, **tep.FILES}.items():
+        assert len(sha) == 64 and size > 10_000, name
+
+
 def test_swat_loader(tmp_path):
     directory = tmp_path / "swat"
     directory.mkdir()
@@ -457,6 +529,7 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
         "per_stage",
         "relations",
         "dynamics",
+        "dynamics_unchecked",
     }
     for name, result in report["configurations"].items():
         events = result["events"]

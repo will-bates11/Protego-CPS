@@ -23,7 +23,9 @@ source's earlier records:
 A layer can also set "relations": "linear": each field is then replaced by
 how far it is from what the layer's other fields imply, so a tag that keeps
 a plausible value but stops agreeing with the others is detected (see
-protego_cps.processing.detectors.RelationResiduals).
+protego_cps.processing.detectors.RelationResiduals). Records outside the
+training regime are judged by values instead, unless "relation_envelope" is
+false.
 
 - "fields": the numeric fields every message for the layer must carry. When
   omitted, the built-in fields and their built-in derived features are used;
@@ -78,6 +80,8 @@ class LayerFeatures:
     history: tuple[tuple[str, int], ...] = ()
     # "linear" to model each field by its error against the others; None for values.
     relations: str | None = None
+    # With relations: judge records outside the training regime by values instead.
+    relation_envelope: bool = True
 
     def history_names(self) -> tuple[str, ...]:
         names: list[str] = []
@@ -129,6 +133,8 @@ class LayerFeatures:
         }
         if self.relations is not None:
             data["relations"] = self.relations
+        if not self.relation_envelope:
+            data["relation_envelope"] = False
         return data
 
     @classmethod
@@ -138,6 +144,7 @@ class LayerFeatures:
             builtin=bool(data["builtin"]),
             history=tuple((str(kind), int(records)) for kind, records in data["history"]),
             relations=data.get("relations"),
+            relation_envelope=bool(data.get("relation_envelope", True)),
         )
 
 
@@ -149,7 +156,7 @@ DEFAULTS: dict[str, LayerFeatures] = {
 def _layer(layer: str, data: Any) -> LayerFeatures:
     if not isinstance(data, dict):
         raise ValueError(f'{layer} must be an object with "fields", "history" or "relations"')
-    unknown = set(data) - {"fields", "history", "relations"}
+    unknown = set(data) - {"fields", "history", "relations", "relation_envelope"}
     if unknown:
         raise ValueError(f"{layer} has unknown keys: {', '.join(sorted(unknown))}")
 
@@ -205,8 +212,18 @@ def _layer(layer: str, data: Any) -> LayerFeatures:
     if relations is not None and relations not in RELATIONS:
         raise ValueError(f"{layer}.relations must be {', '.join(RELATIONS)}")
 
+    envelope = data.get("relation_envelope", True)
+    if not isinstance(envelope, bool):
+        raise ValueError(f"{layer}.relation_envelope must be true or false")
+    if not envelope and relations is None:
+        raise ValueError(f'{layer}.relation_envelope needs "relations"')
+
     features = LayerFeatures(
-        fields=fields, builtin=builtin, history=tuple(history), relations=relations
+        fields=fields,
+        builtin=builtin,
+        history=tuple(history),
+        relations=relations,
+        relation_envelope=envelope,
     )
     names = features.feature_names(layer)
     if len(set(names)) != len(names):

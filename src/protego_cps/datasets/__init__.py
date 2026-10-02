@@ -43,6 +43,6 @@ class DatasetError(Exception):
 
 
 def loaders():
-    from protego_cps.datasets import batadal, hai, swat, wadi
+    from protego_cps.datasets import batadal, hai, skab, swat, tep, wadi
 
-    return {"hai": hai, "batadal": batadal, "swat": swat, "wadi": wadi}
+    return {"hai": hai, "batadal": batadal, "skab": skab, "tep": tep, "swat": swat, "wadi": wadi}
