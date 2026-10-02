@@ -254,7 +254,9 @@ def _detection(env):
     if contamination == "auto" and detector == "deviation":
         raise ConfigError("DETECTOR_CONTAMINATION cannot be auto with DETECTOR=deviation")
     if contamination != "auto":
-        contamination = _float(env, "DETECTOR_CONTAMINATION", default, 0.0001, 0.5)
+        # Down to 1e-6: with relations and lag features, 0.00003 (about the most
+        # extreme held-out record) is recommended (see DEPLOYMENT.md).
+        contamination = _float(env, "DETECTOR_CONTAMINATION", default, 0.000001, 0.5)
     return {
         "detector": detector,
         # IsolationForest: the threshold is set so this share of the (assumed

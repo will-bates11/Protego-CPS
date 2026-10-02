@@ -19,8 +19,13 @@ from protego_cps.detection.anomaly_detection import (
 from protego_cps.detection.service import DetectionService
 from protego_cps.feature_config import DEFAULTS, LayerFeatures, parse_features
 from protego_cps.layers import LAYERS
-from protego_cps.processing.detectors import MAX_DECIMALS, RelationResiduals, reading_steps
-from protego_cps.processing.features import build_pipeline, fit_layer, score_records
+from protego_cps.processing.detectors import (
+    MAX_DECIMALS,
+    RelationResiduals,
+    TailScaler,
+    reading_steps,
+)
+from protego_cps.processing.features import add_history, build_pipeline, fit_layer, score_records
 
 DETECTION = {
     "detector": "deviation",
@@ -316,3 +321,136 @@ def test_scores_say_which_records_were_rounded():
     assert score_records(pipeline, probe)["rounded"].tolist() == [False] * 5 + [True] * 5
     values, _ = fit_layer("sensor", DETECTION, train, replace(TIGHT, relations=None))
     assert "rounded" not in score_records(values, probe)
+
+
+# Dynamics: lag features as predictors (issue #57)
+
+LAGGED = replace(VALUES, relations="linear", history=(("lag", 1), ("lag", 5), ("lag", 30)))
+
+
+def _tank(n, seed=0):
+    """A valve that wanders and a level that follows it with a lag."""
+    rng = np.random.default_rng(seed)
+    valve = np.zeros(n)
+    level = np.zeros(n)
+    valve[0] = rng.normal(0, 1)
+    for t in range(1, n):
+        valve[t] = 0.98 * valve[t - 1] + rng.normal(0, 0.3)
+        level[t] = 0.95 * level[t - 1] + 0.2 * valve[t - 1] + rng.normal(0, 0.05)
+    return pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01", periods=n, freq="s"),
+            "source_id": "plc-1",
+            "valve": valve + 50.0001,
+            "flow": level + 20.0001,
+            "pressure": rng.normal(5, 0.5, n),
+        }
+    )
+
+
+def test_lag_features():
+    features = parse_features(
+        '{"sensor": {"fields": ["a"], "history": [{"type": "lag", "records": 3}]}}'
+    )["sensor"]
+    assert features.history_names() == ("a_lag_3",) == features.lag_names()
+    assert features.history_depth() == 3
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01", periods=6, freq="s"),
+            "source_id": ["x", "x", "x", "x", "y", "y"],
+            "a": [1.0, 2.0, 3.0, 4.0, 10.0, 11.0],
+        }
+    )
+    # Before a source has three earlier records, its earliest value stands in.
+    assert add_history(frame, "sensor", features)["a_lag_3"].tolist() == [1, 1, 1, 1, 10, 10]
+    with pytest.raises(ValueError, match="lag records must be 1 to 1000"):
+        parse_features('{"sensor": {"history": [{"type": "lag", "records": 0}]}}')
+    with pytest.raises(ValueError, match='lag needs "records"'):
+        parse_features('{"sensor": {"history": [{"type": "lag"}]}}')
+
+
+def test_lag_features_continue_across_batches():
+    """The service scores in batches, keeping each source's last history_depth records."""
+    frame = _tank(200)
+    whole = add_history(frame, "sensor", LAGGED)
+    depth = LAGGED.history_depth()
+    batch = add_history(
+        pd.concat([frame.iloc[100 - depth : 100], frame.iloc[100:]]), "sensor", LAGGED
+    )
+    names = list(LAGGED.lag_names())
+    assert (batch.iloc[depth:][names].to_numpy() == whole.iloc[100:][names].to_numpy()).all()
+
+
+def test_relations_with_lags_predict_from_earlier_values():
+    frame = add_history(_tank(6000), "sensor", LAGGED)
+    names = list(LAGGED.feature_names("sensor"))
+    step = RelationResiduals(fields=[0, 1, 2], context=[names.index(n) for n in LAGGED.lag_names()])
+    X = frame[names].to_numpy()[30:]
+    errors = step.fit(X).transform(X)
+    # Only the three fields' errors come out; the lag features are predictors.
+    assert errors.shape == (len(X), 3)
+    # The level is predicted from the valve's and its own earlier values, so its
+    # error is a small fraction of what the valve now explains; without the
+    # ridge penalty, which shrinks the strongly related lags, it is the noise.
+    same_time = RelationResiduals(fields=[0, 1, 2]).fit(X).transform(X)
+    assert errors[:, 1].std() < same_time[:, 1].std() / 10
+    exact = RelationResiduals(fields=[0, 1, 2], context=step.context, ridge=0.0)
+    assert exact.fit(X).transform(X)[:, 1].std() == pytest.approx(0.05, abs=0.005)
+
+
+def test_a_level_replayed_from_another_time_is_seen_through_dynamics():
+    train = _tank(20000, seed=1)
+    probe = _tank(1200, seed=2)
+    # The attack: the level reading is replayed from an earlier, normal stretch,
+    # so it stays plausible and smooth, but no longer follows the valve.
+    attacked = probe.copy()
+    attacked.loc[600:899, "flow"] = probe.loc[100:399, "flow"].to_numpy()
+    flagged = {}
+    for name, features in (("relations", RELATIONS), ("dynamics", LAGGED)):
+        pipeline, _ = fit_layer("sensor", DETECTION, train, features)
+        flags = pipeline.predict(attacked) == -1
+        flagged[name] = (flags[600:900].mean(), np.delete(flags, range(600, 931)).mean())
+    assert flagged["dynamics"][0] > 3 * flagged["relations"][0]
+    assert flagged["dynamics"][0] > 0.2
+    assert flagged["dynamics"][1] < 0.01
+
+
+def test_lagged_relation_pipelines_equalise_tails():
+    pipeline = build_pipeline("sensor", DETECTION, LAGGED)
+    assert list(pipeline.named_steps) == [
+        "features",
+        "impute",
+        "relations",
+        "scale",
+        "equalise",
+        "detector",
+    ]
+    names = list(LAGGED.feature_names("sensor"))
+    assert [names[i] for i in pipeline.named_steps["relations"].context] == list(LAGGED.lag_names())
+    # Without relations, lag features are ordinary features and nothing is equalised.
+    plain = build_pipeline("sensor", DETECTION, replace(LAGGED, relations=None))
+    assert "equalise" not in plain.named_steps
+
+
+def test_tail_scaler():
+    X = np.column_stack([np.arange(10001.0), np.zeros(10001), -np.arange(10001.0) * 3])
+    step = TailScaler(quantile=0.5).fit(X)
+    assert step.reach_ == pytest.approx([5000, 1, 15000])
+    assert step.transform(X)[-1] == pytest.approx([2, 0, -2])
+
+
+def test_lagged_relation_models_are_checked(tmp_path):
+    train = _tank(800)
+    path = str(tmp_path / "sensor_model.skops")
+    bundle = train_layer(
+        "sensor", train, DETECTION, model_path=path, signer=SIGNER, features=LAGGED
+    )
+    assert load_layer_model("sensor", path, trusted_keys=TRUSTED, features=LAGGED)
+    # The same model without its equalising step.
+    steps = [(n, s) for n, s in bundle["pipeline"].steps if n != "equalise"]
+    from sklearn.pipeline import Pipeline
+
+    save_model(Pipeline(steps), path, signer=SIGNER, metadata=bundle_metadata(bundle))
+    with pytest.raises(ModelMismatchError) as info:
+        load_layer_model("sensor", path, trusted_keys=TRUSTED, features=LAGGED)
+    assert info.value.reason == "bundle_mismatch"

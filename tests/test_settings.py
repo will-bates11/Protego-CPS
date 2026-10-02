@@ -384,6 +384,9 @@ def test_detector_defaults_follow_the_detector():
     deviation = load(DB_MOCK="true", DETECTOR_CONTAMINATION="", CORRELATION_ALPHA="")
     assert deviation.detection["contamination"] == 0.0003
     assert deviation.correlation["alpha"] == 1e-9
+    assert load(DB_MOCK="true", DETECTOR_CONTAMINATION="0.00003").detection["contamination"] == 3e-5
+    with pytest.raises(ConfigError, match="DETECTOR_CONTAMINATION must be between"):
+        load(DB_MOCK="true", DETECTOR_CONTAMINATION="0.0000001")
     explicit = load(DB_MOCK="true", DETECTOR_CONTAMINATION="0.001", CORRELATION_ALPHA="auto")
     assert explicit.detection["contamination"] == 0.001 and explicit.correlation["alpha"] == "auto"
     with pytest.raises(ConfigError, match="cannot be auto"):

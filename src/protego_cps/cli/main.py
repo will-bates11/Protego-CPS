@@ -768,7 +768,9 @@ def parse_args(argv=None):
         action="store_true",
         help="download the dataset first and verify its pinned checksums (HAI and BATADAL)",
     )
-    evaluate_parser.add_argument("--version", help="dataset version (HAI: 21.03 or 22.04)")
+    evaluate_parser.add_argument(
+        "--version", help="dataset version (HAI: 20.07, 21.03, 22.04 or 23.05)"
+    )
     evaluate_parser.add_argument(
         "--train-max-records",
         type=_positive_int,

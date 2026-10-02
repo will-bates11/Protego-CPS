@@ -148,10 +148,10 @@ def hai_fixture(tmp_path, monkeypatch):
         with gzip.open(path, "wt") as f:
             frame.to_csv(f, index=False)
         pinned[name] = (_sha(path), path.stat().st_size)
-    base, time_column, label, _, _ = hai.VERSIONS["21.03"]
     train = {k: v for k, v in pinned.items() if k.startswith("train")}
     test = {k: v for k, v in pinned.items() if k.startswith("test")}
-    monkeypatch.setitem(hai.VERSIONS, "21.03", (base, time_column, label, train, test))
+    layout = hai.VERSIONS["21.03"]._replace(train=train, test=test)
+    monkeypatch.setitem(hai.VERSIONS, "21.03", layout)
     return tmp_path / "data"
 
 
@@ -184,15 +184,106 @@ def test_hai_refuses_a_file_that_does_not_match_its_checksum(hai_fixture):
 def test_hai_reports_missing_files(tmp_path):
     with pytest.raises(DatasetError, match="Pass --download"):
         hai.load(str(tmp_path))
-    with pytest.raises(ValueError, match="21.03, 22.04"):
+    with pytest.raises(ValueError, match="20.07, 21.03, 22.04, 23.05"):
         hai.load(str(tmp_path), "19.01")
 
 
 def test_hai_pins_every_published_file():
-    for version, (_, _, _, train, test) in hai.VERSIONS.items():
-        assert train and test, version
-        for name, (sha, size) in {**train, **test}.items():
+    for version, layout in hai.VERSIONS.items():
+        assert layout.train and layout.test, version
+        for name, (sha, size) in {**layout.train, **layout.test}.items():
             assert len(sha) == 64 and int(sha, 16) >= 0 and size > 1_000_000, name
+        for label_file in layout.labels.values():
+            sha, size = hai.LABEL_FILES[label_file]
+            assert len(sha) == 64 and size > 100_000, label_file
+
+
+def _pin(directory, files, write):
+    pinned = {}
+    for name, frame in files.items():
+        path = directory / name
+        write(frame, path)
+        pinned[name] = (_sha(path), path.stat().st_size)
+    return pinned
+
+
+def test_hai_semicolon_separated_version(tmp_path, monkeypatch):
+    rng = np.random.default_rng(2)
+    directory = tmp_path / "hai-20.07"
+    directory.mkdir()
+    files = {
+        "train1.csv.gz": _hai_frame(1200, rng, START),
+        "test1.csv.gz": _hai_frame(1200, rng, START + pd.Timedelta(days=1), attacks=((100, 159),)),
+    }
+
+    def write(frame, path):
+        with gzip.open(path, "wt") as f:
+            frame.to_csv(f, index=False, sep=";")
+
+    pinned = _pin(directory, files, write)
+    layout = hai.VERSIONS["20.07"]._replace(
+        train={"train1.csv.gz": pinned["train1.csv.gz"]},
+        test={"test1.csv.gz": pinned["test1.csv.gz"]},
+    )
+    monkeypatch.setitem(hai.VERSIONS, "20.07", layout)
+    dataset = hai.load(str(tmp_path), "20.07")
+    assert dataset.stages == {"p1": ["p1_lit01", "p1_ft01", "p1_const"], "p2": ["p2_sit01"]}
+    assert int(dataset.test["attack"].sum()) == 60 and len(dataset.train) == 1200
+
+
+def _labelled_version(tmp_path, monkeypatch, label_times):
+    """A 23.05-style directory: readings without labels, labels in separate files."""
+    rng = np.random.default_rng(3)
+    directory = tmp_path / "hai-23.05"
+    directory.mkdir(exist_ok=True)
+    frames = {
+        "hai-train1.csv": _hai_frame(1200, rng, START),
+        "hai-test1.csv": _hai_frame(1200, rng, START + pd.Timedelta(days=1), attacks=((60, 179),)),
+    }
+    for frame in frames.values():
+        frame.rename(columns={"time": "timestamp"}, inplace=True)
+    test = frames["hai-test1.csv"]
+    labels = pd.DataFrame({"timestamp": label_times(test["timestamp"]), "label": test["attack"]})
+    readings = {
+        name: f.drop(columns=[c for c in f if c.startswith("attack")]) for name, f in frames.items()
+    }
+    pinned = _pin(directory, readings, lambda f, p: f.to_csv(p, index=False))
+    label_pin = _pin(directory, {"label-test1.csv": labels}, lambda f, p: f.to_csv(p, index=False))
+    layout = hai.VERSIONS["23.05"]._replace(
+        train={"hai-train1.csv": pinned["hai-train1.csv"]},
+        test={"hai-test1.csv": pinned["hai-test1.csv"]},
+        labels={"hai-test1.csv": "label-test1.csv"},
+    )
+    monkeypatch.setitem(hai.VERSIONS, "23.05", layout)
+    monkeypatch.setitem(hai.LABEL_FILES, "label-test1.csv", label_pin["label-test1.csv"])
+    return tmp_path
+
+
+def test_hai_labels_in_separate_files(tmp_path, monkeypatch):
+    path = _labelled_version(tmp_path, monkeypatch, lambda times: times)
+    dataset = hai.load(str(path), "23.05")
+    assert int(dataset.test["attack"].sum()) == 120
+    assert "label-test1.csv" in dataset.files
+
+
+def test_hai_label_times_written_to_the_minute(tmp_path, monkeypatch):
+    # As in 23.05's label-test2.csv: "2021-01-02 0:01".
+    def to_minute(times):
+        parsed = pd.to_datetime(times)
+        return (
+            parsed.dt.strftime("%Y-%m-%d ") + parsed.dt.hour.astype(str) + parsed.dt.strftime(":%M")
+        )
+
+    path = _labelled_version(tmp_path, monkeypatch, to_minute)
+    assert int(hai.load(str(path), "23.05").test["attack"].sum()) == 120
+
+
+def test_hai_refuses_labels_that_do_not_match_the_readings(tmp_path, monkeypatch):
+    shifted = _labelled_version(
+        tmp_path, monkeypatch, lambda times: pd.to_datetime(times) + pd.Timedelta(seconds=90)
+    )
+    with pytest.raises(DatasetError, match="does not match the rows"):
+        hai.load(str(shifted), "23.05")
 
 
 # BATADAL, SWaT and WADI formats
@@ -360,7 +451,13 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
     dataset = hai.load(str(hai_fixture))
     report = evaluate_dataset(dataset, DETECTION, {"alpha": "auto"}, train_max_records=4000)
     assert report["dataset"]["attacks"] == 3 and report["dataset"]["test_days"] > 0
-    assert set(report["configurations"]) == {"per_record", "history", "per_stage", "relations"}
+    assert set(report["configurations"]) == {
+        "per_record",
+        "history",
+        "per_stage",
+        "relations",
+        "dynamics",
+    }
     for name, result in report["configurations"].items():
         events = result["events"]
         assert events["attacks_detected"] == 3, name
