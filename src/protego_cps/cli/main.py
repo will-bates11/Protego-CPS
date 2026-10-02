@@ -755,7 +755,7 @@ def parse_args(argv=None):
     )
     evaluate_parser.add_argument(
         "--dataset",
-        choices=("hai", "batadal", "swat", "wadi"),
+        choices=("hai", "batadal", "skab", "tep", "swat", "wadi"),
         help="evaluate on a public CPS dataset instead of synthetic data",
     )
     evaluate_parser.add_argument(
@@ -766,7 +766,7 @@ def parse_args(argv=None):
     evaluate_parser.add_argument(
         "--download",
         action="store_true",
-        help="download the dataset first and verify its pinned checksums (HAI and BATADAL)",
+        help="download the dataset first and verify its pinned checksums (all but SWaT and WADI)",
     )
     evaluate_parser.add_argument(
         "--version", help="dataset version (HAI: 20.07, 21.03, 22.04 or 23.05)"

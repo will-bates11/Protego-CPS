@@ -69,6 +69,10 @@ MAX_DECIMALS = 9
 # together, whereas single round values, such as setpoints, are exact.
 COARSER = 1000.0
 COARSE_SHARE = 0.5
+# The training regime of a relation model: each input between its 0.05th and
+# 99.95th percentiles in training, widened by a tenth of that span each side.
+ENVELOPE_QUANTILE = 0.0005
+ENVELOPE_MARGIN = 0.1
 
 
 def reading_steps(values):
@@ -119,15 +123,28 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
     that rounding those readings can explain, half a grid step each times its
     weight in the error, and only the excess counts.
 
+    Relations learned in one operating regime need not hold in another: a
+    plant that moves, in normal operation, to values its training data never
+    reached would get large errors on every record. A record with any input
+    outside the training regime (see ENVELOPE_QUANTILE) is therefore not
+    judged by relations; each field's error becomes its distance from its
+    training median in its own interquartile ranges, expressed in the units
+    of its relation error: the record is judged as a model of values alone
+    would judge it. Far-out values still stand out, while a modest move to a
+    new regime does not. With envelope False, relations judge every record.
+
     :param fields: Column positions of the fields.
     :param context: Column positions of predictor-only columns (lag features).
     :param ridge: Penalty relative to the standardized inputs' variance.
     """
 
-    def __init__(self, fields=(), context=(), ridge: float = RELATIONS_RIDGE):
+    def __init__(
+        self, fields=(), context=(), ridge: float = RELATIONS_RIDGE, envelope: bool = True
+    ):
         self.fields = fields
         self.context = context
         self.ridge = ridge
+        self.envelope = envelope
 
     def _split(self, X):
         """:return: (fields followed by context columns, the other columns)."""
@@ -153,6 +170,17 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
         precision = np.linalg.inv(covariance + self.ridge * np.eye(len(covariance)))
         # One row per field: its error from all fields and context columns.
         self.weights_ = precision[:targets] / np.diag(precision)[:targets, None]
+        if self.envelope:
+            low = np.quantile(values, ENVELOPE_QUANTILE, axis=0)
+            high = np.quantile(values, 1 - ENVELOPE_QUANTILE, axis=0)
+            pad = ENVELOPE_MARGIN * np.maximum(high - low, 1e-12)
+            self.envelope_low_, self.envelope_high_ = low - pad, high + pad
+            errors = (standardized @ self.weights_.T) * self.spread_[:targets]
+            error_iqr = np.subtract(*np.percentile(errors, [75, 25], axis=0))
+            field_iqr = np.subtract(*np.percentile(values[:, :targets], [75, 25], axis=0))
+            self.median_ = np.median(values[:, :targets], axis=0)
+            # Distance from the median, in field IQRs, in relation-error units.
+            self.outside_scale_ = np.maximum(error_iqr, 1e-12) / np.maximum(field_iqr, 1e-12)
         # Typical grid step of each field's non-zero training readings.
         steps = reading_steps(values)
         self.resolution_ = np.full(values.shape[1], 10.0**-MAX_DECIMALS)
@@ -187,11 +215,27 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
         weight = np.abs(self.weights_) * self.spread_[:targets, None] / self.spread_[None, :]
         return 0.5 * rounded @ weight.T
 
+    def outside_records(self, X):
+        """Per record, whether any input lies outside the training regime."""
+        values, _ = self._split(X)
+        return self._outside(values)
+
+    def _outside(self, values):
+        low = getattr(self, "envelope_low_", None)
+        if low is None:
+            # Fitted without an envelope, or before the regime was recorded.
+            return np.zeros(len(values), dtype=bool)
+        return ((values < low) | (values > self.envelope_high_)).any(axis=1)
+
     def transform(self, X):
         values, others = self._split(X)
+        targets = self.weights_.shape[0]
         standardized = (values - self.mean_) / self.spread_
-        errors = (standardized @ self.weights_.T) * self.spread_[: self.weights_.shape[0]]
+        errors = (standardized @ self.weights_.T) * self.spread_[:targets]
         errors = np.sign(errors) * np.maximum(np.abs(errors) - self._rounding(values), 0.0)
+        outside = self._outside(values)
+        if outside.any():
+            errors[outside] = (values[outside, :targets] - self.median_) * self.outside_scale_
         return np.hstack([errors, others])
 
 

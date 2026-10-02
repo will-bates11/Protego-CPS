@@ -454,3 +454,125 @@ def test_lagged_relation_models_are_checked(tmp_path):
     with pytest.raises(ModelMismatchError) as info:
         load_layer_model("sensor", path, trusted_keys=TRUSTED, features=LAGGED)
     assert info.value.reason == "bundle_mismatch"
+
+
+# The training regime (issue #59)
+
+
+def _plant(n, seed):
+    """The process with a pressure that spikes now and then, as plant tags do."""
+    frame = _process(n, seed)
+    frame["pressure"] = 5 + np.random.default_rng(seed + 50).standard_t(2, n) * 0.5
+    return frame
+
+
+def _new_regime(train, n=600, seed=2, beyond=3.0, offset=30.0):
+    """Normal operation in a regime training never saw: the valve runs higher, and
+    the flow relates to it differently there."""
+    frame = _plant(n, seed)
+    rng = np.random.default_rng(seed + 7)
+    frame["valve"] = train["valve"].max() + beyond + rng.normal(0, 0.5, n)
+    frame["flow"] = 3 * (frame["valve"] - 50) + 20 - offset + rng.normal(0, 0.3, n)
+    return frame
+
+
+def test_a_move_to_an_untrained_regime_is_judged_by_values():
+    train = _plant(6000, seed=1)
+    moved = _new_regime(train)
+    flagged = {}
+    for name, features in (
+        ("values", VALUES),
+        ("relations", RELATIONS),
+        ("unchecked", replace(RELATIONS, relation_envelope=False)),
+    ):
+        pipeline, _ = fit_layer("sensor", DETECTION, train, features)
+        flagged[name] = (pipeline.predict(moved) == -1).mean()
+    # Relations learned in one regime fail in the other, unless such records
+    # are judged as values are.
+    assert flagged["unchecked"] > 0.9
+    assert flagged["relations"] <= flagged["values"] + 0.05 < 0.1
+    # Far outside the regime, values still stand out.
+    pipeline, _ = fit_layer("sensor", DETECTION, train, RELATIONS)
+    assert (pipeline.predict(_new_regime(train, beyond=60.0)) == -1).mean() > 0.9
+
+
+def test_records_outside_the_regime_get_value_errors():
+    train = _matrix(_plant(6000, seed=1))
+    step = RelationResiduals(fields=[0, 1, 2]).fit(train)
+    unchecked = RelationResiduals(fields=[0, 1, 2], envelope=False).fit(train)
+    probe = train[:4].copy()
+    probe[2:, 0] = step.envelope_high_[0] + 1.0
+    outside = step.outside_records(probe)
+    assert outside.tolist() == [False, False, True, True]
+    errors = step.transform(probe)
+    # Inside the regime, relations judge; outside it, each field's distance from
+    # its median, in its interquartile ranges, in relation-error units.
+    assert errors[:2] == pytest.approx(unchecked.transform(probe)[:2])
+    assert errors[2:] == pytest.approx((probe[2:] - step.median_) * step.outside_scale_)
+    assert not unchecked.outside_records(probe).any()
+    assert not hasattr(unchecked, "envelope_low_")
+    # The regime spans the training values with a tenth of their span to spare.
+    span = np.quantile(train[:, 0], 0.9995) - np.quantile(train[:, 0], 0.0005)
+    assert step.envelope_high_[0] == pytest.approx(np.quantile(train[:, 0], 0.9995) + span / 10)
+
+
+def test_relation_envelope_option():
+    unchecked = parse_features(
+        '{"sensor": {"fields": ["valve", "flow", "pressure"], "relations": "linear", '
+        '"relation_envelope": false}}'
+    )["sensor"]
+    assert unchecked == replace(RELATIONS, relation_envelope=False)
+    assert unchecked.as_dict()["relation_envelope"] is False
+    assert LayerFeatures.from_dict(unchecked.as_dict()) == unchecked
+    # The default keeps the stored form of earlier definitions.
+    assert "relation_envelope" not in RELATIONS.as_dict()
+    assert build_pipeline("sensor", DETECTION, unchecked).named_steps["relations"].envelope is False
+    with pytest.raises(ValueError, match='relation_envelope needs "relations"'):
+        parse_features('{"sensor": {"relation_envelope": false}}')
+    with pytest.raises(ValueError, match="relation_envelope must be true or false"):
+        parse_features('{"sensor": {"relations": "linear", "relation_envelope": "no"}}')
+
+
+def test_records_outside_the_regime_are_counted_and_reported_once(storage, tmp_path, caplog):
+    sensor = replace(DEFAULTS["sensor"], relations="linear")
+    features = {**DEFAULTS, "sensor": sensor}
+    rng = np.random.default_rng(0)
+    start = pd.Timestamp("2026-01-01 12:00")
+    for layer in LAYERS:
+        records = pd.DataFrame(synthetic.normal_records(layer, 2000, rng))
+        records["timestamp"] = start - pd.Timedelta(hours=1)
+        train_layer(
+            layer,
+            records,
+            DETECTION,
+            model_path=model_path(str(tmp_path), layer),
+            signer=SIGNER,
+            features=features[layer],
+        )
+    normal = synthetic.normal_records("sensor", 20, rng)
+    shifted = [
+        {**r, "sensor_1": r["sensor_1"] * 10} for r in synthetic.normal_records("sensor", 15, rng)
+    ]
+    for i, record in enumerate(normal + shifted):
+        record["timestamp"] = (start + pd.Timedelta(seconds=i)).to_pydatetime()
+    storage.insert_records("sensor", normal + shifted)
+    correlation = {"window_seconds": 60, "min_layers": 2, "alpha": "auto", "mode": "tumbling"}
+    service = DetectionService(
+        storage,
+        str(tmp_path),
+        TRUSTED,
+        correlation,
+        clock=lambda: start.to_pydatetime(),
+        features=features,
+    )
+    with caplog.at_level("WARNING"):
+        service.run_cycle()
+        assert metrics.RELATION_OUTSIDE.value(layer="sensor") == 15
+        storage.insert_records(
+            "sensor",
+            [{**shifted[0], "timestamp": (start + pd.Timedelta(minutes=5)).to_pydatetime()}],
+        )
+        service.run_cycle()
+    assert metrics.RELATION_OUTSIDE.value(layer="sensor") == 16
+    warnings = [r for r in caplog.records if "outside the range" in r.getMessage()]
+    assert len(warnings) == 1 and "15 sensor records" in warnings[0].getMessage()

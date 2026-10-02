@@ -193,6 +193,7 @@ def build_pipeline(
                 RelationResiduals(
                     fields=list(range(len(definition.fields))),
                     context=[names.index(name) for name in definition.lag_names()],
+                    envelope=definition.relation_envelope,
                 ),
             )
         )
@@ -209,7 +210,8 @@ def score_records(pipeline: Pipeline, df: pd.DataFrame) -> pd.DataFrame:
     :return: DataFrame with the input's id, timestamp and source_id (when present), "score"
         (lower is more anomalous; negative means anomalous) and "is_anomaly". Pipelines
         with relations add "rounded": whether the record's readings were reported more
-        coarsely than in training (see RelationResiduals).
+        coarsely than in training, and "outside": whether any reading lay outside the
+        training regime, so relations did not judge it (see RelationResiduals).
     """
     result = pd.DataFrame(index=df.index)
     for column in ("id", "timestamp", "source_id"):
@@ -225,6 +227,7 @@ def score_records(pipeline: Pipeline, df: pd.DataFrame) -> pd.DataFrame:
         position = list(pipeline.named_steps).index("relations")
         inputs = pipeline[:position].transform(df)
         result["rounded"] = pipeline.named_steps["relations"].rounded_records(inputs)
+        result["outside"] = pipeline.named_steps["relations"].outside_records(inputs)
     return result
 
 
