@@ -732,7 +732,8 @@ def parse_args(argv=None):
     )
     demo.add_argument("--seed", type=int, default=0)
     evaluate_parser = commands.add_parser(
-        "evaluate", help="measure detection quality on synthetic labelled data"
+        "evaluate",
+        help="measure detection quality on synthetic labelled data or a public CPS dataset",
     )
     evaluate_parser.add_argument("--seed", type=int, default=0)
     evaluate_parser.add_argument("--windows", type=_positive_int, default=500)

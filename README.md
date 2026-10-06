@@ -5,19 +5,19 @@ Protego CPS detects anomalies across the layers of a cyber-physical system (sens
 ## Features
 
 - Validated, at-least-once Kafka ingestion (plaintext, TLS or SASL) with batched PostgreSQL storage and versioned schema migrations
-- One unsupervised detector per layer (Isolation Forest or One-Class SVM) with a threshold calibrated on held-out training data, optionally with separate models per device class
-- Signed model files, verified before loading and reloaded automatically when retrained
-- Per-source cross-layer correlation that reports findings with a severity, stored in PostgreSQL and optionally published to a Kafka alert topic
+- One unsupervised model per layer with a threshold calibrated on held-out training data: by default each record is judged by its most deviant feature; optionally each tag is judged by what the other tags, now and a few records earlier, imply (relations), or by Isolation Forest or One-Class SVM; optionally with separate models per device class
+- Model files signed with Ed25519 and loaded without pickle, verified before loading and reloaded automatically when retrained
+- Per-source cross-layer correlation that reports findings with a severity, grouped into incidents, stored in PostgreSQL and optionally published, at least once, to a Kafka alert topic
 - Health, readiness and Prometheus metrics endpoints
-- Synthetic labelled attack scenarios for a demonstration and a repeatable quality evaluation
+- Synthetic labelled attack scenarios for a demonstration and a repeatable quality evaluation, and an evaluation harness for public CPS datasets
 
 ## Architecture
 
 1. **Ingestion**: one Kafka consumer per layer validates each message and stores records in batches (PostgreSQL, or memory with `DB_MOCK=true`).
-2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, robust scaling, Isolation Forest or One-Class SVM) on recent records and saves it as a signed model.
+2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, optional relations between tags, robust scaling, detector) on recent records and saves it as a signed model.
 3. **Detection** (`protego-cps detect`): continuously scores newly stored records with the current models.
 4. **Correlation**: groups each source's anomalies into time windows (fixed by default, or sliding). A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`. A source's findings close together in time form one incident, which is alerted on when it opens and when it escalates, rather than once per window; alerts are optionally published to Kafka.
-5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios, and on public CPS datasets (HAI, BATADAL, SWaT, WADI).
+5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios, and on public CPS datasets (HAI, BATADAL, SKAB, Tennessee Eastman, SWaT, WADI).
 
 ## Quick Start
 
@@ -75,17 +75,25 @@ Then train once enough data has been ingested: `docker compose --profile train r
 src/protego_cps/
     config/               # Configuration from environment variables
     ingestion/            # Kafka consumers and message validation
-    processing/           # Feature derivation
+    processing/           # Feature derivation, detectors and relations between tags
     detection/            # Models, correlation, the detection service, alerts, evaluation
+    datasets/             # Loaders for public CPS datasets (no dataset content)
     storage/              # PostgreSQL and in-memory storage, SQL migrations
     cli/                  # Command-line entry points
     layers.py             # Layer names and fields
+    feature_config.py     # FEATURES_FILE parsing and validation
+    device_classes.py     # DEVICE_CLASSES_FILE parsing and source matching
+    findings.py           # Finding identity and merging of revisions
+    incidents.py          # Grouping findings into incidents
+    model_format.py       # skops model files and the allowed types
+    model_signing.py      # Ed25519 manifest signing and verification
     kafka_client.py       # Kafka consumer and producer construction (TLS, SASL)
     metrics.py            # Prometheus metrics
     status_server.py      # /healthz, /readyz and /metrics
     synthetic.py          # Synthetic data and attack scenarios
     logging_setup.py      # Logging configuration
 scripts/                  # Windows setup scripts and development TLS certificates
+sql/roles.sql             # Least-privilege database roles
 tests/                    # Test suite
 Dockerfile                # Container image
 docker-compose.yml        # Kafka, PostgreSQL and the application
@@ -105,9 +113,11 @@ Installing the package provides these commands:
 | `protego-cps ingest` | Ingest from Kafka without detecting, for running ingestion separately; `--layer` selects layers |
 | `protego-cps train` | Train all layer models on recently stored records |
 | `protego-cps migrate` | Apply pending database schema migrations |
-| `protego-cps prune --days N` | Delete records and findings older than N days |
+| `protego-cps prune --days N` | Delete records and findings older than N days (default `RETENTION_DAYS`) |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
-| `protego-cps evaluate` | Measure detection quality on synthetic labelled data and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features, `--dataset hai` evaluates on a public CPS dataset |
+| `protego-cps evaluate` | Measure detection quality on synthetic labelled data, or on a public dataset, and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features, `--dataset hai\|batadal\|skab\|tep\|swat\|wadi` evaluates on a public CPS dataset |
+| `protego-cps keygen --out DIR` | Create an Ed25519 key pair for signing models; `--trust FILE` also adds the public key to a trusted keys file |
+| `protego-cps models convert` | Convert pickle models of earlier versions to signed skops models, after verifying them (upgrade only) |
 | `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
 | `protego-cps-validate` | Validate configuration and create runtime directories |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
@@ -172,7 +182,7 @@ Messages that are too large (`KAFKA_MAX_MESSAGE_BYTES`), not valid UTF-8 JSON ob
 
 ## Configuration
 
-The application supports configuration via environment variables. Copy `.env.example` to `.env` and customize:
+The application is configured through environment variables. With docker compose, copy `.env.example` to `.env` and edit it; compose reads it. Otherwise export the variables (the application does not read `.env` itself):
 
 - `DB_MOCK=true` - Use the in-memory mock database (development and tests only)
 - `DB_MOCK=false` (default) - Use PostgreSQL; `DB_PASSWORD` or `DB_PASSWORD_FILE` is then required
@@ -199,7 +209,8 @@ Known limitations:
 - **Window boundaries**: with the default fixed (tumbling) windows, an attack that straddles a window boundary is split across two windows and reported as two weaker findings. `CORRELATION_MODE=sliding` avoids this at the cost of a few correlated false alarms in busy windows (see "Cross-layer correlation" in [DEPLOYMENT.md](DEPLOYMENT.md)).
 - **Persistence over single readings**: with the default detector settings a finding needs a deviation that lasts several readings in a window, or one reading twice as extreme as anything in held-out training data. A brief, moderate deviation in one reading is not reported.
 - **Relations between tags**: by default each feature is judged on its own. `"relations": "linear"` in `FEATURES_FILE` judges each tag by what the others imply, now and (with `lag` features) a few records earlier (see "Relations between tags" in [DEPLOYMENT.md](DEPLOYMENT.md)). The relations are linear and fixed at training; records outside the training regime are judged by their values instead, which keeps relation models from failing when the plant moves to a regime training did not cover, at the cost of some detection where the relations would still have held.
-- **Single detection instance**: running two `protego-cps detect` instances against one database duplicates every finding and alert. Ingestion scales separately with `protego-cps ingest`.
+- **Single detection instance**: running two `protego-cps detect` instances against one database duplicates every finding and alert (#41). Ingestion scales separately with `protego-cps ingest`.
+- **Compose database access**: the compose stack connects every service as the database owner; the least-privilege roles in `sql/roles.sql` are for manual deployments (#51).
 - **Training assumes normal data**: training on a period that contains an attack teaches the model that the attack is normal.
 - **Real plant data**: on public datasets (see "Evaluation on public datasets" in [DEPLOYMENT.md](DEPLOYMENT.md)), per-stage models with relations and lag features detect 84%, 45%, 42% and 53% of the attacks in HAI 21.03, 22.04, 23.05 and 20.07 at one to three false alarm episodes a day, and, on held-out data, every Tennessee Eastman fault except the three known to be nearly invisible, with no false alarm in 44 days. These are testbeds and a simulation; no model trained on one operating setup can judge another (SKAB, #60), so train on data that covers how the plant runs. Stages with different tags currently need separate deployments (#53).
 
