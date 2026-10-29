@@ -989,7 +989,7 @@ MODEL_SIGNING_KEY_FILE=/etc/protego/signing/model_signing_key.pem \
   protego-cps models convert --hmac-key-file /path/to/old_model_signing_key
 ```
 
-`models convert` prints one line per model (`converted` or `failed` with the reason) and exits with status 1 if any model was not converted; retrain those instead. Training also removes any pickle models it replaces. `MODEL_SIGNING_KEY_FILE` now names the Ed25519 private key; if it still points at the old secret, the trainer says so. `models convert` is the only code that unpickles a model and is never loaded by the detection service; it will be removed in the release after this one.
+`models convert` prints one line per model (`converted` or `failed` with the reason) and exits with status 1 if any model was not converted; retrain those instead. Training also removes any pickle models it replaces. `MODEL_SIGNING_KEY_FILE` now names the Ed25519 private key; if it still points at the old secret, the trainer says so. `models convert` is the only code that unpickles a model and is never loaded by the detection service; it is in 0.1.0 only and will be removed in 0.2.0 (#52), so upgrade from a version before 0.1.0 through 0.1.0, or retrain.
 
 ### Updates
 

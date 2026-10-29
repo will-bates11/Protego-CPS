@@ -11,8 +11,8 @@ pipeline as a skops model with a new signed manifest. Models that do not
 verify are reported and left alone.
 
 This is the only code that unpickles models. The detection service never
-imports it (tests/test_model_format.py checks), and it will be removed in the
-release after the one that introduced skops models.
+imports it (tests/test_model_format.py checks). It ships in 0.1.0, the release
+that introduced skops models, and is removed in 0.2.0 (issue #52).
 """
 
 import hashlib
