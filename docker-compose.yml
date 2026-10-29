@@ -49,6 +49,8 @@ x-app-environment: &app-environment
   ALERT_MIN_SEVERITY: ${ALERT_MIN_SEVERITY:-medium}
   ALERT_MAX_AGE_HOURS: ${ALERT_MAX_AGE_HOURS:-24}
   ALERT_INCIDENT_GAP_WINDOWS: ${ALERT_INCIDENT_GAP_WINDOWS:-1}
+  TRAINING_RANGE_WARN_SHARE: ${TRAINING_RANGE_WARN_SHARE:-0.5}
+  TRAINING_RANGE_WARN_MINUTES: ${TRAINING_RANGE_WARN_MINUTES:-60}
   # Retention is the pruner's job (profile "retention"); the other roles cannot delete.
   RETENTION_DAYS: "0"
   # Status endpoints stay inside the container unless published.

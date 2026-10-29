@@ -177,6 +177,12 @@ OUTSIDE_TRAINING = counter(
     "Records scored with a reading outside the range of the model's training data.",
     ["layer"],
 )
+SOURCES_OUTSIDE_TRAINING = gauge(
+    "protego_sources_outside_training",
+    "Sources whose records keep running outside the model's training range "
+    "(TRAINING_RANGE_WARN_SHARE over TRAINING_RANGE_WARN_MINUTES).",
+    ["layer"],
+)
 RECORD_ANOMALIES = counter(
     "protego_record_anomalies_total", "Records scored as anomalous.", ["layer"]
 )

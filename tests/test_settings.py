@@ -405,3 +405,31 @@ def test_build_commit():
 def test_invalid_build_commit_rejected(value):
     with pytest.raises(ConfigError, match="PROTEGO_BUILD_COMMIT"):
         load(DB_MOCK="true", PROTEGO_BUILD_COMMIT=value)
+
+
+def test_training_range_warning_settings():
+    service = load(DB_MOCK="true").service
+    assert service["training_range_warn_share"] == 0.5
+    assert service["training_range_warn_minutes"] == 60.0
+    service = load(
+        DB_MOCK="true", TRAINING_RANGE_WARN_SHARE="0.8", TRAINING_RANGE_WARN_MINUTES="15"
+    ).service
+    assert (service["training_range_warn_share"], service["training_range_warn_minutes"]) == (
+        0.8,
+        15.0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("TRAINING_RANGE_WARN_SHARE", "0"),
+        ("TRAINING_RANGE_WARN_SHARE", "1.5"),
+        ("TRAINING_RANGE_WARN_MINUTES", "0.5"),
+        ("TRAINING_RANGE_WARN_MINUTES", "20000"),
+        ("TRAINING_RANGE_WARN_MINUTES", "soon"),
+    ],
+)
+def test_invalid_training_range_warning_settings_rejected(name, value):
+    with pytest.raises(ConfigError, match=name):
+        load(DB_MOCK="true", **{name: value})

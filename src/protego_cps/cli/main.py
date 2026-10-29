@@ -394,6 +394,8 @@ def _service(storage, trusted_keys, model_dir=None):
         device_classes=DEVICE_CLASSES,
         features=FEATURES,
         incident_gap_windows=ALERTS["incident_gap_windows"],
+        training_range_warn_share=SERVICE["training_range_warn_share"],
+        training_range_warn_minutes=SERVICE["training_range_warn_minutes"],
     )
 
 
@@ -694,6 +696,8 @@ def _evaluate_dataset(args):
         CORRELATION,
         window_seconds=args.window_seconds,
         train_max_records=args.train_max_records or SERVICE["train_max_records"],
+        warn_minutes=SERVICE["training_range_warn_minutes"],
+        warn_share=SERVICE["training_range_warn_share"],
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return EXIT_OK

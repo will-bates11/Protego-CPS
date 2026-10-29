@@ -159,7 +159,7 @@ def test_readings_outside_the_training_range_are_counted_and_reported_once(
 ):
     service, rng = _service(storage, tmp_path)
     _store(storage, rng, 20, 15)
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("INFO"):
         service.run_cycle()
         assert metrics.OUTSIDE_TRAINING.value(layer="sensor") == 15
         _store(storage, rng, 0, 1, offset=300)
@@ -167,18 +167,20 @@ def test_readings_outside_the_training_range_are_counted_and_reported_once(
     assert metrics.OUTSIDE_TRAINING.value(layer="sensor") == 16
     # Values-only models have no relation regime.
     assert metrics.RELATION_OUTSIDE.value(layer="sensor") == 0
-    warnings = [r.getMessage() for r in caplog.records if "outside the range" in r.getMessage()]
-    assert len(warnings) == 1
-    assert "15 of 35 sensor records" in warnings[0] and "(most often sensor_2)" in warnings[0]
+    notes = [r for r in caplog.records if "outside the range" in r.getMessage()]
+    # The first records are noted once; a short burst is no lasting move (#74).
+    assert len(notes) == 1 and notes[0].levelname == "INFO"
+    assert "15 of 35 sensor records" in notes[0].getMessage()
+    assert metrics.SOURCES_OUTSIDE_TRAINING.value(layer="sensor") == 0
     # The flags are counted only: correlation never sees them.
     for frame in service._pending["sensor"]:
         assert "outside_training" not in frame and "outside_fields" not in frame
 
 
-def test_a_retrained_model_warns_afresh(storage, tmp_path, caplog):
+def test_a_retrained_model_notes_afresh(storage, tmp_path, caplog):
     service, rng = _service(storage, tmp_path)
     _store(storage, rng, 5, 5)
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("INFO"):
         service.run_cycle()
         records = pd.DataFrame(synthetic.normal_records("sensor", 2000, rng))
         records["timestamp"] = START - pd.Timedelta(minutes=30)
@@ -240,3 +242,14 @@ def test_evaluation_reports_normal_readings_outside_the_training_range():
     assert same["configurations"]["per_record"]["records"]["normal_outside_training"] < 0.01
     assert moved["configurations"]["per_record"]["records"]["normal_outside_training"] > 0.99
     json.dumps(moved)
+
+
+def test_evaluation_counts_the_sources_that_would_be_warned_about():
+    options = {"configurations": ("per_record",), "warn_minutes": 10.0}
+    same = evaluate_dataset(_dataset(0.0), DETECTION, {"alpha": "auto"}, **options)
+    moved = evaluate_dataset(_dataset(30.0), DETECTION, {"alpha": "auto"}, **options)
+    for report, warned in ((same, 0), (moved, 1)):
+        records = report["configurations"]["per_record"]["records"]
+        assert records["normal_sources"] == 1
+        assert records["normal_sources_warned_outside_training"] == warned
+    assert moved["parameters"]["training_range_warn_minutes"] == 10.0

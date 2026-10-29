@@ -30,7 +30,9 @@ Six configurations are compared:
 
 Metrics are reported per reading (a reading is flagged when any model flagged
 it), with the share of normal readings outside the training range of the
-model that scores them (operation the models never saw), and per attack: the
+model that scores them (operation the models never saw) and how many sources
+the detection service would warn about for running outside it on normal data
+(see OutsideShare), and per attack: the
 share of attacks with a finding while they ran or within one window after,
 the time from an attack's start to the end of the first such window (when the
 finding can be stored), and findings outside any attack per day of test data.
@@ -47,6 +49,7 @@ from protego_cps import incidents
 from protego_cps.datasets import Dataset
 from protego_cps.datasets.common import attack_events
 from protego_cps.detection.correlation import correlate
+from protego_cps.detection.outside_share import BUCKETS, OutsideShare
 from protego_cps.feature_config import LayerFeatures, parse_features
 from protego_cps.processing.features import (
     add_history,
@@ -248,6 +251,31 @@ def record_metrics(truth, flagged):
     }
 
 
+def warned_sources(records, outside, period_seconds, share):
+    """
+    The sources the detection service would warn about for running outside the
+    training range, replaying records in time order through OutsideShare.
+    :param records: Scored records with source_id and timestamp.
+    :param outside: Per record, whether a reading was outside the training range.
+    """
+    tracker = OutsideShare(period_seconds, share)
+    frame = pd.DataFrame(
+        {
+            "source": records["source_id"].to_numpy(),
+            "timestamp": pd.to_datetime(records["timestamp"]).to_numpy(),
+            "outside": np.asarray(outside, dtype=bool),
+        }
+    ).sort_values("timestamp", kind="stable")
+    seconds = (frame["timestamp"] - pd.Timestamp(0)).dt.total_seconds()
+    warned = set()
+    # Chunks of one bucket, so the share is checked as the service would check it.
+    for _, chunk in frame.groupby(np.floor(seconds / (period_seconds / BUCKETS)), sort=True):
+        for change in tracker.add(chunk["source"], chunk["timestamp"], chunk["outside"]):
+            if change.reported:
+                warned.add(change.source)
+    return warned
+
+
 def _share(values):
     return round(float(np.mean(values)), 4) if len(values) else 0.0
 
@@ -266,11 +294,15 @@ def evaluate_configuration(
     window_seconds: int,
     train_max_records: int,
     history_records: int,
+    warn_minutes: float = 60.0,
+    warn_share: float = 0.5,
 ) -> dict[str, Any]:
     definitions = model_definitions(dataset, configuration, history_records)
     test = dataset.test.reset_index(drop=True)
     flagged = np.zeros(len(test), dtype=bool)
     outside = np.zeros(len(test), dtype=bool)
+    normal = ~test["attack"].to_numpy(dtype=bool)
+    sources, warned = 0, 0
     scored_parts, calibrations = [], {}
     for source, features in definitions.items():
         logger.info(
@@ -285,7 +317,17 @@ def evaluate_configuration(
         records = _records(test, source, features)
         scored = score_records(pipeline, records)
         flagged |= scored["is_anomaly"].to_numpy(dtype=bool)
-        outside |= outside_training(records, training_range(LAYER, train, features)).any(axis=1)
+        model_outside = np.asarray(
+            outside_training(records, training_range(LAYER, train, features)).any(axis=1),
+            dtype=bool,
+        )
+        outside |= model_outside
+        # Normal data only: warnings there are about operation, not attacks. A
+        # deployed service sees each stage as one source over time, across the
+        # dataset's files, so the replay does too.
+        replay = records[normal].assign(source_id=source)
+        sources += 1
+        warned += len(warned_sources(replay, model_outside[normal], warn_minutes * 60, warn_share))
         scored_parts.append(scored)
         for segment_source in scored["source_id"].unique():
             calibrations[segment_source] = calibration
@@ -311,7 +353,9 @@ def evaluate_configuration(
         },
         "records": {
             **record_metrics(test["attack"], flagged),
-            "normal_outside_training": _share(outside[~test["attack"].to_numpy(dtype=bool)]),
+            "normal_outside_training": _share(outside[normal]),
+            "normal_sources_warned_outside_training": warned,
+            "normal_sources": sources,
         },
         "findings": len(findings),
         "events": event_metrics(
@@ -328,12 +372,16 @@ def evaluate_dataset(
     train_max_records: int = 200_000,
     history_records: int = 20,
     configurations: tuple[str, ...] = CONFIGURATIONS,
+    warn_minutes: float = 60.0,
+    warn_share: float = 0.5,
 ) -> dict[str, Any]:
     """
     Train on the dataset's attack-free split and evaluate on its labelled split.
     :param window_seconds: Correlation window; the dataset's default when None.
     :param train_max_records: Training records per model, evenly spaced over the split.
     :param history_records: Readings in the rolling history features.
+    :param warn_minutes: TRAINING_RANGE_WARN_MINUTES, for the sources that would be warned about.
+    :param warn_share: TRAINING_RANGE_WARN_SHARE, likewise.
     """
     window = window_seconds or dataset.window_seconds
     report: dict[str, Any] = {
@@ -355,6 +403,8 @@ def evaluate_dataset(
             "train_max_records": train_max_records,
             "history_records": history_records,
             "min_layers": 1,
+            "training_range_warn_minutes": warn_minutes,
+            "training_range_warn_share": warn_share,
         },
         "notes": [SINGLE_LAYER_NOTE],
     }
@@ -369,5 +419,7 @@ def evaluate_dataset(
             window,
             train_max_records,
             history_records,
+            warn_minutes,
+            warn_share,
         )
     return report
