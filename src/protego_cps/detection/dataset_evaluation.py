@@ -29,10 +29,11 @@ Six configurations are compared:
   ("relation_envelope": false).
 
 Metrics are reported per reading (a reading is flagged when any model flagged
-it) and per attack: the share of attacks with a finding while they ran or
-within one window after, the time from an attack's start to the end of the
-first such window (when the finding can be stored), and findings outside any
-attack per day of test data.
+it), with the share of normal readings outside the training range of the
+model that scores them (operation the models never saw), and per attack: the
+share of attacks with a finding while they ran or within one window after,
+the time from an attack's start to the end of the first such window (when the
+finding can be stored), and findings outside any attack per day of test data.
 """
 
 import json
@@ -47,7 +48,13 @@ from protego_cps.datasets import Dataset
 from protego_cps.datasets.common import attack_events
 from protego_cps.detection.correlation import correlate
 from protego_cps.feature_config import LayerFeatures, parse_features
-from protego_cps.processing.features import add_history, fit_layer, score_records
+from protego_cps.processing.features import (
+    add_history,
+    fit_layer,
+    outside_training,
+    score_records,
+    training_range,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -241,6 +248,10 @@ def record_metrics(truth, flagged):
     }
 
 
+def _share(values):
+    return round(float(np.mean(values)), 4) if len(values) else 0.0
+
+
 def _test_days(test: pd.DataFrame, interval_seconds: float) -> float:
     spans = test.groupby("segment")["timestamp"].agg(["min", "max"])
     seconds = ((spans["max"] - spans["min"]).dt.total_seconds() + interval_seconds).sum()
@@ -259,6 +270,7 @@ def evaluate_configuration(
     definitions = model_definitions(dataset, configuration, history_records)
     test = dataset.test.reset_index(drop=True)
     flagged = np.zeros(len(test), dtype=bool)
+    outside = np.zeros(len(test), dtype=bool)
     scored_parts, calibrations = [], {}
     for source, features in definitions.items():
         logger.info(
@@ -273,6 +285,7 @@ def evaluate_configuration(
         records = _records(test, source, features)
         scored = score_records(pipeline, records)
         flagged |= scored["is_anomaly"].to_numpy(dtype=bool)
+        outside |= outside_training(records, training_range(LAYER, train, features)).any(axis=1)
         scored_parts.append(scored)
         for segment_source in scored["source_id"].unique():
             calibrations[segment_source] = calibration
@@ -296,7 +309,10 @@ def evaluate_configuration(
             }
             for source, features in definitions.items()
         },
-        "records": record_metrics(test["attack"], flagged),
+        "records": {
+            **record_metrics(test["attack"], flagged),
+            "normal_outside_training": _share(outside[~test["attack"].to_numpy(dtype=bool)]),
+        },
         "findings": len(findings),
         "events": event_metrics(
             findings, events, window_seconds, _test_days(test, dataset.interval_seconds)

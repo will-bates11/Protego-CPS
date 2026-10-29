@@ -366,6 +366,22 @@ def test_unclassified_sources_use_the_shared_model(storage, model_dir, trained_d
     assert list(scored["device_class"]) == [None, "boiler", None]
 
 
+def test_each_record_is_checked_against_its_own_models_training_range(
+    storage, model_dir, trained_dir
+):
+    _train(storage, model_dir, trained_dir)
+    service = _service(storage, model_dir, CLASSES, Clock(T_TRAIN))
+    assert service.load_models()
+    boiler = _records("sensor", 4, profile="boiler", source="boiler-1", seed=9)
+    scored = service._score("sensor", boiler)
+    # Normal for a boiler, and the boiler model was trained on boilers.
+    assert not scored["outside_training"].any()
+    # The same readings from a pump are outside the pump model's training range.
+    scored = service._score("sensor", boiler.assign(source_id="pump-1"))
+    assert scored["outside_training"].all()
+    assert all("sensor_1" in fields for fields in scored["outside_fields"])
+
+
 def test_removed_class_model_falls_back_to_shared(storage, model_dir, trained_dir, caplog):
     _train(storage, model_dir, trained_dir)
     service = _service(storage, model_dir, CLASSES, Clock(T_TRAIN))

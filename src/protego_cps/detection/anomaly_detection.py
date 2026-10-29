@@ -30,7 +30,7 @@ from protego_cps.model_signing import (
     verify_manifest,
 )
 from protego_cps.processing.detectors import MaxDeviation, RelationResiduals, TailScaler
-from protego_cps.processing.features import derive_features, fit_layer
+from protego_cps.processing.features import derive_features, fit_layer, training_range
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +211,9 @@ class ModelMismatchError(Exception):
 
 # Format 2 added the calibration used by volume-aware correlation; format 3
 # keeps only the pipeline in the model file (skops) and the rest in the manifest.
+# Format 3 bundles may carry "training_range" (see training_range); bundles
+# saved before it was recorded have none, and their models report no readings
+# outside it.
 BUNDLE_FORMAT = 3
 MODEL_SUFFIX = ".skops"
 # Model files of earlier versions: pickles, converted by `protego-cps models convert`.
@@ -311,6 +314,7 @@ def train_layer(
         "detection": dict(detection),
         "pipeline": pipeline,
         "calibration": calibration,
+        "training_range": training_range(layer, records, features),
         "trained_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
         "train_rows": int(len(records)),
         "train_first_id": int(records["id"].min()) if "id" in records else None,
@@ -344,6 +348,8 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
             f"not {device_class!r}",
             reason,
         )
+    if "training_range" in found and not _valid_range(found["training_range"], found):
+        raise ModelMismatchError(f"{path} has a malformed training range; retrain", reason)
     trained = found.get("feature_names")
     if trained != expected:
         raise ModelMismatchError(
@@ -351,6 +357,30 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
             f"definition has {_summary(expected)}; retrain with `protego-cps train`",
             reason,
         )
+
+
+def _valid_range(trained, metadata):
+    """A training range lists the bundle's fields, each with numeric bounds or none."""
+    if not isinstance(trained, dict) or set(trained) != {"fields", "low", "high"}:
+        return False
+    fields, low, high = trained["fields"], trained["low"], trained["high"]
+    spec = metadata.get("features")
+    if not isinstance(spec, dict) or not all(isinstance(x, list) for x in (fields, low, high)):
+        return False
+    try:
+        if fields != list(LayerFeatures.from_dict(spec).fields):
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not len(fields) == len(low) == len(high):
+        return False
+    for lo, hi in zip(low, high, strict=True):
+        if lo is None and hi is None:
+            continue
+        numbers = all(isinstance(x, float | int) and not isinstance(x, bool) for x in (lo, hi))
+        if not numbers or lo > hi:
+            return False
+    return True
 
 
 def _check_pipeline(path, pipeline, metadata):

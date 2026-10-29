@@ -33,7 +33,13 @@ from sklearn.svm import OneClassSVM
 
 from protego_cps.feature_config import BUILTIN_DERIVED, DEFAULTS, LayerFeatures
 from protego_cps.layers import FIELDS, check_layer
-from protego_cps.processing.detectors import MaxDeviation, RelationResiduals, TailScaler
+from protego_cps.processing.detectors import (
+    MaxDeviation,
+    RelationResiduals,
+    TailScaler,
+    envelope,
+    outside_envelope,
+)
 
 DERIVED = BUILTIN_DERIVED
 
@@ -229,6 +235,49 @@ def score_records(pipeline: Pipeline, df: pd.DataFrame) -> pd.DataFrame:
         result["rounded"] = pipeline.named_steps["relations"].rounded_records(inputs)
         result["outside"] = pipeline.named_steps["relations"].outside_records(inputs)
     return result
+
+
+def training_range(
+    layer: str, records: pd.DataFrame, features: LayerFeatures | None = None
+) -> dict[str, Any]:
+    """
+    The range of each measurement field in a model's training records: the
+    regime the model knows (see protego_cps.processing.detectors.envelope).
+    :return: {"fields": names, "low": bounds, "high": bounds}, with None for a
+        field that had no value in training.
+    """
+    definition = _definition(layer, features)
+    fields = list(definition.fields)
+    values = np.column_stack(
+        [pd.to_numeric(records[f], errors="coerce").to_numpy(dtype=float) for f in fields]
+    )
+    low, high = envelope(values)
+
+    def bounds(array):
+        return [None if np.isnan(x) else float(x) for x in array]
+
+    return {"fields": fields, "low": bounds(low), "high": bounds(high)}
+
+
+def outside_training(records: pd.DataFrame, trained: dict[str, Any]) -> np.ndarray:
+    """
+    Per record and field of `trained` (see training_range), whether the
+    record's reading lies outside the training range. A missing reading, or a
+    field without a range, is never outside.
+    :return: Boolean array of shape (records, fields).
+    """
+    columns = [
+        pd.to_numeric(records[f], errors="coerce").to_numpy(dtype=float)
+        if f in records
+        else np.full(len(records), np.nan)
+        for f in trained["fields"]
+    ]
+    values = np.column_stack(columns) if columns else np.empty((len(records), 0))
+
+    def bounds(array):
+        return np.array([np.nan if x is None else x for x in array], dtype=float)
+
+    return outside_envelope(values, bounds(trained["low"]), bounds(trained["high"]))
 
 
 # Probability floor for the per-record false positive rate used by correlation,
