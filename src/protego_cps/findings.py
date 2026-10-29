@@ -100,9 +100,12 @@ def merge_findings(
     merged["layer_count"] = len(layers)
     merged["correlated"] = bool(existing.get("correlated")) or len(layers) >= min_layers
     merged["severity"] = severity(len(layers))
-    versions = dict(new.get("model_versions") or {})
-    versions.update(existing.get("model_versions") or {})
-    merged["model_versions"] = versions
+    # The first model to score a layer stays recorded, as with model_versions.
+    for key in ("model_versions", "model_runs"):
+        if key == "model_versions" or key in existing or key in new:
+            known = dict(new.get(key) or {})
+            known.update(existing.get(key) or {})
+            merged[key] = known
     merged["revision"] = int(existing.get("revision", 1)) + 1
     merged["revised_at"] = now
     # The revision to alert on: this one if it raised severity or made the

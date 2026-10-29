@@ -23,6 +23,10 @@ FROM python:3.14.10-slim@sha256:3cabfd7d7aaf394e6040e79fa1eec6ca1c52b74ed9188650
 
 ENV PYTHONUNBUFFERED=1 \
     PATH=/opt/venv/bin:$PATH
+# The git commit the image is built from, recorded in the provenance of the
+# models it trains; `make docker` passes it, and it is empty otherwise.
+ARG PROTEGO_BUILD_COMMIT=""
+ENV PROTEGO_BUILD_COMMIT=$PROTEGO_BUILD_COMMIT
 
 RUN useradd --system --uid 10001 --user-group --home-dir /app --shell /usr/sbin/nologin protego
 

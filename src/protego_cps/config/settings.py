@@ -50,6 +50,8 @@ class Settings:
     features: dict = field(default_factory=dict)
     # Paths of the model key files (see model_keys()).
     model_keys: dict = field(default_factory=dict)
+    # The build the code came from (see _build()), recorded in model provenance.
+    build: dict = field(default_factory=dict)
     # The version 1 HMAC secret (MODEL_SIGNING_KEY), used only by `models convert`,
     # which checks it with legacy_hmac_key(). Excluded from repr so it never
     # appears in logs or tracebacks.
@@ -396,6 +398,20 @@ def _model_keys(env):
     }
 
 
+_COMMIT = re.compile(r"[0-9a-f]{7,40}")
+
+
+def _build(env):
+    """
+    PROTEGO_BUILD_COMMIT: the git commit the code was built from, set by the
+    image build; unset for an installation from a source tree.
+    """
+    commit = (_get(env, "PROTEGO_BUILD_COMMIT") or "").lower() or None
+    if commit is not None and not _COMMIT.fullmatch(commit):
+        raise ConfigError("PROTEGO_BUILD_COMMIT must be a git commit id (7 to 40 hex digits)")
+    return {"commit": commit}
+
+
 def legacy_hmac_key(value: bytes | None) -> bytes | None:
     """
     Check a version 1 HMAC secret, used only to re-sign models.
@@ -431,6 +447,7 @@ def load_settings(env=None):
         device_classes=_device_classes(env),
         features=_features(env),
         model_keys=_model_keys(env),
+        build=_build(env),
         legacy_hmac_key=(env.get("MODEL_SIGNING_KEY") or "").encode("utf-8") or None,
     )
 
@@ -454,3 +471,4 @@ STATUS = SETTINGS.status
 ALERTS = SETTINGS.alerts
 DEVICE_CLASSES = SETTINGS.device_classes
 FEATURES = SETTINGS.features
+BUILD = SETTINGS.build

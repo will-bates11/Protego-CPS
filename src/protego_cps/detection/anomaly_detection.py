@@ -287,10 +287,14 @@ def train_layer(
     signer: Signer | None,
     device_class: str | None = None,
     features: LayerFeatures | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
     :param features: The layer's feature definition; the built-in one when None.
+    :param provenance: Where the model came from (see protego_cps.provenance),
+        signed with it; None leaves it out, as for models trained outside
+        `protego-cps train`.
     :param records: Stored records for the layer (id, timestamp and fields).
     :param detection: DETECTION settings dict.
     :param device_class: The device class the records belong to, or None for
@@ -323,6 +327,8 @@ def train_layer(
         "train_end": _iso(records["timestamp"].max()) if "timestamp" in records else None,
         "sklearn_version": sklearn.__version__,
     }
+    if provenance is not None:
+        bundle["provenance"] = provenance
     save_model(pipeline, model_path, signer=signer, metadata=bundle_metadata(bundle))
     return bundle
 
@@ -453,6 +459,39 @@ def load_layer_model(
     expected = list((features or DEFAULTS[layer]).feature_names(layer))
     _check_bundle(model_path, metadata, layer, device_class, expected, "metadata_mismatch")
     logger.info("Loading model from %s", model_path)
+    pipeline = load_pipeline(data)
+    _check_pipeline(model_path, pipeline, metadata)
+    return {**metadata, "pipeline": pipeline, "key_id": manifest["key_id"]}
+
+
+def load_signed_bundle(model_path: str, *, trusted_keys: TrustedKeys) -> dict[str, Any]:
+    """
+    Verify and load a model by its own signed metadata, whatever the current
+    configuration: for checking a model (verify-model, train --reproduce), not
+    for detection, which uses load_layer_model.
+    :return: The bundle, as load_layer_model returns it.
+    :raises ModelIntegrityError: If verification fails (see verify_model_file).
+    :raises ModelMismatchError: If the metadata is malformed or the pipeline
+        does not match it.
+    """
+    data, manifest = verify_model_file(model_path, trusted_keys)
+    try:
+        metadata = decode_floats(manifest.get("bundle"))
+    except ValueError as e:
+        raise ModelMismatchError(f"{model_path} has malformed signed metadata: {e}") from None
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("layer"), str):
+        raise ModelMismatchError(f"{model_path} has no signed bundle metadata; retrain")
+    layer = metadata["layer"]
+    if layer not in LAYERS:
+        raise ModelMismatchError(f"{model_path} names an unknown layer")
+    _check_bundle(
+        model_path,
+        metadata,
+        layer,
+        metadata.get("device_class"),
+        metadata.get("feature_names"),
+        "metadata_mismatch",
+    )
     pipeline = load_pipeline(data)
     _check_pipeline(model_path, pipeline, metadata)
     return {**metadata, "pipeline": pipeline, "key_id": manifest["key_id"]}
