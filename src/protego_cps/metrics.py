@@ -169,7 +169,12 @@ RELATION_ROUNDED = counter(
 RELATION_OUTSIDE = counter(
     "protego_relation_outside_records_total",
     "Records scored by relation models with readings outside the training regime, judged by "
-    "their distance outside it instead of by relations.",
+    "their values instead of by relations.",
+    ["layer"],
+)
+OUTSIDE_TRAINING = counter(
+    "protego_records_outside_training_total",
+    "Records scored with a reading outside the range of the model's training data.",
     ["layer"],
 )
 RECORD_ANOMALIES = counter(

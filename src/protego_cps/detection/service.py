@@ -32,6 +32,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from protego_cps import metrics
@@ -55,7 +56,7 @@ from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import DEFAULTS
 from protego_cps.findings import escalated, finding_id, merge_findings
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
-from protego_cps.processing.features import add_history, score_records
+from protego_cps.processing.features import add_history, outside_training, score_records
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +171,8 @@ class DetectionService:
         self._busy_warned = False
         # Layers already warned about coarsely reported readings (see _report_rounding).
         self._rounding_warned: set[str] = set()
-        # Layers already warned about readings outside the training regime.
+        # Layers already warned about readings outside the training range, since
+        # their models were last loaded.
         self._outside_warned: set[str] = set()
 
     # Models
@@ -284,6 +286,14 @@ class DetectionService:
             bundle.get("train_rows"),
             bundle["key_id"],
         )
+        if "training_range" not in bundle:
+            logger.info(
+                "%s model was trained before training ranges were recorded; retrain it to "
+                "report readings outside its training range",
+                name,
+            )
+        # A new model may cover what the previous one did not: warn afresh.
+        self._outside_warned.discard(layer)
         return bundle
 
     def _hint_legacy(self, path, layer):
@@ -356,8 +366,10 @@ class DetectionService:
         """Score records with their class models, falling back to the shared model."""
         records = self._with_history(layer, records)
         if not self.class_bundles:
-            scored = score_records(self.bundles[layer]["pipeline"], records)
+            bundle = self.bundles[layer]
+            scored = score_records(bundle["pipeline"], records)
             scored["device_class"] = None
+            self._mark_outside(scored, records, bundle)
             return scored
         if "source_id" in records:
             sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
@@ -368,12 +380,13 @@ class DetectionService:
         for device_class in pd.unique(model_classes):
             if device_class is None:
                 rows = model_classes.isna()
-                pipeline = self.bundles[layer]["pipeline"]
+                bundle = self.bundles[layer]
             else:
                 rows = model_classes == device_class
-                pipeline = self.class_bundles[(layer, device_class)]["pipeline"]
-            part = score_records(pipeline, records[rows.to_numpy()])
+                bundle = self.class_bundles[(layer, device_class)]
+            part = score_records(bundle["pipeline"], records[rows.to_numpy()])
             part["device_class"] = device_class
+            self._mark_outside(part, records[rows.to_numpy()], bundle)
             parts.append(part)
         return pd.concat(parts).sort_index()
 
@@ -416,6 +429,8 @@ class DetectionService:
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
             self._report_rounding(layer, scored)
             self._report_outside(layer, scored)
+        # Only counted; correlation and the checkpoint never see them.
+        scored = scored.drop(columns=["outside_training", "outside_fields"], errors="ignore")
         # Correlation needs every window's record count, not only its anomalies.
         self._totals[layer].update(window_totals(scored, self.hop))
         busiest = self._busiest_window(layer)
@@ -454,21 +469,56 @@ class DetectionService:
             )
             self._rounding_warned.add(layer)
 
-    def _report_outside(self, layer, scored):
-        """Count records outside the training regime of a relation model."""
-        if "outside" not in scored:
+    @staticmethod
+    def _mark_outside(scored, records, bundle):
+        """
+        Add "outside_training" (any reading outside the model's training range)
+        and "outside_fields" (those fields) to scored records. Models trained
+        before ranges were recorded mark nothing.
+        """
+        trained = bundle.get("training_range")
+        if not trained or scored.empty:
+            scored["outside_training"] = False
+            scored["outside_fields"] = [()] * len(scored)
             return
-        outside = int(scored["outside"].eq(True).sum())
+        outside = outside_training(records, trained)
+        names = np.array(trained["fields"], dtype=object)
+        flagged = outside.any(axis=1)
+        fields: list[tuple[str, ...]] = [()] * len(scored)
+        # Usually few records are outside; name fields for those only.
+        for i in np.flatnonzero(flagged):
+            fields[i] = tuple(names[outside[i]])
+        scored["outside_training"] = flagged
+        scored["outside_fields"] = fields
+
+    def _report_outside(self, layer, scored):
+        """Count records outside their model's training range; warn once per layer and model."""
+        if "outside" in scored:
+            # Records scored by class models without relations have no value (NaN).
+            relation_outside = int(scored["outside"].eq(True).sum())
+            if relation_outside:
+                metrics.RELATION_OUTSIDE.inc(relation_outside, layer=layer)
+        if "outside_training" not in scored:
+            return
+        flagged = scored["outside_training"].eq(True)
+        outside = int(flagged.sum())
         if not outside:
             return
-        metrics.RELATION_OUTSIDE.inc(outside, layer=layer)
+        metrics.OUTSIDE_TRAINING.inc(outside, layer=layer)
         if layer not in self._outside_warned:
+            counts = Counter(
+                name for fields in scored.loc[flagged, "outside_fields"] for name in fields
+            )
+            shown = ", ".join(name for name, _ in counts.most_common(5))
             logger.warning(
-                "%d %s records had readings outside the range the relation model was trained "
-                "on. Relations are not judged there, only how far readings are outside it; if "
-                "the plant now runs in this regime, retrain on data that covers it.",
+                "%d of %d %s records had readings outside the range the model was trained on "
+                "(most often %s). The model has not seen this operation, so its findings there "
+                "are unreliable; relation models judge such records by their values. If the "
+                "plant now runs like this, retrain on data that covers it.",
                 outside,
+                len(scored),
                 layer,
+                shown,
             )
             self._outside_warned.add(layer)
 

@@ -69,10 +69,34 @@ MAX_DECIMALS = 9
 # together, whereas single round values, such as setpoints, are exact.
 COARSER = 1000.0
 COARSE_SHARE = 0.5
-# The training regime of a relation model: each input between its 0.05th and
-# 99.95th percentiles in training, widened by a tenth of that span each side.
+# The training regime: each input between its 0.05th and 99.95th percentiles
+# in training, widened by a tenth of that span each side. Relation models
+# judge records outside it by their values; every model reports them (see
+# protego_cps.processing.features.training_range).
 ENVELOPE_QUANTILE = 0.0005
 ENVELOPE_MARGIN = 0.1
+
+
+def envelope(values):
+    """
+    Per column, the training regime's (low, high) bounds; NaN for a column
+    without any finite value, which then never counts as outside.
+    """
+    values = np.asarray(values, dtype=float)
+    values = np.where(np.isfinite(values), values, np.nan)
+    empty = np.isnan(values).all(axis=0)
+    filled = np.where(empty[None, :], 0.0, values)
+    low = np.nanquantile(filled, ENVELOPE_QUANTILE, axis=0)
+    high = np.nanquantile(filled, 1 - ENVELOPE_QUANTILE, axis=0)
+    pad = ENVELOPE_MARGIN * np.maximum(high - low, 1e-12)
+    return np.where(empty, np.nan, low - pad), np.where(empty, np.nan, high + pad)
+
+
+def outside_envelope(values, low, high):
+    """Per value, whether it lies outside (low, high); missing values and bounds never do."""
+    values = np.asarray(values, dtype=float)
+    with np.errstate(invalid="ignore"):
+        return (values < low) | (values > high)
 
 
 def reading_steps(values):
@@ -171,10 +195,7 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
         # One row per field: its error from all fields and context columns.
         self.weights_ = precision[:targets] / np.diag(precision)[:targets, None]
         if self.envelope:
-            low = np.quantile(values, ENVELOPE_QUANTILE, axis=0)
-            high = np.quantile(values, 1 - ENVELOPE_QUANTILE, axis=0)
-            pad = ENVELOPE_MARGIN * np.maximum(high - low, 1e-12)
-            self.envelope_low_, self.envelope_high_ = low - pad, high + pad
+            self.envelope_low_, self.envelope_high_ = envelope(values)
             errors = (standardized @ self.weights_.T) * self.spread_[:targets]
             error_iqr = np.subtract(*np.percentile(errors, [75, 25], axis=0))
             field_iqr = np.subtract(*np.percentile(values[:, :targets], [75, 25], axis=0))
@@ -225,7 +246,7 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
         if low is None:
             # Fitted without an envelope, or before the regime was recorded.
             return np.zeros(len(values), dtype=bool)
-        return ((values < low) | (values > self.envelope_high_)).any(axis=1)
+        return outside_envelope(values, low, self.envelope_high_).any(axis=1)
 
     def transform(self, X):
         values, others = self._split(X)

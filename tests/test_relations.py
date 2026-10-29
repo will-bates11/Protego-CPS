@@ -575,4 +575,6 @@ def test_records_outside_the_regime_are_counted_and_reported_once(storage, tmp_p
         service.run_cycle()
     assert metrics.RELATION_OUTSIDE.value(layer="sensor") == 16
     warnings = [r for r in caplog.records if "outside the range" in r.getMessage()]
-    assert len(warnings) == 1 and "15 sensor records" in warnings[0].getMessage()
+    assert len(warnings) == 1 and "15 of 35 sensor records" in warnings[0].getMessage()
+    # The same records are outside the range every model records (issue #60).
+    assert metrics.OUTSIDE_TRAINING.value(layer="sensor") == 16
