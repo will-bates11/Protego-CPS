@@ -536,6 +536,10 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
         assert events["attacks_detected"] == 3, name
         assert events["detection_rate"] > events["detection_rate_by_chance"], name
         assert result["records"]["recall"] > 0.5, name
+        # Every injected attack is covered, so eTaPR counts each as detected.
+        assert result["records"]["etapr"]["attacks_detected"] == 1.0, name
+        assert 0 < result["records"]["etapr"]["f1"] <= 1, name
+    assert report["parameters"]["etapr"] == {"theta_p": 0.5, "theta_r": 0.1, "delta": 0.0}
     assert set(report["configurations"]["per_stage"]["models"]) == {"p1", "p2"}
     assert "cross-layer correlation is not measured" in report["notes"][0]
 

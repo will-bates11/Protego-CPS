@@ -645,7 +645,7 @@ Records that arrive after every window containing them has been reported are cor
 
 `protego-cps evaluate --dataset NAME` replays a public CPS dataset through the same functions as the service: a feature definition validated like `FEATURES_FILE`, the layer pipeline, calibration, scoring and the window test. It trains on the dataset's attack-free split, evaluates on its labelled split, and prints a JSON report:
 
-- **records**: precision, recall and false positive rate per reading; with several models, a reading is flagged when any model flagged it. `normal_outside_training` is the share of normal readings outside the training range of the model scoring them (see "Outside the training range").
+- **records**: precision, recall and false positive rate per reading; with several models, a reading is flagged when any model flagged it. `normal_outside_training` is the share of normal readings outside the training range of the model scoring them (see "Outside the training range"). `etapr` is the enhanced time-series aware precision and recall that HAI's benchmark reports (Hwang et al., ACM SAC 2022), over the flagged readings in test order, with θp 0.5, θr 0.1 and δ 0, the reference implementation's defaults; `attacks_detected` there is the share of attacks with at least θr of their readings flagged (see "eTaPR").
 - **events**: the share of attacks with a finding while the attack ran or within one window after it; the time from an attack's start to the end of that first window, when the finding can be stored; and findings outside any attack per day of test data. `detection_rate_by_chance` is the share of attacks the same false alarms would hit at random times, so a detection rate is only meaningful well above it.
 
 Six configurations are compared, all with every tag that varies during training (constant tags carry nothing):
@@ -786,6 +786,22 @@ What this shows:
 - Isolation Forest's best HAI 21.03 configuration detected 74% at 20 false alarm episodes a day, and most of its per-stage "detections" were chance: 64% of attacks would be hit by its false alarms at random times.
 - One deviation model over all tags with history features detects nothing on HAI: one tag that varies more in the held-out period sets the threshold for all. Group tags by stage (see "Detection models").
 - These remain single-layer results on testbeds and a simulation, not plants, and most configurations miss many attacks.
+
+### eTaPR
+
+eTaPR scores ranges of flagged readings against attacks rather than single readings: an attack counts as detected when at least θr (10%) of its readings are flagged, and a run of flagged readings as correct when at least θp (50%) of it lies in attacks. A detection that touches an attack only briefly earns nothing, and many short false alarms cost more than one long one. It is the metric of HAI's benchmark, so it is the one to compare with published results. F1 at `DETECTOR_CONTAMINATION=0.00003`, with in brackets the share of attacks eTaPR counts as detected:
+
+| Dataset | per_record | per_stage | relations | dynamics | dynamics_unchecked |
+|---|---|---|---|---|---|
+| HAI 21.03 | 0.18 (16%) | 0.49 (48%) | 0.53 (62%) | 0.48 (52%) | 0.70 (82%) |
+| HAI 22.04 | 0 | 0.19 (17%) | 0.34 (28%) | 0.38 (38%) | 0.56 (57%) |
+| HAI 23.05 | 0.03 (2%) | 0.11 (10%) | 0.02 (2%) | 0.28 (27%) | 0.23 (19%) |
+| HAI 20.07 | 0 | 0.47 (39%) | 0.29 (26%) | 0.22 (16%) | 0.25 (63%) |
+| BATADAL | 0.34 (29%) | 0.38 (43%) | 0.59 (86%) | 0.50 (86%) | 0.79 (86%) |
+| Tennessee Eastman | 0.88 (100%) | 0.90 (100%) | 0.86 (90%) | 0.79 (81%) | 0.88 (86%) |
+| SKAB | 0.27 (26%) | 0.29 (29%) | 0.21 (21%) | 0.20 (21%) | 0.23 (21%) |
+
+`history` is left out: it detects nothing on HAI, as above. eTaPR counts fewer HAI attacks as detected than the events metric does (52% of HAI 21.03's against 84% with `dynamics`): the models flag few readings within most attacks, enough for a finding but not for 10% of the attack. Every reading is still judged on its own, and nothing accumulates evidence over an attack (#79).
 
 ## Model integrity
 
