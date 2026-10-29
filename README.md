@@ -78,7 +78,7 @@ src/protego_cps/
     processing/           # Feature derivation, detectors and relations between tags
     detection/            # Models, correlation, the detection service, alerts, evaluation
     datasets/             # Loaders for public CPS datasets (no dataset content)
-    storage/              # PostgreSQL and in-memory storage, SQL migrations
+    storage/              # PostgreSQL and in-memory storage, SQL migrations, database roles
     cli/                  # Command-line entry points
     layers.py             # Layer names and fields
     feature_config.py     # FEATURES_FILE parsing and validation
@@ -92,8 +92,7 @@ src/protego_cps/
     status_server.py      # /healthz, /readyz and /metrics
     synthetic.py          # Synthetic data and attack scenarios
     logging_setup.py      # Logging configuration
-scripts/                  # Windows setup scripts and development TLS certificates
-sql/roles.sql             # Least-privilege database roles
+scripts/                  # Windows setup scripts, development TLS certificates, compose role check
 tests/                    # Test suite
 Dockerfile                # Container image
 docker-compose.yml        # Kafka, PostgreSQL and the application
@@ -114,6 +113,7 @@ Installing the package provides these commands:
 | `protego-cps train` | Train all layer models on recently stored records; `--reproduce MANIFEST` trains a model again from its recorded data and reports whether it is identical |
 | `protego-cps verify-model PATH` | Check a model's signature and whether its training records are unchanged (see "Model provenance" in [DEPLOYMENT.md](DEPLOYMENT.md)) |
 | `protego-cps migrate` | Apply pending database schema migrations |
+| `protego-cps roles` | Apply the least-privilege database roles and create or update each service's login role (`--login`); `--print` prints the SQL |
 | `protego-cps prune --days N` | Delete records and findings older than N days (default `RETENTION_DAYS`) |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
 | `protego-cps evaluate` | Measure detection quality on synthetic labelled data, or on a public dataset, and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features, `--dataset hai\|batadal\|skab\|tep\|swat\|wadi` evaluates on a public CPS dataset |
@@ -211,7 +211,6 @@ Known limitations:
 - **Persistence over single readings**: with the default detector settings a finding needs a deviation that lasts several readings in a window, or one reading twice as extreme as anything in held-out training data. A brief, moderate deviation in one reading is not reported.
 - **Relations between tags**: by default each feature is judged on its own. `"relations": "linear"` in `FEATURES_FILE` judges each tag by what the others imply, now and (with `lag` features) a few records earlier (see "Relations between tags" in [DEPLOYMENT.md](DEPLOYMENT.md)). The relations are linear and fixed at training; records outside the training regime are judged by their values instead, which keeps relation models from failing when the plant moves to a regime training did not cover, at the cost of some detection where the relations would still have held.
 - **Single detection instance**: running two `protego-cps detect` instances against one database duplicates every finding and alert (#41). Ingestion scales separately with `protego-cps ingest`.
-- **Compose database access**: the compose stack connects every service as the database owner; the least-privilege roles in `sql/roles.sql` are for manual deployments (#51).
 - **Training assumes normal data**: training on a period that contains an attack teaches the model that the attack is normal.
 - **Real plant data**: on public datasets (see "Evaluation on public datasets" in [DEPLOYMENT.md](DEPLOYMENT.md)), per-stage models with relations and lag features detect 84%, 45%, 42% and 53% of the attacks in HAI 21.03, 22.04, 23.05 and 20.07 at one to three false alarm episodes a day, and, on held-out data, every Tennessee Eastman fault except the three known to be nearly invisible, with no false alarm in 44 days. These are testbeds and a simulation; no model trained on one operating setup can judge another (SKAB), so train on data that covers how the plant runs; `protego_records_outside_training_total` counts the records outside the training range of their model, and the service warns when they appear. Stages with different tags currently need separate deployments (#53).
 

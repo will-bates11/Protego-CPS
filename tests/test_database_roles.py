@@ -1,5 +1,6 @@
 """
-Least-privilege database roles from sql/roles.sql (issue #39).
+Least-privilege database roles from roles.sql (issue #39), with service logins
+created by `protego-cps roles` (issue #51).
 
 Needs a PostgreSQL server where TEST_DB_USER may create roles; run with
 `make test`.
@@ -8,7 +9,6 @@ Needs a PostgreSQL server where TEST_DB_USER may create roles; run with
 import os
 import secrets
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import psycopg2
 import pytest
@@ -16,10 +16,10 @@ from psycopg2 import errors, sql
 
 from protego_cps.findings import merge_findings
 from protego_cps.storage.postgres import PostgresStorage
+from protego_cps.storage.roles import GROUPS, Login
 
 pytestmark = pytest.mark.integration
 
-ROLES_SQL = Path(__file__).resolve().parent.parent / "sql" / "roles.sql"
 SERVICES = ("migrate", "ingest", "detect", "train", "prune")
 CHECKPOINT = {"watermarks": {"sensor": 1}, "horizon": None, "state": {}}
 
@@ -77,19 +77,16 @@ def stores():
     owner = PostgresStorage(admin)
     owner.migrate()
     owner.close()
-    # Applying the script twice shows it is idempotent.
-    _execute(admin, ROLES_SQL.read_text())
-    _execute(admin, ROLES_SQL.read_text())
-    stores = {}
-    for service in SERVICES:
-        password = secrets.token_hex(16)
-        login = f"protego_test_{service}"
-        _execute(
-            admin, f"CREATE ROLE {login} LOGIN PASSWORD %s IN ROLE protego_{service}", [password]
-        )
-        if service == "migrate":
-            _execute(admin, f"ALTER ROLE {login} SET role = 'protego_migrate'")
-        stores[service] = PostgresStorage(admin | {"user": login, "password": password})
+    passwords = {service: secrets.token_hex(16) for service in SERVICES}
+    logins = [Login(_login(s), GROUPS[s], passwords[s]) for s in SERVICES]
+    owner = PostgresStorage(admin)
+    # Applying twice shows it is idempotent.
+    owner.apply_roles(logins)
+    owner.apply_roles(logins)
+    owner.close()
+    stores = {
+        s: PostgresStorage(admin | {"user": _login(s), "password": passwords[s]}) for s in SERVICES
+    }
     yield stores
     for store in stores.values():
         store.close()

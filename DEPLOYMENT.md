@@ -22,8 +22,9 @@ cd Protego-CPS
 cp .env.example .env
 # Edit .env
 
-# Start Kafka, PostgreSQL and the detection service. On first start the keygen
-# service creates the model signing key pair and prints its key_id.
+# Start Kafka, PostgreSQL, ingestion and the detection service. On first start
+# the keygen service creates the model signing key pair and prints its key_id,
+# and db-init creates the schema, the database roles and each service's login.
 docker compose up -d
 
 # Optionally start the synthetic data generator (1% of rounds carry an anomaly)
@@ -32,21 +33,32 @@ docker compose --profile testdata up -d
 # Once enough normal data is stored (TRAIN_MIN_RECORDS per layer), train the models
 docker compose --profile train run --rm trainer
 
+# Optionally delete data older than RETENTION_DAYS (set it in .env), hourly
+docker compose --profile retention up -d
+
 # Check service health and logs
 docker compose ps
 docker compose logs -f protego-cps
+
+# Check what each service's database login may do
+scripts/check-compose-roles.sh
 ```
 
 This starts:
 - Kafka 4 as a single-node KRaft broker (no ZooKeeper)
 - PostgreSQL 18; the application creates and upgrades the schema through its migrations
+- A one-shot `db-init` service, which on every start applies pending migrations and the database roles as the database owner, and creates or updates each service's login role (see "Database roles")
 - A one-shot `keygen` service, which creates the Ed25519 model signing key pair if it does not exist yet (see "Model integrity")
-- The detection service (`protego-cps detect`), which ingests continuously and waits for models
+- Ingestion (`protego-cps ingest`) as `protego_ingester`
+- The detection service (`protego-cps detect --no-ingest`) as `protego_detector`, which waits for models
 - The test data generator, only with `--profile testdata`
-- The trainer (`protego-cps train`), only when run with `--profile train`
+- The trainer (`protego-cps train`) as `protego_trainer`, only when run with `--profile train`
+- The pruner (`protego-cps prune`, hourly) as `protego_pruner`, only with `--profile retention`
 
 Notes:
-- Compose refuses to start if `DB_PASSWORD` is missing from `.env`.
+- Compose refuses to start if `DB_PASSWORD` is missing from `.env`. `DB_USER` and `DB_PASSWORD` are the database owner's (a superuser in the postgres image) and only `db-init` uses them. Every other service connects as its own login role, with a random password that `db-init` writes into a volume only that service mounts (`db_password_ingest`, `db_password_detect`, `db_password_train`, `db_password_prune`, read-only in the service). To give a service a new password, remove its container, `db-init` and its volume, then start the stack again; `db-init` writes and sets a new one (for the detection service: `docker compose rm -sf protego-cps db-init && docker volume rm protego-cps_db_password_detect && docker compose up -d`).
+- Only `db-init` applies migrations; the services run with `DB_AUTO_MIGRATE=false`. After an upgrade that adds migrations, `docker compose up -d` runs `db-init` first, then starts the services.
+- `scripts/check-compose-roles.sh` connects from each service's container with its own login, compares its privileges on every `cps_data` table with the expected ones, and checks what it may and may not do (for example, the detection service cannot add records or create tables, and the trainer cannot write findings). It exits 1 on any difference, including a privilege granted by hand; `db-init` removes such grants at the next start.
 - The private signing key lives in the `signing_key` volume, mounted only by `keygen` and the trainer; the detection service mounts only the public keys (`trusted_keys` volume, read-only) and refuses to start if given a private key. Back up the `signing_key` volume, or keep the key elsewhere and mount it into the trainer instead.
 - Images are pinned by version and digest. Services wait for Kafka and PostgreSQL health checks before starting.
 - Kafka (`9094`) and PostgreSQL (`5432`) are published on `127.0.0.1` only, for local tools. By default Kafka uses plaintext without authentication inside the compose network; use the TLS override below before running this stack anywhere but a single trusted host.
@@ -376,7 +388,7 @@ By default `protego-cps detect` and `train` run the migrations at startup, which
 
 ### Database roles
 
-`sql/roles.sql` creates one group role per service and grants each only what it uses, so a compromised service cannot change what the others rely on:
+`roles.sql` (shipped in the package; `protego-cps roles --print` prints it) creates one group role per service and grants each only what it uses, so a compromised service cannot change what the others rely on:
 
 | Role | Used by | Privileges on `cps_data` |
 |------|---------|--------------------------|
@@ -388,26 +400,39 @@ By default `protego-cps detect` and `train` run the migrations at startup, which
 
 The detection role cannot write records, the trainer cannot write findings, and ingestion cannot read records or touch findings. `tests/test_database_roles.py` checks the exact privileges of each role and that each service's operations succeed or are refused accordingly.
 
-```bash
-# After `protego-cps migrate`, and again after every upgrade that adds migrations
-# (as a superuser, or a CREATEROLE role that owns the cps_data objects)
-psql -v ON_ERROR_STOP=1 -d cps_data -f sql/roles.sql
+`protego-cps roles` applies `roles.sql` through the configured connection, and with `--login NAME=SERVICE:PASSWORD_FILE` creates or updates the login role each service connects as. It needs the database owner or a superuser, and it is idempotent, so run it after `protego-cps migrate` and again after every upgrade that adds migrations. The compose stack does this in `db-init`; for a manual deployment:
 
-# One login role per service
-psql -d cps_data <<'SQL'
-CREATE ROLE protego_migrator LOGIN PASSWORD '...' IN ROLE protego_migrate;
-ALTER ROLE protego_migrator SET role = 'protego_migrate';
-CREATE ROLE protego_ingester LOGIN PASSWORD '...' IN ROLE protego_ingest;
-CREATE ROLE protego_detector LOGIN PASSWORD '...' IN ROLE protego_detect;
-CREATE ROLE protego_trainer  LOGIN PASSWORD '...' IN ROLE protego_train;
-CREATE ROLE protego_pruner   LOGIN PASSWORD '...' IN ROLE protego_prune;
-SQL
+```bash
+# As the database owner (DB_USER/DB_PASSWORD of a superuser or CREATEROLE role)
+protego-cps migrate
+protego-cps roles --create-passwords \
+  --login protego_migrator=migrate:/etc/protego/db/migrator \
+  --login protego_ingester=ingest:/etc/protego/db/ingester \
+  --login protego_detector=detect:/etc/protego/db/detector \
+  --login protego_trainer=train:/etc/protego/db/trainer \
+  --login protego_pruner=prune:/etc/protego/db/pruner
+
+# Then each service with its own login, for example
+DB_USER=protego_detector DB_PASSWORD_FILE=/etc/protego/db/detector DB_AUTO_MIGRATE=false \
+  protego-cps detect --no-ingest
 ```
 
-- `ALTER ROLE ... SET role` makes the migrator act as `protego_migrate`, so tables added by later migrations belong to it too. Re-run `roles.sql` after such an upgrade; until then the services are refused access to new tables and fail loudly.
-- The detection service with `protego_detect` cannot delete: run it with `RETENTION_DAYS=0` and schedule `protego-cps prune` as the pruner. (Granting `protego_prune` to the detector as well keeps in-service retention, at the cost of a detector that can delete records.)
+- Each login gets its password from its file (`--create-passwords` writes a random one, mode 0600, to each missing file and never overwrites one), loses any superuser or other elevated attribute, and ends up a member of exactly its service's group role: memberships granted by hand are revoked. Passwords are hashed with SCRAM-SHA-256 on the client, so the server, and its statement log, only ever see the hash. Running it again with a changed file rotates that password.
+- A `migrate` login acts as `protego_migrate` (`SET role`), so tables added by later migrations belong to the group role too. Until `roles` runs again after such a migration, the services are refused access to new tables and fail loudly.
+- The detection service with `protego_detect` cannot delete: run it with `RETENTION_DAYS=0` and schedule `protego-cps prune` as the pruner (the compose stack's `pruner`). Granting `protego_prune` to the detector as well keeps in-service retention, at the cost of a detector that can delete records.
 - With the detect role, run ingestion separately (`detect --no-ingest` plus `protego-cps ingest`), since one process cannot hold both roles.
-- The compose stack still connects every service as the database owner; it is meant for a single trusted host.
+
+#### Upgrading a compose stack that used the owner everywhere
+
+Stacks from before `db-init` connected every service as `DB_USER`. Upgrading keeps the data and needs no SQL:
+
+```bash
+git pull origin main
+docker compose up -d --build
+scripts/check-compose-roles.sh
+```
+
+`db-init` applies pending migrations, then `roles.sql`, which makes `protego_migrate` the owner of the schema and its tables, creates the service logins, and writes their passwords. The old detection container is replaced by `ingest` and `protego-cps` (`detect --no-ingest`); committed Kafka offsets and the detection checkpoint carry over, so ingestion and detection resume where they stopped. If `RETENTION_DAYS` was set, start the pruner with `--profile retention`, since the detection service no longer deletes. The check script reports the schema owner and record counts, to compare with the counts before the upgrade.
 
 ## Retention
 
@@ -835,7 +860,7 @@ Limits: reproduction needs the training records, so with `RETENTION_DAYS` shorte
 1. **Secrets**: generate a unique `DB_PASSWORD`, model signing key pair and Kafka credentials per deployment, and supply them through `*_FILE` variables from a secrets manager rather than plain environment variables where possible. Placeholder passwords are rejected.
 2. **Kafka TLS and authentication**: set `KAFKA_SECURITY_PROTOCOL=SASL_SSL` (or `SSL`) with the matching `KAFKA_SSL_*` and `KAFKA_SASL_*` settings; see the TLS compose override above.
 3. **PostgreSQL TLS**: the driver (libpq) reads the standard `PGSSLMODE` and `PGSSLROOTCERT` environment variables. Set `PGSSLMODE=verify-full` and `PGSSLROOTCERT` to the server's CA file to require an encrypted, verified connection.
-4. **Least privilege**: give each service its own database login with one of the roles from `sql/roles.sql`, run them with `DB_AUTO_MIGRATE=false`, and apply migrations separately (see "Database roles").
+4. **Least privilege**: give each service its own database login with one of the roles from `roles.sql` (`protego-cps roles`; the compose stack does this in `db-init`), run them with `DB_AUTO_MIGRATE=false`, and apply migrations separately (see "Database roles").
 5. **Network isolation**: keep Kafka, PostgreSQL and the status endpoints on private networks.
 6. **Container image**: the image runs as an unprivileged user (uid 10001), contains only the installed application with hash-pinned dependencies, and its `HEALTHCHECK` runs `protego-cps-health --service`. `make docker` builds it and verifies these properties.
 7. **Model files and keys**: only the trainer should be able to write `MODEL_DIR` or read the private signing key; the detection service needs read access to `MODEL_DIR` and the public keys only (the compose stack mounts both read-only). Run the trainer on another host or as another user where you can.
