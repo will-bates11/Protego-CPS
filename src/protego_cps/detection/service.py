@@ -52,6 +52,7 @@ from protego_cps.detection.correlation import (
     window_starts,
     window_totals,
 )
+from protego_cps.detection.outside_share import OutsideShare
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import DEFAULTS
 from protego_cps.findings import escalated, finding_id, merge_findings
@@ -113,6 +114,8 @@ class DetectionService:
         backlog_max_seconds=600.0,
         monotonic=time.monotonic,
         incident_gap_windows=1,
+        training_range_warn_share=0.5,
+        training_range_warn_minutes=60.0,
     ):
         self.storage = storage
         self.model_dir = model_dir
@@ -171,9 +174,14 @@ class DetectionService:
         self._busy_warned = False
         # Layers already warned about coarsely reported readings (see _report_rounding).
         self._rounding_warned: set[str] = set()
-        # Layers already warned about readings outside the training range, since
+        # Layers already told about readings outside the training range, since
         # their models were last loaded.
         self._outside_warned: set[str] = set()
+        # Per layer, which sources keep running outside the training range.
+        self._outside_share = {
+            layer: OutsideShare(training_range_warn_minutes * 60.0, training_range_warn_share)
+            for layer in LAYERS
+        }
 
     # Models
 
@@ -292,8 +300,10 @@ class DetectionService:
                 "report readings outside its training range",
                 name,
             )
-        # A new model may cover what the previous one did not: warn afresh.
+        # A new model may cover what the previous one did not: start afresh.
         self._outside_warned.discard(layer)
+        self._outside_share[layer].reset()
+        metrics.SOURCES_OUTSIDE_TRAINING.set(0, layer=layer)
         return bundle
 
     def _hint_legacy(self, path, layer):
@@ -492,35 +502,64 @@ class DetectionService:
         scored["outside_fields"] = fields
 
     def _report_outside(self, layer, scored):
-        """Count records outside their model's training range; warn once per layer and model."""
+        """
+        Count records outside their model's training range, and warn about the
+        sources that keep running outside it (see OutsideShare).
+        """
         if "outside" in scored:
             # Records scored by class models without relations have no value (NaN).
             relation_outside = int(scored["outside"].eq(True).sum())
             if relation_outside:
                 metrics.RELATION_OUTSIDE.inc(relation_outside, layer=layer)
-        if "outside_training" not in scored:
+        if "outside_training" not in scored or scored.empty:
             return
         flagged = scored["outside_training"].eq(True)
         outside = int(flagged.sum())
-        if not outside:
-            return
-        metrics.OUTSIDE_TRAINING.inc(outside, layer=layer)
-        if layer not in self._outside_warned:
-            counts = Counter(
-                name for fields in scored.loc[flagged, "outside_fields"] for name in fields
-            )
-            shown = ", ".join(name for name, _ in counts.most_common(5))
-            logger.warning(
-                "%d of %d %s records had readings outside the range the model was trained on "
-                "(most often %s). The model has not seen this operation, so its findings there "
-                "are unreliable; relation models judge such records by their values. If the "
-                "plant now runs like this, retrain on data that covers it.",
+        if outside:
+            metrics.OUTSIDE_TRAINING.inc(outside, layer=layer)
+        if outside and layer not in self._outside_warned:
+            logger.info(
+                "%d of %d %s records had readings outside the range the model was trained on; "
+                "a source is warned about when this lasts (TRAINING_RANGE_WARN_SHARE, "
+                "TRAINING_RANGE_WARN_MINUTES)",
                 outside,
                 len(scored),
                 layer,
-                shown,
             )
             self._outside_warned.add(layer)
+        sources = (
+            scored["source_id"].fillna(DEFAULT_SOURCE_ID)
+            if "source_id" in scored
+            else pd.Series(DEFAULT_SOURCE_ID, index=scored.index)
+        )
+        tracker = self._outside_share[layer]
+        changes = tracker.add(sources, scored["timestamp"], flagged, list(scored["outside_fields"]))
+        for change in changes:
+            minutes = tracker.period_seconds / 60
+            if change.reported:
+                logger.warning(
+                    "%s source %s: %.0f%% of its %d records over the last %.0f minutes had "
+                    "readings outside the range the model was trained on (most often %s). The "
+                    "model has not seen this operation, so its findings for the source are "
+                    "unreliable. If this is how the plant now runs, retrain on data that "
+                    "covers it; if not, find out why it changed.",
+                    layer,
+                    change.source,
+                    100 * change.share,
+                    change.records,
+                    minutes,
+                    ", ".join(change.fields) or "unknown",
+                )
+            else:
+                logger.info(
+                    "%s source %s is back within the model's training range (%.0f%% of its "
+                    "records outside over the last %.0f minutes)",
+                    layer,
+                    change.source,
+                    100 * change.share,
+                    minutes,
+                )
+        metrics.SOURCES_OUTSIDE_TRAINING.set(tracker.reported, layer=layer)
 
     # Checkpoint
 

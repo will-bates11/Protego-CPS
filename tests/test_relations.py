@@ -565,7 +565,7 @@ def test_records_outside_the_regime_are_counted_and_reported_once(storage, tmp_p
         clock=lambda: start.to_pydatetime(),
         features=features,
     )
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("INFO"):
         service.run_cycle()
         assert metrics.RELATION_OUTSIDE.value(layer="sensor") == 15
         storage.insert_records(

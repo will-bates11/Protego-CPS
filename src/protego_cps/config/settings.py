@@ -321,6 +321,13 @@ def _service(env):
         # 0 keeps data forever; otherwise the detection service deletes records
         # and findings older than this many days, once an hour.
         "retention_days": _float(env, "RETENTION_DAYS", 0.0, 0.0, 36500.0),
+        # A source is warned about once this share of its records, over this
+        # many minutes, were outside the model's training range (see
+        # protego_cps.detection.outside_share).
+        "training_range_warn_share": _float(env, "TRAINING_RANGE_WARN_SHARE", 0.5, 0.01, 1.0),
+        "training_range_warn_minutes": _float(
+            env, "TRAINING_RANGE_WARN_MINUTES", 60.0, 1.0, 7 * 24 * 60.0
+        ),
     }
 
 
