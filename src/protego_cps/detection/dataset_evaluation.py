@@ -32,7 +32,8 @@ Metrics are reported per reading (a reading is flagged when any model flagged
 it), with the share of normal readings outside the training range of the
 model that scores them (operation the models never saw) and how many sources
 the detection service would warn about for running outside it on normal data
-(see OutsideShare), and per attack: the
+(see OutsideShare), eTaPR over the flagged readings in test order (see
+protego_cps.detection.etapr), and per attack: the
 share of attacks with a finding while they ran or within one window after,
 the time from an attack's start to the end of the first such window (when the
 finding can be stored), and findings outside any attack per day of test data.
@@ -49,6 +50,7 @@ from protego_cps import incidents
 from protego_cps.datasets import Dataset
 from protego_cps.datasets.common import attack_events
 from protego_cps.detection.correlation import correlate
+from protego_cps.detection.etapr import THETA_P, THETA_R, etapr
 from protego_cps.detection.outside_share import BUCKETS, OutsideShare
 from protego_cps.feature_config import LayerFeatures, parse_features
 from protego_cps.processing.features import (
@@ -251,6 +253,17 @@ def record_metrics(truth, flagged):
     }
 
 
+def _etapr_metrics(truth, flagged):
+    """eTaPR of the flagged readings, in test order, as HAI's benchmark scores it."""
+    result = etapr(truth, flagged, THETA_P, THETA_R)
+    return {
+        "precision": round(result.precision, 4),
+        "recall": round(result.recall, 4),
+        "f1": round(result.f1, 4),
+        "attacks_detected": round(result.detected, 4),
+    }
+
+
 def warned_sources(records, outside, period_seconds, share):
     """
     The sources the detection service would warn about for running outside the
@@ -356,6 +369,7 @@ def evaluate_configuration(
             "normal_outside_training": _share(outside[normal]),
             "normal_sources_warned_outside_training": warned,
             "normal_sources": sources,
+            "etapr": _etapr_metrics(test["attack"], flagged),
         },
         "findings": len(findings),
         "events": event_metrics(
@@ -405,6 +419,7 @@ def evaluate_dataset(
             "min_layers": 1,
             "training_range_warn_minutes": warn_minutes,
             "training_range_warn_share": warn_share,
+            "etapr": {"theta_p": THETA_P, "theta_r": THETA_R, "delta": 0.0},
         },
         "notes": [SINGLE_LAYER_NOTE],
     }

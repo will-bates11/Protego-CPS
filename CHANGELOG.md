@@ -4,6 +4,10 @@ Notable changes to this project are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- `protego-cps evaluate --dataset` reports eTaPR (enhanced time-series aware precision and recall, the metric of HAI's benchmark) over the flagged readings, so results can be compared with published ones; DEPLOYMENT.md lists it for every dataset and configuration (#79).
+
 ### Changed
 
 - The detection service warns about a source running outside its model's training range only when that lasts: at least `TRAINING_RANGE_WARN_SHARE` (default 0.5) of the source's records over `TRAINING_RANGE_WARN_MINUTES` (default 60) of its event time, with at least 30 records. The warning names the source and the fields, is logged once per move, and its end is logged at INFO; `protego_sources_outside_training{layer}` counts the sources warned about. The first records outside the range are now logged at INFO instead of as a warning, since healthy deployments see some. `protego-cps evaluate --dataset` reports how many sources would be warned about on normal data (`normal_sources_warned_outside_training`) (#74).
