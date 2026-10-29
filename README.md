@@ -6,7 +6,7 @@ Protego CPS detects anomalies across the layers of a cyber-physical system (sens
 
 - Validated, at-least-once Kafka ingestion (plaintext, TLS or SASL) with batched PostgreSQL storage and versioned schema migrations
 - One unsupervised model per layer with a threshold calibrated on held-out training data: by default each record is judged by its most deviant feature; optionally each tag is judged by what the other tags, now and a few records earlier, imply (relations), or by Isolation Forest or One-Class SVM; optionally with separate models per device class
-- Model files signed with Ed25519 and loaded without pickle, verified before loading and reloaded automatically when retrained
+- Model files signed with Ed25519 and loaded without pickle, verified before loading and reloaded automatically when retrained, with signed provenance (training data digest, code and library versions) that `protego-cps verify-model` checks
 - Per-source cross-layer correlation that reports findings with a severity, grouped into incidents, stored in PostgreSQL and optionally published, at least once, to a Kafka alert topic
 - Health, readiness and Prometheus metrics endpoints
 - Synthetic labelled attack scenarios for a demonstration and a repeatable quality evaluation, and an evaluation harness for public CPS datasets
@@ -111,7 +111,8 @@ Installing the package provides these commands:
 |---------|---------|
 | `protego-cps detect` | Ingest from Kafka and detect continuously until stopped; `--no-ingest` detects only |
 | `protego-cps ingest` | Ingest from Kafka without detecting, for running ingestion separately; `--layer` selects layers |
-| `protego-cps train` | Train all layer models on recently stored records |
+| `protego-cps train` | Train all layer models on recently stored records; `--reproduce MANIFEST` trains a model again from its recorded data and reports whether it is identical |
+| `protego-cps verify-model PATH` | Check a model's signature and whether its training records are unchanged (see "Model provenance" in [DEPLOYMENT.md](DEPLOYMENT.md)) |
 | `protego-cps migrate` | Apply pending database schema migrations |
 | `protego-cps prune --days N` | Delete records and findings older than N days (default `RETENTION_DAYS`) |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |

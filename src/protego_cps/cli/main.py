@@ -1,6 +1,6 @@
 """
-protego-cps command line: detect, ingest, train, migrate, prune, demo, evaluate,
-keygen and models.
+protego-cps command line: detect, ingest, train, verify-model, migrate, prune,
+demo, evaluate, keygen and models.
 """
 
 import argparse
@@ -16,13 +16,13 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
-import pandas as pd
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from protego_cps import metrics, synthetic
+from protego_cps import metrics, provenance, synthetic
 from protego_cps.config.errors import ConfigError
 from protego_cps.config.settings import (
     ALERTS,
+    BUILD,
     CORRELATION,
     DATABASE,
     DETECTION,
@@ -38,8 +38,11 @@ from protego_cps.config.settings import (
 )
 from protego_cps.detection.alerts import AlertPublisher
 from protego_cps.detection.anomaly_detection import (
+    ModelMismatchError,
     class_model_files,
     legacy_model_files,
+    load_signed_bundle,
+    manifest_path,
     model_path,
     remove_model,
     train_layer,
@@ -54,9 +57,10 @@ from protego_cps.detection.service import DetectionService
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import custom_field_layers
 from protego_cps.ingestion.consumer import consume_layer
-from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
+from protego_cps.layers import LAYERS
 from protego_cps.logging_setup import configure_logging
 from protego_cps.model_signing import (
+    ModelIntegrityError,
     Signer,
     TrustedKeys,
     generate_key_pair,
@@ -71,6 +75,8 @@ logger = logging.getLogger(__name__)
 EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_CONFIG = 2
+# verify-model and train --reproduce: the check could not be made.
+EXIT_UNVERIFIED = 3
 
 
 class TrainingDataError(Exception):
@@ -154,49 +160,42 @@ def train_models(storage, signer, now=None, model_dir=None):
     model_dir = model_dir or MODEL_DIR
     since = now - timedelta(hours=SERVICE["train_window_hours"])
     minimum = SERVICE["train_min_records"]
-    frames = {
-        layer: storage.fetch_records(
-            layer, since=since, until=now, limit=SERVICE["train_max_records"]
+    query = provenance.TrainingQuery(since, now, SERVICE["train_max_records"])
+    run = provenance.new_run(now)
+    selections = {
+        layer: provenance.fetch_training_records(
+            storage, layer, list(FEATURES[layer].fields), query
         )
         for layer in LAYERS
     }
-    for layer, frame in frames.items():
-        # Records stored before the fields changed lack them; they would only
-        # teach the model imputed values.
-        fields = list(FEATURES[layer].fields)
-        complete = frame[fields].notna().all(axis=1)
-        if not complete.all():
+    for layer, selected in selections.items():
+        if selected.skipped:
             logger.warning(
                 "%s: %d records lack configured fields and are not used for training",
                 layer,
-                int((~complete).sum()),
+                selected.skipped,
             )
-            frames[layer] = frame[complete.to_numpy(dtype=bool)]
+    frames = {layer: selected.complete for layer, selected in selections.items()}
     short = [f"{layer} has {len(frame)}" for layer, frame in frames.items() if len(frame) < minimum]
     if short:
         raise TrainingDataError(
             f"Not enough records since {since.isoformat()} to train "
             f"(need {minimum}): {'; '.join(short)}"
         )
-    for layer, frame in frames.items():
-        if len(frame) >= SERVICE["train_max_records"]:
+    for layer, selected in selections.items():
+        if selected.fetched >= query.limit:
             logger.warning(
                 "%s: training on the first %d records of the window (TRAIN_MAX_RECORDS)",
                 layer,
-                len(frame),
+                selected.fetched,
             )
 
     classifier = DeviceClassifier(DEVICE_CLASSES)
     class_frames = {}
     if classifier:
         for layer, frame in frames.items():
-            if "source_id" in frame:
-                sources = frame["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
-            else:
-                sources = pd.Series(DEFAULT_SOURCE_ID, index=frame.index)
-            classes = classifier.classify_all(sources)
             for device_class in classifier.classes:
-                subset = frame[(classes == device_class).to_numpy()]
+                subset = provenance.class_records(frame, classifier, device_class)
                 if len(subset) >= minimum:
                     class_frames[(layer, device_class)] = subset
                 else:
@@ -209,6 +208,20 @@ def train_models(storage, signer, now=None, model_dir=None):
                         minimum,
                     )
 
+    def origin(layer, used, device_class=None):
+        return provenance.build(
+            run=run,
+            commit=BUILD["commit"],
+            layer=layer,
+            query=query,
+            selected=selections[layer],
+            used=used,
+            fields=list(FEATURES[layer].fields),
+            device_classes=DEVICE_CLASSES,
+            device_class=device_class,
+            seed=DETECTION["random_state"],
+        )
+
     os.makedirs(model_dir, exist_ok=True)
     bundles = {
         layer: train_layer(
@@ -218,6 +231,7 @@ def train_models(storage, signer, now=None, model_dir=None):
             model_path=model_path(model_dir, layer),
             signer=signer,
             features=FEATURES[layer],
+            provenance=origin(layer, frame),
         )
         for layer, frame in frames.items()
     }
@@ -230,6 +244,7 @@ def train_models(storage, signer, now=None, model_dir=None):
             signer=signer,
             device_class=device_class,
             features=FEATURES[layer],
+            provenance=origin(layer, subset, device_class),
         )
         logger.info(
             "Trained %s model for device class %s on %d records",
@@ -256,7 +271,93 @@ def _prepare_storage():
     return storage
 
 
+def verification_keys(trusted_keys_file=None, signer=None):
+    """
+    The public keys a model being checked must be signed with: those in
+    --trusted-keys or MODEL_TRUSTED_KEYS_FILE, and the trainer's own when its
+    key is configured.
+    :raises ConfigError: If there are none.
+    """
+    keys = {}
+    path = trusted_keys_file or MODEL_KEYS["trusted_keys_file"]
+    if path:
+        keys.update(TrustedKeys(path).keys)
+    if signer is None and MODEL_KEYS["signing_key_file"]:
+        signer = trainer_signer()
+    if signer is not None:
+        keys[signer.key_id] = signer.public_key()
+    if not keys:
+        raise ConfigError(
+            "No keys to verify the model with: set MODEL_TRUSTED_KEYS_FILE or pass "
+            "--trusted-keys FILE"
+        )
+    return TrustedKeys(keys=keys)
+
+
+def _model_file(path):
+    """The model file for a model or manifest path."""
+    suffix = manifest_path("")
+    return path[: -len(suffix)] if path.endswith(suffix) else path
+
+
+def _checked_bundle(path, trusted_keys):
+    """
+    :return: (bundle, None), or (None, report) when the model fails verification.
+    """
+    try:
+        return load_signed_bundle(path, trusted_keys=trusted_keys), None
+    except FileNotFoundError as e:
+        return None, {"model": path, "status": "invalid", "detail": f"not found: {e.filename}"}
+    except (ModelIntegrityError, ModelMismatchError) as e:
+        return None, {"model": path, "status": "invalid", "detail": str(e)}
+
+
+_EXIT_BY_STATUS = {
+    "unchanged": EXIT_OK,
+    "identical": EXIT_OK,
+    "unavailable": EXIT_UNVERIFIED,
+}
+
+
+def _report(report):
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return _EXIT_BY_STATUS.get(report["status"], EXIT_FAILURE)
+
+
+def _summary(path, bundle):
+    origin = bundle.get("provenance") or {}
+    return {
+        "model": path,
+        "key_id": bundle["key_id"],
+        "layer": bundle["layer"],
+        "device_class": bundle.get("device_class"),
+        "trained_at": bundle.get("trained_at"),
+        "run_id": (origin.get("run") or {}).get("run_id"),
+        "signature": "valid",
+    }
+
+
+def cmd_verify_model(args):
+    path = _model_file(args.path)
+    bundle, failure = _checked_bundle(path, verification_keys(args.trusted_keys))
+    if failure is not None:
+        return _report(failure)
+    check = provenance.check_training_data(get_storage(), bundle, DEVICE_CLASSES)
+    return _report({**_summary(path, bundle), "status": check.status, "detail": check.detail})
+
+
+def cmd_reproduce(args):
+    path = _model_file(args.reproduce)
+    bundle, failure = _checked_bundle(path, verification_keys(signer=args.signer))
+    if failure is not None:
+        return _report(failure)
+    report = provenance.reproduce(get_storage(), bundle, DEVICE_CLASSES)
+    return _report({**_summary(path, bundle), **report})
+
+
 def cmd_train(args):
+    if args.reproduce:
+        return cmd_reproduce(args)
     if LEGACY_HMAC_KEY:
         logger.warning(
             "MODEL_SIGNING_KEY is set but no longer used to sign models; remove it once "
@@ -673,6 +774,7 @@ COMMANDS = {
     "detect": cmd_detect,
     "ingest": cmd_ingest,
     "train": cmd_train,
+    "verify-model": cmd_verify_model,
     "migrate": cmd_migrate,
     "prune": cmd_prune,
     "demo": cmd_demo,
@@ -719,7 +821,25 @@ def parse_args(argv=None):
         choices=LAYERS,
         help="consume only this layer's topic; repeat for several (default: all layers)",
     )
-    commands.add_parser("train", help="train all layer models on recent stored records")
+    train = commands.add_parser("train", help="train all layer models on recent stored records")
+    train.add_argument(
+        "--reproduce",
+        metavar="MANIFEST",
+        help="train this model again from its recorded data and settings, without saving, "
+        "and report whether it scores identically (exit 0 identical, 1 different, "
+        "3 cannot check)",
+    )
+    verify = commands.add_parser(
+        "verify-model",
+        help="check a model's signature and whether its training records are unchanged "
+        "(exit 0 unchanged, 1 changed or invalid, 3 cannot check)",
+    )
+    verify.add_argument("path", help="the model file or its manifest")
+    verify.add_argument(
+        "--trusted-keys",
+        metavar="FILE",
+        help="public keys the model may be signed with (default: MODEL_TRUSTED_KEYS_FILE)",
+    )
     commands.add_parser("migrate", help="apply pending database schema migrations")
     prune_parser = commands.add_parser(
         "prune", help="delete records and findings older than a number of days"

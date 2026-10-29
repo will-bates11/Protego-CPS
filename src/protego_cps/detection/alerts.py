@@ -30,6 +30,9 @@ severity or makes it correlated. Consumers deduplicate on
       "layers": ["sensor", "network"],
       "per_layer": {layer: {count, records, min_score, p_value, strong, record_ids}},
       "model_versions": {layer: trained_at},  of the model that scored each layer
+      "model_runs": {layer: run_id},  the training run of that model (verify it with
+                                      `protego-cps verify-model`); null for a model
+                                      trained before runs were recorded
       "incident_id": "...",           the incident the finding belongs to; null when
                                       ALERT_INCIDENT_GAP_WINDOWS is off
       "alert_reason": "opened"        the finding opened its incident, or "escalated":
@@ -71,6 +74,7 @@ _FIELDS = (
     "layers",
     "per_layer",
     "model_versions",
+    "model_runs",
     "incident_id",
     "alert_reason",
 )

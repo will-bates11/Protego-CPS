@@ -192,6 +192,7 @@ FINDING = {
     "per_layer": {"sensor": {"count": 1}},
     "detected_at": "2026-01-01T12:02:00",
     "model_versions": {"sensor": "2026-01-01T00:00:00"},
+    "model_runs": {"sensor": "0" * 32},
 }
 
 
@@ -200,6 +201,7 @@ def test_build_alert_format():
     assert alert["schema"] == ALERT_SCHEMA
     assert alert["source_id"] == "plc-7"
     assert alert["model_versions"] == {"sensor": "2026-01-01T00:00:00"}
+    assert alert["model_runs"] == {"sensor": "0" * 32}
     assert "layer_count" not in alert
     json.dumps(alert)
 

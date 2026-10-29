@@ -229,6 +229,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `MODEL_SIGNING_KEY_FILE` | Trainer only: PKCS#8 PEM Ed25519 private key that `train` and `models convert` sign models with (create it with `protego-cps keygen`). Must not be accessible to other users (POSIX). `detect` refuses to start when it is set. | none |
 | `MODEL_SIGNING_KEY_PASSPHRASE_FILE` | Trainer only: file holding the passphrase of an encrypted `MODEL_SIGNING_KEY_FILE` | none |
 | `MODEL_TRUSTED_KEYS_FILE` | Detection only: one or more PEM Ed25519 public keys that models must be signed with. Required by `detect`; re-read when it changes. | none |
+| `PROTEGO_BUILD_COMMIT` | The git commit the code was built from, recorded in the provenance of the models it trains (see "Model provenance"). The image sets it from the `PROTEGO_BUILD_COMMIT` build argument, which `make docker` passes; 7 to 40 hex digits | none |
 | `MODEL_SIGNING_KEY` | The version 1 HMAC secret, only read by `protego-cps models convert` when upgrading (see "Upgrading to skops models and Ed25519 signing"). `detect` refuses to start when it is set. | none |
 
 ## Running detection
@@ -357,12 +358,13 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "layers": ["sensor", "network", "application"],
   "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "record_ids": [1042]}},
   "model_versions": {"sensor": "2026-01-01T00:00:05"},
+  "model_runs": {"sensor": "3f6c1e..."},
   "incident_id": "9a40d2...",
   "alert_reason": "opened"
 }
 ```
 
-`incident_id` is the finding's incident, and `alert_reason` is `opened` when the finding opened it or `escalated` when it raised the incident's severity or made it correlated; both are null with `ALERT_INCIDENT_GAP_WINDOWS=off` and for findings stored before incidents existed. `device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model.
+`incident_id` is the finding's incident, and `alert_reason` is `opened` when the finding opened it or `escalated` when it raised the incident's severity or made it correlated; both are null with `ALERT_INCIDENT_GAP_WINDOWS=off` and for findings stored before incidents existed. `device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model. `model_runs` gives, per layer, that model's training run (see "Model provenance"), or null for a model trained before runs were recorded.
 
 Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY` and those not alerted on, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; incidents are in `cps_data.incidents`.
 
@@ -776,7 +778,9 @@ The manifest:
             "training_range": {"fields": ["sensor_1", "sensor_2", "sensor_3"],
                                "low": [{"$float": "41.7"}, "..."], "high": [{"$float": "58.4"}, "..."]},
             "trained_at": "...", "train_rows": 2000, "train_first_id": 1, "train_last_id": 2000,
-            "train_start": "...", "train_end": "...", "sklearn_version": "..."},
+            "train_start": "...", "train_end": "...", "sklearn_version": "...",
+            "provenance": {"run": {"run_id": "<32 hex>", "started_at": "..."}, "code": {...},
+                           "environment": {...}, "data": {...}, "config": {...}, "seed": 42}},
  "signature": "<base64>"}
 ```
 
@@ -797,6 +801,32 @@ Rotation, without downtime:
 3. Remove the old public key from the trusted keys file. Removal is also revocation: models it signed are rejected at the next cycle, so retrain first. If a private key may have leaked, remove its public key at once and retrain; detection waits for models in the meantime.
 
 A compromised trainer, or a stolen private key, can still sign a model that detects nothing or flags everything, but not one that runs code in the detection service.
+
+## Model provenance
+
+Every model trained by `protego-cps train` records, in its signed manifest, which data, code and configuration produced it (`provenance`), so that "which records and which version trained this model?" has an answer that cannot be altered without breaking the signature:
+
+- `run`: `run_id`, shared by every model of one training run, and when the run started. Findings and alerts carry it per layer as `model_runs`.
+- `code`: the package version, and the git commit the image was built from (`PROTEGO_BUILD_COMMIT`; null for an installation from a source tree).
+- `environment`: the Python, numpy, pandas, scikit-learn, scipy and skops versions.
+- `data`: the training query (`since`, `until`, `limit`, and `max_id`, the highest record id it returned), how many records it returned (`fetched`), how many were left out for lacking a configured field (`skipped`) and used (`used`), the first and last id used, and `sha256`, a digest of the records used: id, timestamp, `source_id` and every field value, in id order, with values written exactly.
+- `config`: a digest of the device classes in force and the model's class. The detection settings and feature definition are signed fields of the manifest already.
+- `seed`: the random state.
+
+Records stored after training have higher ids than `max_id`, so running the recorded query again selects the same records as long as none was changed or deleted.
+
+`protego-cps verify-model PATH` (the model file or its manifest) checks the signature, with the keys in `MODEL_TRUSTED_KEYS_FILE` or `--trusted-keys FILE` (and the trainer's own key when `MODEL_SIGNING_KEY_FILE` is set), then runs the recorded query again and compares the records. It prints a JSON report and exits with:
+
+| Exit | `status` | Meaning |
+|------|----------|---------|
+| 0 | `unchanged` | Every training record is as it was |
+| 1 | `changed` | A training record was changed, or the query now selects different records |
+| 1 | `invalid` | The model failed verification (signature, key, hash, metadata) |
+| 3 | `unavailable` | The check could not be made: some training records are no longer stored (`RETENTION_DAYS` prunes them), the model predates provenance, or `DEVICE_CLASSES_FILE` changed since a class model was trained |
+
+`protego-cps train --reproduce MANIFEST`, where the trainer runs, trains the model again from the recorded records with the manifest's own detection settings and feature definition, without saving anything, and compares it with the signed model: the scores of every training record, the calibration and the training range. It exits 0 when they are identical, 1 when they differ or the data changed, and 3 when the check cannot be made, as above. Identical results need identical library versions as well as data; the report lists the versions that differ from the ones recorded (`environment_differences`).
+
+Limits: reproduction needs the training records, so with `RETENTION_DAYS` shorter than the training window's age it reports `unavailable`; export or back up the database if models must stay reproducible for longer. Models trained before provenance was recorded have none, and neither do the models `protego-cps evaluate` fits, which are never saved.
 
 ## Production Best Practices
 

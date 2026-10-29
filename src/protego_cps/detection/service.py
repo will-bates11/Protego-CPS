@@ -892,6 +892,13 @@ class DetectionService:
                 for layer, bundle in bundles.items()
                 if bundle is not None
             }
+            # The training run of each model (see protego_cps.provenance); models
+            # trained before provenance was recorded have none.
+            f["model_runs"] = {
+                layer: ((bundle.get("provenance") or {}).get("run") or {}).get("run_id")
+                for layer, bundle in bundles.items()
+                if bundle is not None
+            }
             f["correlation_mode"] = self.mode
             f["min_layers"] = self.min_layers
             f["finding_id"] = finding_id(

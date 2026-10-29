@@ -79,6 +79,17 @@ def test_new_layer_is_added_and_severity_recomputed():
     assert merged["revision"] == 2 and merged["revised_at"] == NOW
     # The stored finding's model versions win; new layers add theirs.
     assert merged["model_versions"] == {"sensor": "t1", "network": "t2"}
+    assert "model_runs" not in merged
+
+
+def test_model_runs_merge_like_model_versions():
+    stored = {**_finding({"sensor": _stats(ids=(1,))}), "model_runs": {"sensor": "r1"}}
+    new = {
+        **_finding({"network": _stats(ids=(7,))}),
+        "model_runs": {"network": "r2", "sensor": "r9"},
+    }
+    merged = merge_findings(stored, new, 2, NOW)
+    assert merged["model_runs"] == {"sensor": "r1", "network": "r2"}
     assert escalated(stored, merged)
     # The stored finding is not modified.
     assert stored["layers"] == ["sensor"]

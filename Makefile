@@ -92,7 +92,7 @@ lock-check:
 # the runtime directories in /app, and passes the validate, health and a
 # short evaluate run.
 docker:
-	docker build -t protego-cps:ci .
+	docker build --build-arg PROTEGO_BUILD_COMMIT="$$(git rev-parse HEAD 2>/dev/null)" -t protego-cps:ci .
 	test "$$(docker run --rm protego-cps:ci id -u)" != "0"
 	test "$$(docker run --rm protego-cps:ci ls -A /app | tr '\n' ' ')" = "keys logs models "
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-validate

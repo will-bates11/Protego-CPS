@@ -44,7 +44,7 @@ def service(storage, tmp_path, clock):
     )
 
 
-def seed_and_train(storage, model_dir, rows=300):
+def seed_and_train(storage, model_dir, rows=300, run_id=None):
     rng = np.random.default_rng(0)
     for layer in LAYERS:
         records = synthetic.normal_records(layer, rows, rng)
@@ -58,6 +58,7 @@ def seed_and_train(storage, model_dir, rows=300):
             DETECTION,
             model_path=model_path(model_dir, layer),
             signer=SIGNER,
+            provenance=None if run_id is None else {"run": {"run_id": run_id}},
         )
 
 
@@ -255,6 +256,8 @@ def test_findings_record_model_versions_and_metrics(service, storage, tmp_path, 
     finding = findings[0]
     assert finding["detected_at"] == clock.now.isoformat()
     assert set(finding["model_versions"]) == set(finding["layers"])
+    # Models trained without provenance have no run.
+    assert finding["model_runs"] == dict.fromkeys(finding["layers"])
     assert metrics.MODEL_LOADED.value(layer="sensor", key_id=SIGNER.key_id) == 1
     assert metrics.MODEL_TRAINED.value(layer="sensor") > 0
     assert metrics.RECORDS_SCORED.value(layer="sensor") == 1
@@ -270,3 +273,14 @@ def test_rejected_model_is_counted(storage, tmp_path, clock):
     other = DetectionService(storage, str(tmp_path), trusted, CORRELATION, clock=clock)
     other.load_models()
     assert metrics.MODEL_REJECTED.value(layer="sensor", reason="untrusted_key") == 1
+
+
+def test_findings_record_the_training_run_of_each_model(service, storage, tmp_path, clock):
+    seed_and_train(storage, str(tmp_path), run_id="a" * 32)
+    for layer in LAYERS:
+        insert(storage, layer, T0 + timedelta(minutes=10, seconds=5), anomalous=True)
+    clock.now = T0 + timedelta(minutes=13)
+    findings, _ = service.run_cycle()
+    assert findings[0]["model_runs"] == dict.fromkeys(LAYERS, "a" * 32)
+    stored = next(iter(storage.anomalies))["anomaly_details"]
+    assert stored["model_runs"] == findings[0]["model_runs"]

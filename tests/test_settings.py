@@ -391,3 +391,17 @@ def test_detector_defaults_follow_the_detector():
     assert explicit.detection["contamination"] == 0.001 and explicit.correlation["alpha"] == "auto"
     with pytest.raises(ConfigError, match="cannot be auto"):
         load(DB_MOCK="true", DETECTOR="deviation", DETECTOR_CONTAMINATION="auto")
+
+
+def test_build_commit():
+    assert load(DB_MOCK="true").build == {"commit": None}
+    assert load(DB_MOCK="true", PROTEGO_BUILD_COMMIT="").build == {"commit": None}
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    assert load(DB_MOCK="true", PROTEGO_BUILD_COMMIT=commit.upper()).build == {"commit": commit}
+    assert load(DB_MOCK="true", PROTEGO_BUILD_COMMIT="abc1234").build == {"commit": "abc1234"}
+
+
+@pytest.mark.parametrize("value", ["abc12", "not-a-commit", "0" * 41, "abc1234\nx"])
+def test_invalid_build_commit_rejected(value):
+    with pytest.raises(ConfigError, match="PROTEGO_BUILD_COMMIT"):
+        load(DB_MOCK="true", PROTEGO_BUILD_COMMIT=value)
