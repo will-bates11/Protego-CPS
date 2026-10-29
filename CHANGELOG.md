@@ -1,10 +1,12 @@
 # Changelog
 
-Notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project will use [Semantic Versioning](https://semver.org/) from its first release.
+Notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-The first release, 0.1.0, will contain everything below. It replaces the 2025 prototype, whose scripts, layout and configuration are not kept compatible.
+## [0.1.0] - 2026-10-29
+
+The first release. It replaces the 2025 prototype, whose scripts, layout and configuration are not kept compatible.
 
 ### Added
 
@@ -62,3 +64,6 @@ The first release, 0.1.0, will contain everything below. It replaces the 2025 pr
 ### Removed
 
 - The prototype's `scripts/main.py` single-pass training and detection flow (replaced by the `train` and `detect` commands), `setup.py`, the ZooKeeper-based Kafka setup, and CHANGES.md.
+
+[Unreleased]: https://github.com/will-bates11/Protego-CPS/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/will-bates11/Protego-CPS/releases/tag/v0.1.0

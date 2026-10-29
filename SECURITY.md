@@ -2,7 +2,11 @@
 
 ## Supported versions
 
-Protego CPS has not made a release yet. Security fixes are made on `main`.
+| Version | Supported |
+|---------|-----------|
+| 0.1.x | Yes |
+
+Security fixes are made on `main` and released as 0.1.x patch releases until the next minor release.
 
 ## Reporting a vulnerability
 
