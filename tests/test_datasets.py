@@ -31,7 +31,8 @@ START = pd.Timestamp("2021-01-01 00:00:00")
 
 
 def _sha(path):
-    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 # helpers
@@ -240,8 +241,7 @@ def _labelled_version(tmp_path, monkeypatch, label_times):
         "hai-train1.csv": _hai_frame(1200, rng, START),
         "hai-test1.csv": _hai_frame(1200, rng, START + pd.Timedelta(days=1), attacks=((60, 179),)),
     }
-    for frame in frames.values():
-        frame.rename(columns={"time": "timestamp"}, inplace=True)
+    frames = {name: f.rename(columns={"time": "timestamp"}) for name, f in frames.items()}
     test = frames["hai-test1.csv"]
     labels = pd.DataFrame({"timestamp": label_times(test["timestamp"]), "label": test["attack"]})
     readings = {
