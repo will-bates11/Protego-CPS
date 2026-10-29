@@ -3,6 +3,11 @@
 # Secrets and settings come from .env (copy .env.example). DB_PASSWORD is
 # required; compose refuses to start without it.
 #
+# DB_USER and DB_PASSWORD are the database owner's, used only by db-init. Every
+# other service connects as its own least-privilege login role (see "Database
+# roles" in DEPLOYMENT.md), with a password db-init generates into a volume only
+# that service mounts.
+#
 # Models are signed with an Ed25519 key pair that the keygen service creates on
 # first start. Only the trainer mounts the private key (volume signing_key); the
 # detection service mounts the public keys only (volume trusted_keys), so it
@@ -13,14 +18,14 @@
 # before exposing this stack beyond a single trusted host.
 name: protego-cps
 
-# Settings shared by the detection service and the trainer.
+# Settings shared by the application services. Each sets its own DB_USER and
+# DB_PASSWORD_FILE; only db-init applies migrations.
 x-app-environment: &app-environment
   DB_MOCK: "false"
   DB_HOST: postgres
   DB_PORT: 5432
-  DB_USER: ${DB_USER:-cps_user}
-  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
   DB_NAME: ${DB_NAME:-cps_data}
+  DB_AUTO_MIGRATE: "false"
   KAFKA_BOOTSTRAP_SERVERS: kafka:9092
   KAFKA_TOPIC_SENSOR: ${KAFKA_TOPIC_SENSOR:-sensor_data}
   KAFKA_TOPIC_NETWORK: ${KAFKA_TOPIC_NETWORK:-network_data}
@@ -44,7 +49,8 @@ x-app-environment: &app-environment
   ALERT_MIN_SEVERITY: ${ALERT_MIN_SEVERITY:-medium}
   ALERT_MAX_AGE_HOURS: ${ALERT_MAX_AGE_HOURS:-24}
   ALERT_INCIDENT_GAP_WINDOWS: ${ALERT_INCIDENT_GAP_WINDOWS:-1}
-  RETENTION_DAYS: ${RETENTION_DAYS:-0}
+  # Retention is the pruner's job (profile "retention"); the other roles cannot delete.
+  RETENTION_DAYS: "0"
   # Status endpoints stay inside the container unless published.
   STATUS_BIND: 127.0.0.1
   STATUS_PORT: 8000
@@ -126,25 +132,93 @@ services:
       disable: true
     restart: "no"
 
-  # Continuous ingestion and detection. Models are read-only here; only the
-  # trainer can write them. Until a model exists the service ingests and waits.
-  protego-cps:
+  # On every start: applies pending migrations and the least-privilege roles as
+  # the database owner, creates or updates each service's login role, and
+  # generates any missing login password into that service's volume. Then exits.
+  db-init:
     build: .
-    command: ["protego-cps", "detect"]
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        protego-cps migrate &&
+        protego-cps roles --create-passwords
+        --login protego_ingester=ingest:/app/keys/db/ingest/password
+        --login protego_detector=detect:/app/keys/db/detect/password
+        --login protego_trainer=train:/app/keys/db/train/password
+        --login protego_pruner=prune:/app/keys/db/prune/password
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_MOCK: "false"
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-cps_data}
+      DB_USER: ${DB_USER:-cps_user}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FILE: ""
+    volumes:
+      - db_password_ingest:/app/keys/db/ingest
+      - db_password_detect:/app/keys/db/detect
+      - db_password_train:/app/keys/db/train
+      - db_password_prune:/app/keys/db/prune
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  # Consumes Kafka and stores records, as protego_ingester: it can add records
+  # and nothing else.
+  ingest:
+    build: .
+    command: ["protego-cps", "ingest"]
     depends_on:
       kafka:
         condition: service_healthy
-      postgres:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *app-environment
+      DB_USER: protego_ingester
+      DB_PASSWORD_FILE: /app/keys/db/ingest/password
+    volumes:
+      - db_password_ingest:/app/keys/db/ingest:ro
+    # Ready means: every consumer is up.
+    healthcheck:
+      test: ["CMD", "protego-cps-health", "--service"]
+      interval: 30s
+      timeout: 15s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  # Continuous detection on stored records, as protego_detector: it can read
+  # records and write findings, but not records or the schema. Models are
+  # read-only here; only the trainer can write them.
+  protego-cps:
+    build: .
+    command: ["protego-cps", "detect", "--no-ingest"]
+    depends_on:
+      kafka:
         condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
       keygen:
         condition: service_completed_successfully
     environment:
       <<: *app-environment
+      DB_USER: protego_detector
+      DB_PASSWORD_FILE: /app/keys/db/detect/password
       # Public keys only; the service refuses to start with a private key setting.
       MODEL_TRUSTED_KEYS_FILE: /app/keys/trusted/trusted_keys.pem
     volumes:
       - models:/app/models:ro
       - trusted_keys:/app/keys/trusted:ro
+      - db_password_detect:/app/keys/db/detect:ro
     # Ready means: detection loop running, all models loaded, consumers up.
     # Until the trainer has run this reports unhealthy, which is expected.
     healthcheck:
@@ -159,23 +233,27 @@ services:
         limits:
           memory: 2g
 
-  # Trains all layer models on recent stored records:
+  # Trains all layer models on recent stored records, as protego_trainer, which
+  # can only read records:
   #   docker compose --profile train run --rm trainer
   # The detection service picks up new models automatically.
   trainer:
     build: .
     command: ["protego-cps", "train"]
     depends_on:
-      postgres:
-        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
       keygen:
         condition: service_completed_successfully
     environment:
       <<: *app-environment
+      DB_USER: protego_trainer
+      DB_PASSWORD_FILE: /app/keys/db/train/password
       MODEL_SIGNING_KEY_FILE: /app/keys/signing/${MODEL_SIGNING_KEY_NAME:-model_signing_key}.pem
     volumes:
       - models:/app/models
       - signing_key:/app/keys/signing:ro
+      - db_password_train:/app/keys/db/train:ro
     # One-shot job; the image's service health check does not apply.
     healthcheck:
       disable: true
@@ -185,6 +263,32 @@ services:
         limits:
           memory: 2g
     profiles: ["train"]
+
+  # Deletes records and findings older than RETENTION_DAYS once an hour, as
+  # protego_pruner, the only role that can delete. Set RETENTION_DAYS in .env:
+  #   docker compose --profile retention up -d
+  pruner:
+    build: .
+    entrypoint: ["sh", "-c"]
+    command: ["while true; do protego-cps prune; sleep 3600; done"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *app-environment
+      DB_USER: protego_pruner
+      DB_PASSWORD_FILE: /app/keys/db/prune/password
+      RETENTION_DAYS: ${RETENTION_DAYS:-0}
+    volumes:
+      - db_password_prune:/app/keys/db/prune:ro
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    profiles: ["retention"]
 
   test-data-generator:
     build: .
@@ -222,3 +326,9 @@ volumes:
   signing_key:
   # The public keys models must be signed with; read-only in the detection service.
   trusted_keys:
+  # Each service's database login password, written by db-init and mounted
+  # read-only by that service only.
+  db_password_ingest:
+  db_password_detect:
+  db_password_train:
+  db_password_prune:

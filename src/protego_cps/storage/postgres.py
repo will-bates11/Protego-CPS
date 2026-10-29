@@ -694,6 +694,87 @@ class PostgresStorage:
                 applied.append(name)
         return applied
 
+    def apply_roles(self, logins: Iterable[Any] = ()) -> None:
+        """
+        Apply roles.sql and create or update service login roles, in one
+        transaction under the migration lock (see protego_cps.storage.roles).
+
+        Each login gets its password (hashed with SCRAM-SHA-256 on the client),
+        loses any elevated attribute, and ends up a member of its one group role
+        only: other memberships, including earlier grants by hand, are revoked,
+        and so are privileges on cps_data granted to the login itself.
+        A migrate login acts as protego_migrate (SET role).
+        Needs a superuser, or a CREATEROLE role that owns the cps_data objects.
+        :param logins: protego_cps.storage.roles.Login items.
+        :raises ValueError: If a login is the role this connection uses.
+        """
+        from psycopg2.extensions import encrypt_password
+
+        from protego_cps.storage.roles import roles_sql
+
+        statements = roles_sql()
+        logins = list(logins)
+
+        def operation(cur):
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", [MIGRATION_LOCK_ID])
+            cur.execute(statements)
+            cur.execute("SELECT current_user")
+            current = cur.fetchone()[0]
+            for login in logins:
+                if login.name == current:
+                    raise ValueError(f"{login.name} is the role applying the roles")
+                name = sql.Identifier(login.name)
+                hashed = encrypt_password(
+                    login.password, login.name, cur.connection, "scram-sha-256"
+                )
+                cur.execute(
+                    "SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication "
+                    "OR rolbypassrls FROM pg_roles WHERE rolname = %s",
+                    [login.name],
+                )
+                row = cur.fetchone()
+                if row is None:
+                    cur.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD %s").format(name), [hashed])
+                else:
+                    cur.execute(
+                        sql.SQL("ALTER ROLE {} WITH LOGIN PASSWORD %s").format(name), [hashed]
+                    )
+                    if row[0]:
+                        cur.execute(
+                            sql.SQL(
+                                "ALTER ROLE {} NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                                "NOREPLICATION NOBYPASSRLS"
+                            ).format(name)
+                        )
+                cur.execute(
+                    "SELECT g.rolname FROM pg_auth_members m "
+                    "JOIN pg_roles g ON g.oid = m.roleid "
+                    "JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = %s",
+                    [login.name],
+                )
+                for (group,) in cur.fetchall():
+                    if group != login.group:
+                        cur.execute(
+                            sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(group), name)
+                        )
+                cur.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(login.group), name))
+                # Privileges come from the group only: drop any granted to the
+                # login directly.
+                for objects in ("ALL TABLES IN SCHEMA", "ALL SEQUENCES IN SCHEMA", "SCHEMA"):
+                    cur.execute(
+                        sql.SQL("REVOKE ALL ON {} {} FROM {}").format(
+                            sql.SQL(objects), sql.Identifier(SCHEMA), name
+                        )
+                    )
+                # A migrator acts as protego_migrate, so tables added by later
+                # migrations are owned by the group role, not the login.
+                if login.group == "protego_migrate":
+                    cur.execute(sql.SQL("ALTER ROLE {} SET role = 'protego_migrate'").format(name))
+                else:
+                    cur.execute(sql.SQL("ALTER ROLE {} RESET role").format(name))
+
+        self._run(operation)
+
     def count(self, layer: str) -> int:
         check_layer(layer)
         query = sql.SQL("SELECT count(*) FROM {}.{}").format(

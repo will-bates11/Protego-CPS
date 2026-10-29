@@ -1,6 +1,6 @@
 """
-protego-cps command line: detect, ingest, train, verify-model, migrate, prune,
-demo, evaluate, keygen and models.
+protego-cps command line: detect, ingest, train, verify-model, migrate, roles,
+prune, demo, evaluate, keygen and models.
 """
 
 import argparse
@@ -565,6 +565,39 @@ def prune(storage, days, now=None):
     return deleted
 
 
+def cmd_roles(args):
+    from protego_cps.storage import roles as db_roles
+    from protego_cps.storage.postgres import PostgresStorage
+
+    if args.print:
+        sys.stdout.write(db_roles.roles_sql())
+        return EXIT_OK
+    if DATABASE["mock"]:
+        raise ConfigError("roles needs PostgreSQL (DB_MOCK=false)")
+    specs = [db_roles.parse_login(text) for text in args.login or []]
+    duplicates = sorted({s.name for s in specs if [x.name for x in specs].count(s.name) > 1})
+    if duplicates:
+        raise ConfigError(f"--login names a role more than once: {', '.join(duplicates)}")
+    logins = [
+        db_roles.Login(
+            s.name, s.group, db_roles.read_password(s.password_file, args.create_passwords)
+        )
+        for s in specs
+    ]
+    storage = get_storage()
+    if not isinstance(storage, PostgresStorage):
+        raise ConfigError("roles needs PostgreSQL (DB_MOCK=false)")
+    try:
+        storage.apply_roles(logins)
+    except ValueError as e:
+        raise ConfigError(f"--login: {e}") from None
+    logger.info(
+        "Applied database roles%s",
+        "; login roles: " + ", ".join(f"{x.name} ({x.group})" for x in logins) if logins else "",
+    )
+    return EXIT_OK
+
+
 def cmd_prune(args):
     days = args.days if args.days is not None else SERVICE["retention_days"]
     if not days:
@@ -776,6 +809,7 @@ COMMANDS = {
     "train": cmd_train,
     "verify-model": cmd_verify_model,
     "migrate": cmd_migrate,
+    "roles": cmd_roles,
     "prune": cmd_prune,
     "demo": cmd_demo,
     "evaluate": cmd_evaluate,
@@ -841,6 +875,25 @@ def parse_args(argv=None):
         help="public keys the model may be signed with (default: MODEL_TRUSTED_KEYS_FILE)",
     )
     commands.add_parser("migrate", help="apply pending database schema migrations")
+    roles = commands.add_parser(
+        "roles",
+        help="apply the least-privilege database roles (after migrate) and create or update "
+        "service login roles; needs the database owner or a superuser",
+    )
+    roles.add_argument("--print", action="store_true", help="print the roles SQL and exit")
+    roles.add_argument(
+        "--login",
+        action="append",
+        metavar="NAME=SERVICE:PASSWORD_FILE",
+        help="create or update login role NAME as a member of SERVICE's group only "
+        "(migrate, ingest, detect, train or prune), with the password in PASSWORD_FILE; "
+        "repeat for several",
+    )
+    roles.add_argument(
+        "--create-passwords",
+        action="store_true",
+        help="write a new random password (mode 0600) to each missing PASSWORD_FILE",
+    )
     prune_parser = commands.add_parser(
         "prune", help="delete records and findings older than a number of days"
     )

@@ -54,6 +54,15 @@ services:
         --entity-type users --entity-name protego
     restart: "no"
 
+  ingest:
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *kafka-client
+    volumes:
+      - ./certs/ca.pem:/etc/protego/certs/ca.pem:ro
+
   protego-cps:
     depends_on:
       kafka-init:

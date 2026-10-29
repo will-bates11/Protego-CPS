@@ -12,21 +12,19 @@
 --   protego_train    reads records                      (`protego-cps train`)
 --   protego_prune    deletes old records and findings   (`protego-cps prune`)
 --
--- Run it after `protego-cps migrate`, and again after every upgrade that adds
+-- Apply it after `protego-cps migrate`, and again after every upgrade that adds
 -- migrations, as a superuser or as a role with CREATEROLE that owns the cps_data
--- objects. It is idempotent:
+-- objects. It is idempotent. `protego-cps roles` applies it and creates or
+-- updates one login role per service, each a member of exactly one group:
 --
---   psql -v ON_ERROR_STOP=1 -d cps_data -f sql/roles.sql
+--   protego-cps roles --create-passwords \
+--     --login protego_detector=detect:/run/secrets/detector ...
 --
--- Then create one login role per service, for example:
---
---   CREATE ROLE protego_detector LOGIN PASSWORD '...' IN ROLE protego_detect;
---   CREATE ROLE protego_migrator LOGIN PASSWORD '...' IN ROLE protego_migrate;
---   ALTER ROLE protego_migrator SET role = 'protego_migrate';
---
--- The last line makes the migrator act as protego_migrate, so tables added by
--- later migrations are owned by the group role too. Run every service except
--- the migrator with DB_AUTO_MIGRATE=false. See "Database roles" in DEPLOYMENT.md.
+-- `protego-cps roles --print` prints this file, to apply it by other means.
+-- A migrator login should act as protego_migrate (ALTER ROLE ... SET role =
+-- 'protego_migrate'), so that tables added by later migrations are owned by
+-- the group role too. Run every service except the migrator with
+-- DB_AUTO_MIGRATE=false. See "Database roles" in DEPLOYMENT.md.
 
 DO $$
 DECLARE
