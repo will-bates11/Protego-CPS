@@ -17,6 +17,7 @@ import pandas as pd
 import psycopg2
 import pytest
 
+from protego_cps.detection.silence import SilenceTracker
 from protego_cps.storage.postgres import PostgresStorage, migration_files
 
 T0 = datetime(2026, 1, 1, 12, 0, 0)
@@ -420,6 +421,25 @@ def test_detection_progress(pg):
 
 
 @pytest.mark.integration
+def test_checkpoint_keeps_silence_tracking(pg):
+    # Times are integer nanoseconds, beyond 32 and 53 bits (#86).
+    tracker = SilenceTracker(60, 2, 2)
+    b0 = pd.Timestamp("2026-01-01 12:00:00")
+    present = {
+        "sensor": {
+            b0 + pd.Timedelta(minutes=m): {"b", *(["a"] if m < 12 else [])} for m in range(15)
+        }
+    }
+    tracker.update(present)
+    assert tracker.silent("sensor") == 1
+    checkpoint = {"watermarks": {}, "horizon": None, "state": {"silence": tracker.state()}}
+    pg.save_cycle([], checkpoint)
+    restored = SilenceTracker(60, 2, 2)
+    assert restored.restore(pg.load_checkpoint()["state"]["silence"])
+    assert restored.state() == tracker.state()
+    assert restored.silent("sensor") == 1
+
+
 def test_checkpoint_and_findings_commit_together(pg):
     before = {"watermarks": {"sensor": 1}, "horizon": None, "state": {}}
     pg.save_cycle([], before)

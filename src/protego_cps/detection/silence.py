@@ -19,12 +19,15 @@ A source is learned before it is judged: until it has records in at least
 LEARN_RECORDS_BUCKETS buckets spanning at least learn_buckets. After that
 its threshold is fixed, so an attacker cannot raise it by stretching
 silences one at a time. State is kept for at most max_sources sources per
-layer, dropping the longest unseen first, and starts afresh when the service
-restarts.
+layer, dropping the longest unseen first. The detection service saves it in
+its checkpoint (see state and restore), so a restart neither forgets an
+ongoing silence nor learns every source again.
 """
 
+import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 import pandas as pd
 
@@ -32,6 +35,12 @@ import pandas as pd
 LEARN_RECORDS_BUCKETS = 10
 # As history features keep (see protego_cps.processing.features).
 MAX_SOURCES = 10_000
+# Ended silences kept per source, so late findings in them are still marked.
+HISTORY = 4
+# Version of the saved state (see SilenceTracker.state).
+STATE_VERSION = 1
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -138,7 +147,7 @@ class SilenceTracker:
                 state.silence.end = bucket
                 ended.append(state.silence)
                 state.history.append(state.silence)
-                del state.history[:-4]
+                del state.history[:-HISTORY]
                 state.silence = None
             elif not state.learned:
                 state.longest = max(state.longest, state.run)
@@ -189,3 +198,114 @@ class SilenceTracker:
     def silent(self, layer: str) -> int:
         """Sources silent in the layer now."""
         return sum(s.silence is not None for s in self._sources.get(layer, {}).values())
+
+    # Saving and restoring. Times are saved as integer nanoseconds since the
+    # epoch (bucket starts, naive UTC), so a restored bucket compares equal.
+
+    def state(self) -> dict[str, Any]:
+        """The tracker's state, JSON-serializable, for the detection checkpoint."""
+        return {
+            "version": STATE_VERSION,
+            "hop_ns": self.hop.value,
+            "done": None if self._done is None else self._done.value,
+            "layers": {
+                layer: {source: _save(state) for source, state in known.items()}
+                for layer, known in self._sources.items()
+            },
+        }
+
+    def restore(self, saved: Any) -> bool:
+        """
+        Replace the state with one saved by state(). A state saved with another
+        bucket length, of another version or malformed is not used: the
+        tracker starts afresh, and the reason is logged.
+        :return: Whether the saved state was used.
+        """
+        if not isinstance(saved, Mapping) or saved.get("version") != STATE_VERSION:
+            logger.warning("Saved silence tracking is of an unknown version; starting afresh")
+            return False
+        if saved.get("hop_ns") != self.hop.value:
+            logger.warning(
+                "Correlation window settings changed since silence tracking was saved; "
+                "every source is learned again"
+            )
+            return False
+        try:
+            done = saved.get("done")
+            sources = {
+                str(layer): {
+                    str(source): _load(str(layer), str(source), entry)
+                    for source, entry in known.items()
+                }
+                for layer, known in saved["layers"].items()
+            }
+            restored_done = None if done is None else _time(done)
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            logger.warning("Saved silence tracking is malformed; starting afresh")
+            return False
+        for layer, known in sources.items():
+            if len(known) > self.max_sources:
+                keep = sorted(known, key=lambda s: known[s].last)[-self.max_sources :]
+                sources[layer] = {s: known[s] for s in keep}
+        self._sources = sources
+        self._done = restored_done
+        return True
+
+
+def _time(value: Any) -> pd.Timestamp:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("time must be an integer")
+    return pd.Timestamp(value)
+
+
+def _optional(value: Any) -> pd.Timestamp | None:
+    return None if value is None else _time(value)
+
+
+def _count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("count must be a non-negative integer")
+    return value
+
+
+def _save_silence(s: Silence) -> list[Any]:
+    return [s.start.value, s.detected.value, None if s.end is None else s.end.value]
+
+
+def _load_silence(layer: str, source: str, entry: Any) -> Silence:
+    start, detected, end = entry
+    return Silence(layer, source, _time(start), _time(detected), _optional(end))
+
+
+def _save(state: _Source) -> dict[str, Any]:
+    return {
+        "first": state.first.value,
+        "last": state.last.value,
+        "buckets": state.buckets,
+        "run": state.run,
+        "run_start": None if state.run_start is None else state.run_start.value,
+        "longest": state.longest,
+        "learned": state.learned,
+        "silence": None if state.silence is None else _save_silence(state.silence),
+        "history": [_save_silence(s) for s in state.history],
+    }
+
+
+def _load(layer: str, source: str, entry: Mapping[str, Any]) -> _Source:
+    if not isinstance(entry["learned"], bool):
+        raise TypeError("learned must be a boolean")
+    silence = entry["silence"]
+    history = entry["history"]
+    if not isinstance(history, list):
+        raise TypeError("history must be a list")
+    return _Source(
+        first=_time(entry["first"]),
+        last=_time(entry["last"]),
+        buckets=_count(entry["buckets"]),
+        run=_count(entry["run"]),
+        run_start=_optional(entry["run_start"]),
+        longest=_count(entry["longest"]),
+        learned=entry["learned"],
+        silence=None if silence is None else _load_silence(layer, source, silence),
+        history=[_load_silence(layer, source, s) for s in history[-HISTORY:]],
+    )

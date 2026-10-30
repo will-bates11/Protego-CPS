@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 
 import pandas as pd
@@ -207,10 +208,10 @@ def trained(storage, tmp_path):
     return str(tmp_path)
 
 
-def stream(storage, minutes, skip=lambda layer, source, minute: False):
+def stream(storage, minutes, skip=lambda layer, source, minute: False, first=0):
     """Two sources, each sending in every layer twice a minute."""
     start = T0 + timedelta(seconds=5)
-    for minute in range(minutes):
+    for minute in range(first, minutes):
         for source in ("a", "b"):
             for layer in LAYERS:
                 if skip(layer, source, minute):
@@ -220,13 +221,13 @@ def stream(storage, minutes, skip=lambda layer, source, minute: False):
                     insert(storage, layer, when, seed=minute * 7 + half, source_id=source)
 
 
-def run_service(storage, model_dir, minutes, silence_windows=2):
+def run_service(storage, model_dir, minutes, silence_windows=2, correlation=CORRELATION):
     clock = Clock(T0 + timedelta(minutes=minutes + 5))
     service = DetectionService(
         storage,
         model_dir,
         TRUSTED,
-        CORRELATION,
+        correlation,
         max_records=100_000,
         clock=clock,
         silence_windows=silence_windows,
@@ -282,3 +283,145 @@ def test_service_reports_no_silence_without_evidence_or_when_off(storage, traine
         stream(storage, minutes, lambda layer, source, m: source == "a" and m >= stop)
     findings = run_service(storage, trained, minutes, silence_windows)
     assert all(f["silent_layers"] == [] for f in findings)
+
+
+# Saving and restoring (#86)
+
+
+def gone_quiet():
+    t = tracker()
+    everything = range(40)
+    stops = range(31)
+    run(t, {"sensor": {"a": stops, "b": everything}, "network": {"a": everything}})
+    return t
+
+
+def test_state_round_trips_through_json():
+    t = gone_quiet()
+    assert t.silent("sensor") == 1
+    restored = tracker()
+    assert restored.restore(json.loads(json.dumps(t.state())))
+    assert restored.silent("sensor") == 1
+    assert restored.state() == t.state()
+    assert restored.silent_layers("a", bucket(35), bucket(36)) == ["sensor"]
+    # Buckets already followed are not followed again; later ones continue.
+    started, ended = run(restored, {"sensor": {"a": range(42), "b": range(42)}})
+    assert started == []
+    assert [(s.start, s.end) for s in ended] == [(bucket(31), bucket(40))]
+
+
+def test_restored_sources_are_judged_without_learning_again():
+    t = tracker(learn=20)
+    run(t, {"sensor": {"a": range(30), "b": range(30)}})
+    restored = tracker(learn=20)
+    assert restored.restore(t.state())
+    started, _ = run(restored, {"sensor": {"a": [30, 33, 34], "b": range(30, 35)}})
+    assert [(s.start, s.detected) for s in started] == [(bucket(31), bucket(32))]
+
+
+def test_state_saved_with_another_bucket_length_is_not_used(caplog):
+    t = gone_quiet()
+    other = SilenceTracker(30, 2, 20)
+    with caplog.at_level("WARNING"):
+        assert not other.restore(t.state())
+    assert "every source is learned again" in caplog.text
+    assert other.silent("sensor") == 0
+
+
+def malformed():
+    good = gone_quiet().state()
+
+    def changed(edit):
+        state = json.loads(json.dumps(good))
+        edit(state)
+        return state
+
+    entry = ("layers", "sensor", "a")
+
+    def set_entry(key, value):
+        def edit(state):
+            state[entry[0]][entry[1]][entry[2]][key] = value
+
+        return edit
+
+    return [
+        None,
+        [],
+        "state",
+        changed(lambda s: s.update(version=2)),
+        changed(lambda s: s.pop("layers")),
+        changed(lambda s: s.update(layers=[])),
+        changed(lambda s: s.update(done="yesterday")),
+        changed(lambda s: s["layers"].update(sensor=[1, 2])),
+        changed(lambda s: s["layers"]["sensor"].update(a=[1, 2])),
+        changed(set_entry("first", "2026-01-01")),
+        changed(set_entry("buckets", -1)),
+        changed(set_entry("run", True)),
+        changed(set_entry("learned", "yes")),
+        changed(set_entry("silence", [1, 2])),
+        changed(set_entry("silence", {"start": 1})),
+        changed(set_entry("history", "none")),
+        changed(set_entry("last", 10**30)),
+        changed(lambda s: s["layers"]["sensor"]["a"].pop("longest")),
+    ]
+
+
+@pytest.mark.parametrize("state", malformed())
+def test_malformed_state_starts_afresh(state, caplog):
+    t = tracker()
+    with caplog.at_level("WARNING"):
+        assert not t.restore(state)
+    assert "starting afresh" in caplog.text or "learned again" in caplog.text
+    assert t.state()["layers"] == {}
+
+
+def test_restored_state_is_bounded():
+    t = SilenceTracker(60, 2, 20, max_sources=10)
+    run(t, {"sensor": {s: [i] for i, s in enumerate("abcdefghij")}})
+    small = SilenceTracker(60, 2, 20, max_sources=3)
+    assert small.restore(t.state())
+    assert sorted(small.state()["layers"]["sensor"]) == ["h", "i", "j"]
+
+
+def test_service_keeps_a_silence_across_a_restart(storage, trained, caplog):
+    before = SILENCE_LEARN_WINDOWS + 10
+    stop = SILENCE_LEARN_WINDOWS + 2
+    quiet = lambda layer, source, m: source == "a" and m >= stop  # noqa: E731
+    stream(storage, before, quiet)
+    run_service(storage, trained, before)
+    assert metrics.SOURCES_SILENT.value(layer="sensor") == 1
+    stream(storage, before + 10, quiet, first=before)
+    with caplog.at_level("INFO"):
+        run_service(storage, trained, before + 10)
+    assert "Resumed silence tracking" in caplog.text
+    # Still silent, and not reported a second time.
+    assert metrics.SOURCES_SILENT.value(layer="sensor") == 1
+    assert metrics.SOURCE_SILENCES.value(layer="sensor") == 1
+
+
+def test_service_judges_learned_sources_right_after_a_restart(storage, trained):
+    before = SILENCE_LEARN_WINDOWS + 5
+    stream(storage, before)
+    run_service(storage, trained, before)
+    quiet = range(before + 2, before + 5)
+    stream(
+        storage,
+        before + 10,
+        lambda layer, source, m: (layer, source) == ("network", "a") and m in quiet,
+        first=before,
+    )
+    findings = run_service(storage, trained, before + 10)
+    first = (T0 + timedelta(minutes=quiet[0])).isoformat()
+    assert ("a", first, ["network"]) in silences(f for f in findings if f["silent_layers"])
+
+
+def test_service_learns_again_after_the_windows_change(storage, trained, caplog):
+    before = SILENCE_LEARN_WINDOWS + 5
+    stream(storage, before)
+    run_service(storage, trained, before)
+    stream(storage, before + 10, first=before)
+    with caplog.at_level("WARNING"):
+        run_service(
+            storage, trained, before + 10, correlation={**CORRELATION, "window_seconds": 120}
+        )
+    assert "every source is learned again" in caplog.text
