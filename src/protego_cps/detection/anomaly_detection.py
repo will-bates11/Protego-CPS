@@ -291,6 +291,37 @@ def train_layer(
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
+    :param model_path: Where to save it; see fit_bundle for the other parameters.
+    :return: The saved bundle.
+    """
+    bundle = fit_bundle(
+        layer,
+        records,
+        detection,
+        device_class=device_class,
+        features=features,
+        provenance=provenance,
+    )
+    save_bundle(bundle, model_path, signer)
+    return bundle
+
+
+def save_bundle(bundle: dict[str, Any], model_path: str, signer: Signer | None) -> None:
+    """Save a bundle from fit_bundle as a signed model file."""
+    save_model(bundle["pipeline"], model_path, signer=signer, metadata=bundle_metadata(bundle))
+
+
+def fit_bundle(
+    layer: str,
+    records: pd.DataFrame,
+    detection: dict[str, Any],
+    *,
+    device_class: str | None = None,
+    features: LayerFeatures | None = None,
+    provenance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Fit a layer's preprocessing and detector pipeline, without saving it.
     :param features: The layer's feature definition; the built-in one when None.
     :param provenance: Where the model came from (see protego_cps.provenance),
         signed with it; None leaves it out, as for models trained outside
@@ -299,7 +330,7 @@ def train_layer(
     :param detection: DETECTION settings dict.
     :param device_class: The device class the records belong to, or None for
         the shared layer model.
-    :return: The saved bundle.
+    :return: The bundle, ready for save_bundle.
     :raises ValueError: If there are no records to train on.
     """
     check_layer(layer)
@@ -329,7 +360,6 @@ def train_layer(
     }
     if provenance is not None:
         bundle["provenance"] = provenance
-    save_model(pipeline, model_path, signer=signer, metadata=bundle_metadata(bundle))
     return bundle
 
 

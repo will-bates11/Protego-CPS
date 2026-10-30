@@ -200,10 +200,16 @@ def build(
     device_classes: dict[str, tuple[str, ...]],
     device_class: str | None,
     seed: int,
+    screened: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The provenance of one model, for its signed metadata."""
+    """
+    The provenance of one model, for its signed metadata.
+    :param screened: When the model in service screened the records (see
+        protego_cps.detection.screening): {"by": what identifies that model,
+        "excluded_ids": ids of the records left out}. `used` is what remained.
+    """
     recorded = TrainingQuery(query.since, query.until, query.limit, selected.max_id)
-    return {
+    provenance: dict[str, Any] = {
         "run": dict(run),
         "code": code_info(commit),
         "environment": environment_info(),
@@ -223,6 +229,12 @@ def build(
         },
         "seed": int(seed),
     }
+    if screened is not None:
+        provenance["data"]["screened"] = {
+            "by": dict(screened["by"]),
+            "excluded_ids": [int(i) for i in screened["excluded_ids"]],
+        }
+    return provenance
 
 
 @dataclass
@@ -262,6 +274,7 @@ def check_training_data(
         expected_used, expected_digest = int(data["used"]), str(data["sha256"])
         device_class = config["device_class"]
         recorded_classes = config["device_classes_sha256"]
+        excluded = {int(i) for i in (data.get("screened") or {}).get("excluded_ids", [])}
     except (KeyError, TypeError, ValueError) as e:
         return DataCheck("unavailable", f"the recorded provenance is malformed ({e})")
     if device_class is not None and recorded_classes != device_classes_digest(device_classes):
@@ -274,6 +287,9 @@ def check_training_data(
     used = selected.complete
     if device_class is not None:
         used = class_records(used, DeviceClassifier(device_classes), device_class)
+    if excluded:
+        # Left out by the model in service when this model was trained.
+        used = used[~used["id"].isin(excluded)]
     if selected.fetched < expected_fetched:
         return DataCheck(
             "unavailable",

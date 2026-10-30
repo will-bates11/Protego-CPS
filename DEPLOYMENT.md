@@ -231,6 +231,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `TRAIN_WINDOW_HOURS` | How far back `protego-cps train` reads records | 24 |
 | `TRAIN_MIN_RECORDS` | Minimum records per layer to train | 50 |
 | `TRAIN_MAX_RECORDS` | Maximum records per layer to train on | 200000 |
+| `TRAIN_MAX_THRESHOLD_RISE` | How many times further from normal a retrained deviation model's threshold may lie than the model's in service before `protego-cps train` refuses it (see "Training"; `--accept-threshold-change` overrides it once) | 10 |
 | `TRAINING_RANGE_WARN_SHARE` | Share of a source's records outside the model's training range, over `TRAINING_RANGE_WARN_MINUTES`, at which the detection service warns about the source (0.01-1); see "Outside the training range" | 0.5 |
 | `TRAINING_RANGE_WARN_MINUTES` | The period of a source's event time that share is measured over (1-10080) | 60 |
 | `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service); 0 keeps everything | 0 |
@@ -276,11 +277,21 @@ STATUS_PORT=8003 protego-cps ingest --layer network --layer application
 
 `python -m protego_cps.ingestion.ingest_sensor_data` (and `ingest_network_data`, `ingest_application_data`) is equivalent to `protego-cps ingest --layer <layer>`.
 
+### Training
+
 `protego-cps train` trains every layer on the records stored in the last `TRAIN_WINDOW_HOURS` and fails without writing anything if any layer has fewer than `TRAIN_MIN_RECORDS`. Train on a period believed to be free of attacks: the threshold assumes the training data is normal.
 
-Each stored finding has `anomaly_layer` set to the layers involved (for example `sensor,network`) and `anomaly_details` holding the finding as JSON (window, severity, correlated flag, and per-layer counts, lowest scores and record ids).
+A model's threshold is set by the most extreme of its held-out training records, so a few attack records late in the training window set it above that attack: on the synthetic plant, 10 among 2,000 training records were enough (see "Adversarial evaluation"). How far a record deviates cannot tell an attack from the plant's own rare extremes (on BATADAL, a pump switching in attack-free data deviates 104 times as far as most records), but the model in service can, since it was trained on earlier data. When a model is in service, retraining is therefore guarded (#80):
+
+- The model in service scores the new training records first, and those it rates as strong anomalies (at least twice as extreme as anything in its own held-out training data) are left out. The run logs a warning with their number, and the new model's provenance records their ids (`screened`), so `verify-model` and `train --reproduce` still check the same records.
+- A new deviation model whose threshold lies more than `TRAIN_MAX_THRESHOLD_RISE` times further from normal than the one in service is refused: nothing is written, the models in service stay, and the command exits 1. On the synthetic plant, with 0.5% or more of the training records being the attack, the threshold rose 14 to 34 times (10 times at 0.1%); with clean data, at most 1.2 times. Between the two halves of each public dataset's attack-free training data, in either order, the recommended whole-plant relation model with lag features (`plant_dynamics`) moved by at most 5.1 times, but 6 of the 82 models compared moved by more than 10 times: per-stage models with a tag that barely varied in one half and not in the other, by up to 76 million times (HAI's stage P1 with relations and no lags). Retraining such a model can be refused although nothing is wrong: check the training window, then rerun with `--accept-threshold-change`.
+- After the plant deliberately changes how it runs (new setpoints, a new mode), the new operation looks anomalous to the old model too: retrain with `protego-cps train --no-screen`, and with `--accept-threshold-change` if the threshold check refuses, once the change is confirmed. The per-source training-range warning ("Outside the training range") is the usual sign that this is due.
+
+Neither guard protects the first training, when no model is in service, nor a model in service that the trainer's key cannot verify (after a key rotation; the run logs it): train first on a period known to be free of attacks.
 
 ### Finding identity and revisions
+
+Each stored finding has `anomaly_layer` set to the layers involved (for example `sensor,network`) and `anomaly_details` holding the finding as JSON (window, severity, correlated flag, and per-layer counts, lowest scores and record ids).
 
 A finding is identified by its source, window and correlation mode: `finding_id` is the SHA-256 of `protego-cps.finding.v1|source_id|window_start|window_end|mode` (hex), stored in a unique column. Evaluating the same window again, after a lost checkpoint, a replay or records that arrived late, therefore never stores a second finding. New evidence is merged into the stored one instead:
 
@@ -670,7 +681,7 @@ These datasets hold process readings only, so everything runs on the sensor laye
 | Tennessee Eastman ([Braatz et al. data](https://github.com/camaramm/tennessee-eastman-profBraatz), University of Illinois licence; cite Downs and Vogel 1993 and Russell, Chiang and Braatz 2000): a simulated chemical plant sampled every three minutes, trained on 500 normal samples, tested on 48 hours of normal operation and 48 hours of each of 21 faults (from the 9th hour; one-hour windows). Faults are disturbances and failures, not attacks | Downloaded by the command with pinned SHA-256 values | `protego-cps evaluate --dataset tep --download` |
 | SWaT A1 (2015), WADI A2 (2019) | On request from iTrust, SUTD, under terms that forbid redistribution; place the CSV files in `datasets/swat/` or `datasets/wadi/` (file names in the loaders). Do not publish results without iTrust's permission; the command prints this reminder | `protego-cps evaluate --dataset swat` |
 
-Files go to `datasets/` under the working directory (`--path` to change it); the directory is ignored by git and nothing from a dataset is ever committed. `--train-max-records` sets the training records per model (default `TRAIN_MAX_RECORDS`, spread evenly over the training split), and `--window-seconds` the window (default 60 for HAI, SKAB, SWaT and WADI, which record about once a second, 12 hours for BATADAL, which records hourly, and one hour for Tennessee Eastman, which records every three minutes). A run on HAI 21.03, with all six configurations, took about seven minutes and at most 4.7 GB of memory on a four-core machine.
+Files go to `datasets/` under the working directory (`--path` to change it); the directory is ignored by git and nothing from a dataset is ever committed. `--train-max-records` sets the training records per model (default `TRAIN_MAX_RECORDS`, spread evenly over the training split), and `--window-seconds` the window (default 60 for HAI, SKAB, SWaT and WADI, which record about once a second, 12 hours for BATADAL, which records hourly, and one hour for Tennessee Eastman, which records every three minutes). A run on HAI 21.03 with the six configurations other than `plant_dynamics` took about seven minutes and at most 4.7 GB of memory on a four-core machine; `plant_dynamics` alone peaked at about 8 GB.
 
 Results at the default settings (`DETECTOR=deviation`, `DETECTOR_CONTAMINATION` 0.0003, `CORRELATION_ALPHA` 1e-9, 200,000 training records per model, 60-second windows). "False alarm episodes" counts false alarms as an operator meets them: a source's false findings in consecutive windows, or with one quiet window between them, are one episode. This is the service's incident rule with the default `ALERT_INCIDENT_GAP_WINDOWS` (see "Incidents"), so each episode is one alert. BATADAL records hourly and uses 12-hour windows; Tennessee Eastman records every three minutes and uses one-hour windows.
 
@@ -834,7 +845,7 @@ Every scenario runs the detection service itself, on an in-memory store, over a 
 | Scenario | Attack | Attacks detected (of 16) | Follow-up |
 |---|---|---|---|
 | none | | 16, two windows after the attack began (median) | |
-| `poisoned_training` | the attack's records make up 0.1%, 0.5%, 1% and 5% of the training records | 16, 0, 0, 0 | #80 |
+| `poisoned_training` | the attack's records make up 0.1%, 0.5%, 1% and 5% of the training records: retraining with a clean model in service, as `protego-cps train` does; retraining with `--no-screen`; a first training | 16 each (every attack record screened out); 16 each (the threshold check refused the new models); 16, 0, 0, 0 | #80 (done) |
 | `replay` | the attacked source reports exact copies of its earlier normal records in the sensor layer; in the sensor and network layers | 16; 0 | #82 |
 | `timestamp_manipulation` | attack records held back 5 windows and stamped with their real time; each layer's record stamped one window apart; stamped 30 days earlier | 16, four windows later; 0; 16, but in windows a month ago | #81, #85 |
 | `source_spoofing` | extra normal records written under the attacked source's id, 1, 4 and 16 times its own: against the standard attack; against a sustained moderate one (every record anomalous at 0.07 of the standard distance from normal; 13 without dilution) | 16, 16, 16; 7, 3, 3 | #83 |
@@ -850,7 +861,7 @@ What is defended:
 
 What is not:
 
-- A few attack records in the most recent part of the training window blind the model to that attack (#80): the threshold is set by the most extreme held-out training record. Train on data known to be clean, and check that a new model's threshold has not jumped.
+- A first training on a window with a few attack records blinds the model to that attack: the threshold is set by the most extreme held-out training record. Retraining is guarded since #80 (see "Training"), but the first training is not: train it on data known to be clean.
 - An attack whose layers fall in different windows, by spreading it over time or by stamping each layer into a different window, is never correlated (#81); sliding windows help up to about three quarters of a window.
 - Replayed readings look normal (#82); exact repeats are easy to recognise on this plant, but real readings repeat legitimately more often.
 - `source_id` comes from the message, so any producer allowed on a topic can dilute or impersonate any source (#83). Restrict who can write to the topics.
@@ -912,7 +923,7 @@ Every model trained by `protego-cps train` records, in its signed manifest, whic
 - `run`: `run_id`, shared by every model of one training run, and when the run started. Findings and alerts carry it per layer as `model_runs`.
 - `code`: the package version, and the git commit the image was built from (`PROTEGO_BUILD_COMMIT`; null for an installation from a source tree).
 - `environment`: the Python, numpy, pandas, scikit-learn, scipy and skops versions.
-- `data`: the training query (`since`, `until`, `limit`, and `max_id`, the highest record id it returned), how many records it returned (`fetched`), how many were left out for lacking a configured field (`skipped`) and used (`used`), the first and last id used, and `sha256`, a digest of the records used: id, timestamp, `source_id` and every field value, in id order, with values written exactly.
+- `data`: the training query (`since`, `until`, `limit`, and `max_id`, the highest record id it returned), how many records it returned (`fetched`), how many were left out for lacking a configured field (`skipped`) and used (`used`), the first and last id used, and `sha256`, a digest of the records used: id, timestamp, `source_id` and every field value, in id order, with values written exactly. When the model in service screened the training records (see "Training"), `screened` holds what identifies that model and the ids of the records it left out; `used` and `sha256` count the rest.
 - `config`: a digest of the device classes in force and the model's class. The detection settings and feature definition are signed fields of the manifest already.
 - `seed`: the random state.
 

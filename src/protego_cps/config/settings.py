@@ -30,6 +30,9 @@ _SECURITY_PROTOCOLS = {"PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"}
 _SASL_MECHANISMS = {"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"}
 
 MIN_SIGNING_KEY_LENGTH = 32
+# How many times further from normal a retrained deviation model's threshold may
+# lie than the model's in service before `protego-cps train` refuses it (#80).
+MAX_THRESHOLD_RISE = 10.0
 
 
 @dataclass(frozen=True)
@@ -318,6 +321,9 @@ def _service(env):
         "train_window_hours": _float(env, "TRAIN_WINDOW_HOURS", 24.0, 0.01, 24.0 * 366),
         "train_min_records": _int(env, "TRAIN_MIN_RECORDS", 50, 1, 10_000_000),
         "train_max_records": _int(env, "TRAIN_MAX_RECORDS", 200_000, 1, 10_000_000),
+        "train_max_threshold_rise": _float(
+            env, "TRAIN_MAX_THRESHOLD_RISE", MAX_THRESHOLD_RISE, 1.0, 1e12
+        ),
         # 0 keeps data forever; otherwise the detection service deletes records
         # and findings older than this many days, once an hour.
         "retention_days": _float(env, "RETENTION_DAYS", 0.0, 0.0, 36500.0),
