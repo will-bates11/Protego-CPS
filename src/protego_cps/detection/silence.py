@@ -1,0 +1,191 @@
+"""
+Sources that stop sending records in a layer (issue #84).
+
+An attacker who suppresses a layer of a source while acting leaves detection
+fewer layers to correlate, and one who suppresses every layer leaves nothing.
+The tracker notices the absence itself.
+
+It follows each (layer, source) pair over the correlation buckets that have
+closed, in event time. A bucket counts against a source when it holds no
+record of the source in the layer although the pipeline evidently delivered
+records then: from other sources in the layer, or from the same source in
+another layer. A bucket with no record anywhere says nothing (an ingestion
+outage is reported by the ingestion metrics, not as a silence of every
+source). A source is silent once that has lasted for its threshold: at least
+min_buckets, and twice the longest such run seen while it was being learned,
+so a source that normally skips buckets is not reported for doing so.
+
+A source is learned before it is judged: until it has records in at least
+LEARN_RECORDS_BUCKETS buckets spanning at least learn_buckets. After that
+its threshold is fixed, so an attacker cannot raise it by stretching
+silences one at a time. State is kept for at most max_sources sources per
+layer, dropping the longest unseen first, and starts afresh when the service
+restarts.
+"""
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+
+import pandas as pd
+
+# A source is judged once it has records in this many buckets.
+LEARN_RECORDS_BUCKETS = 10
+# As history features keep (see protego_cps.processing.features).
+MAX_SOURCES = 10_000
+
+
+@dataclass
+class Silence:
+    """
+    A source sending nothing in a layer.
+    :ivar start: The first bucket without its records.
+    :ivar detected: The bucket at which it reached the threshold.
+    :ivar end: The first bucket with its records again; None while it lasts.
+    """
+
+    layer: str
+    source: str
+    start: pd.Timestamp
+    detected: pd.Timestamp
+    end: pd.Timestamp | None = None
+
+    def overlaps(self, start: pd.Timestamp, end: pd.Timestamp) -> bool:
+        """Whether the silence covers part of [start, end)."""
+        return self.start < end and (self.end is None or self.end > start)
+
+
+@dataclass
+class _Source:
+    first: pd.Timestamp
+    last: pd.Timestamp
+    buckets: int = 1
+    run: int = 0
+    run_start: pd.Timestamp | None = None
+    longest: int = 0
+    learned: bool = False
+    silence: Silence | None = None
+    history: list[Silence] = field(default_factory=list)
+
+
+class SilenceTracker:
+    """
+    :param hop_seconds: Bucket length (the correlation hop).
+    :param min_buckets: Shortest silence reported, in buckets.
+    :param learn_buckets: Span of buckets a source is learned over before it is judged.
+    :param max_sources: Sources followed per layer.
+    """
+
+    def __init__(
+        self,
+        hop_seconds: float,
+        min_buckets: int,
+        learn_buckets: int,
+        max_sources: int = MAX_SOURCES,
+    ):
+        if min_buckets < 1:
+            raise ValueError("min_buckets must be at least 1")
+        self.hop = pd.Timedelta(seconds=hop_seconds)
+        self.min_buckets = min_buckets
+        self.learn_buckets = learn_buckets
+        self.max_sources = max_sources
+        self._sources: dict[str, dict[str, _Source]] = {}
+        self._done: pd.Timestamp | None = None
+
+    def threshold(self, state: _Source) -> int:
+        return max(self.min_buckets, 2 * state.longest)
+
+    def update(
+        self,
+        present: Mapping[str, Mapping[pd.Timestamp, Iterable[str]]],
+        until: pd.Timestamp | None = None,
+    ) -> tuple[list[Silence], list[Silence]]:
+        """
+        Follow the buckets that closed: those after the last one followed, up to until.
+        :param present: Per layer, per bucket start, the sources with records in it.
+        :param until: The last closed bucket; None follows every bucket given.
+        :return: (silences that started, silences that ended).
+        """
+        buckets = sorted(
+            {
+                pd.Timestamp(b)
+                for by_bucket in present.values()
+                for b in by_bucket
+                if (self._done is None or pd.Timestamp(b) > self._done)
+                and (until is None or pd.Timestamp(b) <= until)
+            }
+        )
+        started: list[Silence] = []
+        ended: list[Silence] = []
+        for bucket in buckets:
+            seen = {
+                layer: {str(s) for s in by_bucket.get(bucket, ())}
+                for layer, by_bucket in present.items()
+            }
+            anywhere = set().union(*seen.values()) if seen else set()
+            for layer, sources in seen.items():
+                self._follow(layer, bucket, sources, anywhere, started, ended)
+            self._done = bucket
+        return started, ended
+
+    def _follow(self, layer, bucket, sources, anywhere, started, ended):
+        known = self._sources.setdefault(layer, {})
+        for source in sources:
+            state = known.get(source)
+            if state is None:
+                known[source] = _Source(first=bucket, last=bucket)
+                continue
+            if state.silence is not None:
+                state.silence.end = bucket
+                ended.append(state.silence)
+                state.history.append(state.silence)
+                del state.history[:-4]
+                state.silence = None
+            elif not state.learned:
+                state.longest = max(state.longest, state.run)
+            state.run, state.run_start = 0, None
+            state.last = bucket
+            state.buckets += 1
+            if (
+                not state.learned
+                and state.buckets >= LEARN_RECORDS_BUCKETS
+                and (bucket - state.first) / self.hop >= self.learn_buckets
+            ):
+                state.learned = True
+        for source, state in known.items():
+            if source in sources or state.last >= bucket:
+                continue
+            # Evidence that records were delivered for this bucket.
+            if not (sources or source in anywhere):
+                continue
+            if state.run == 0:
+                state.run_start = bucket
+            state.run += 1
+            if (
+                state.learned
+                and state.silence is None
+                and state.run >= self.threshold(state)
+                and state.run_start is not None
+            ):
+                state.silence = Silence(layer, source, state.run_start, bucket)
+                started.append(state.silence)
+        if len(known) > self.max_sources:
+            for source in sorted(known, key=lambda s: known[s].last)[
+                : len(known) - self.max_sources
+            ]:
+                del known[source]
+
+    def silent_layers(self, source: str, start: pd.Timestamp, end: pd.Timestamp) -> list[str]:
+        """The layers in which the source was silent during part of [start, end)."""
+        layers = []
+        for layer, known in self._sources.items():
+            state = known.get(source)
+            if state is None:
+                continue
+            silences = [*state.history, *([state.silence] if state.silence else [])]
+            if any(s.overlaps(start, end) for s in silences):
+                layers.append(layer)
+        return layers
+
+    def silent(self, layer: str) -> int:
+        """Sources silent in the layer now."""
+        return sum(s.silence is not None for s in self._sources.get(layer, {}).values())

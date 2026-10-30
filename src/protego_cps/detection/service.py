@@ -53,13 +53,18 @@ from protego_cps.detection.correlation import (
     window_totals,
 )
 from protego_cps.detection.outside_share import OutsideShare
+from protego_cps.detection.silence import SilenceTracker
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import DEFAULTS
-from protego_cps.findings import escalated, finding_id, merge_findings
+from protego_cps.findings import escalated, finding_id, merge_findings, severity
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.processing.features import add_history, outside_training, score_records
 
 logger = logging.getLogger(__name__)
+
+# A source is learned over this many windows before its silences are judged
+# (see protego_cps.detection.silence).
+SILENCE_LEARN_WINDOWS = 30
 
 # Above this many records per layer in one window, the strong-anomaly rule
 # adds noticeable correlated false alarms; see DEPLOYMENT.md.
@@ -116,6 +121,7 @@ class DetectionService:
         incident_gap_windows=1,
         training_range_warn_share=0.5,
         training_range_warn_minutes=60.0,
+        silence_windows=2,
     ):
         self.storage = storage
         self.model_dir = model_dir
@@ -182,6 +188,14 @@ class DetectionService:
             layer: OutsideShare(training_range_warn_minutes * 60.0, training_range_warn_share)
             for layer in LAYERS
         }
+        # Sources that stop sending in a layer; None when SILENCE_WINDOWS is 0.
+        self._silence = (
+            SilenceTracker(
+                self.hop, silence_windows * self._steps, SILENCE_LEARN_WINDOWS * self._steps
+            )
+            if silence_windows
+            else None
+        )
 
     # Models
 
@@ -838,6 +852,8 @@ class DetectionService:
                 late_merger = FindingMerger(self.window_seconds, self.hop)
                 findings += late_merger.add(late_windows) + late_merger.flush()
 
+        findings = self._with_silences(findings, totals, horizon)
+
         # Drop buckets whose windows are all final.
         for layer in LAYERS:
             self._totals[layer] = Counter(
@@ -875,6 +891,72 @@ class DetectionService:
         if findings:
             correlated = sum(f["correlated"] for f in findings)
             logger.info("Correlation: %d findings, %d correlated", len(findings), correlated)
+        return findings
+
+    def _with_silences(self, findings, totals, horizon):
+        """
+        Follow which sources stopped sending in a layer, over the buckets that
+        closed, and add the silences to the findings: each finding lists the
+        layers its source was silent in during its window (silent_layers),
+        which count towards its severity, and a silence that starts adds a
+        finding for each window from its start to when it was noticed, which
+        merges into any stored finding for that window.
+        """
+        if self._silence is None:
+            return findings
+        present: dict[str, dict[pd.Timestamp, set[str]]] = {layer: {} for layer in LAYERS}
+        for layer, counts in totals.items():
+            for (source, bucket), n in counts.items():
+                if n:
+                    present[layer].setdefault(pd.Timestamp(bucket), set()).add(str(source))
+        started, ended = self._silence.update(present, horizon)
+        for s in started:
+            metrics.SOURCE_SILENCES.inc(layer=s.layer)
+            logger.warning(
+                "Source %s has sent nothing in the %s layer since %s, while records "
+                "kept arriving from other sources or layers",
+                s.source,
+                s.layer,
+                s.start.isoformat(),
+            )
+        for s in ended:
+            logger.info(
+                "Source %s is sending in the %s layer again, from %s",
+                s.source,
+                s.layer,
+                s.end.isoformat() if s.end is not None else "",
+            )
+        for layer in LAYERS:
+            metrics.SOURCES_SILENT.set(self._silence.silent(layer), layer=layer)
+
+        window = pd.Timedelta(seconds=self.window_seconds)
+        known = {(f["source_id"], f["window_start"]) for f in findings}
+        for s in started:
+            start = s.start
+            while start <= s.detected:
+                key = (s.source, start.isoformat())
+                if key not in known:
+                    known.add(key)
+                    findings.append(
+                        {
+                            "source_id": s.source,
+                            "window_start": start.isoformat(),
+                            "window_end": (start + window).isoformat(),
+                            "layers": [],
+                            "layer_count": 0,
+                            "correlated": False,
+                            "severity": "low",
+                            "per_layer": {},
+                        }
+                    )
+                start += window
+        for f in findings:
+            silent = self._silence.silent_layers(
+                f["source_id"], pd.Timestamp(f["window_start"]), pd.Timestamp(f["window_end"])
+            )
+            f["silent_layers"] = [layer for layer in LAYERS if layer in silent]
+            f["severity"] = severity(len(set(f["layers"]) | set(f["silent_layers"])))
+        findings.sort(key=lambda f: (f["window_start"], f["source_id"]))
         return findings
 
     def _source_calibration(self, ready):
@@ -938,6 +1020,7 @@ class DetectionService:
                 for layer, bundle in bundles.items()
                 if bundle is not None
             }
+            f.setdefault("silent_layers", [])
             f["correlation_mode"] = self.mode
             f["min_layers"] = self.min_layers
             f["finding_id"] = finding_id(

@@ -343,6 +343,10 @@ def _service(env):
         "training_range_warn_minutes": _float(
             env, "TRAINING_RANGE_WARN_MINUTES", 60.0, 1.0, 7 * 24 * 60.0
         ),
+        # Correlation windows a source must send nothing in a layer, while records
+        # keep arriving from elsewhere, to be reported silent; 0 turns it off
+        # (see protego_cps.detection.silence).
+        "silence_windows": _int(env, "SILENCE_WINDOWS", 2, 0, 1000),
     }
 
 

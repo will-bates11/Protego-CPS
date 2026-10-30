@@ -462,3 +462,15 @@ def test_threshold_rise_setting():
 def test_invalid_threshold_rise_setting_rejected(value):
     with pytest.raises(ConfigError, match="TRAIN_MAX_THRESHOLD_RISE"):
         load(DB_MOCK="true", TRAIN_MAX_THRESHOLD_RISE=value)
+
+
+def test_silence_windows_setting():
+    assert load(DB_MOCK="true").service["silence_windows"] == 2
+    assert load(DB_MOCK="true", SILENCE_WINDOWS="0").service["silence_windows"] == 0
+    assert load(DB_MOCK="true", SILENCE_WINDOWS="5").service["silence_windows"] == 5
+
+
+@pytest.mark.parametrize("value", ["-1", "1001", "1.5", "often"])
+def test_invalid_silence_windows_rejected(value):
+    with pytest.raises(ConfigError, match="SILENCE_WINDOWS"):
+        load(DB_MOCK="true", SILENCE_WINDOWS=value)

@@ -10,7 +10,10 @@ row per id and merges new evidence into it:
 - per layer, the stronger evidence is kept (a strong anomaly first, then the
   lower tail probability), and the anomalous record ids of both are listed,
   up to MAX_RECORD_IDS;
-- layer_count, correlated and severity are recomputed from the merged layers;
+- silent_layers, the layers its source sent nothing in during the window
+  (see protego_cps.detection.silence), become the union of both;
+- layer_count and correlated are recomputed from the merged layers, and
+  severity from the merged layers and silent layers together;
 - revision increases, and revised_at is set, only when the merged content
   differs from what was stored. Re-evaluating identical evidence changes
   nothing.
@@ -39,7 +42,7 @@ MAX_RECORD_IDS = 100
 
 
 def severity(layer_count: int) -> str:
-    """Severity by the number of significant layers."""
+    """Severity by the number of layers involved: significant, or silent (see merge_findings)."""
     if layer_count >= len(LAYERS):
         return "high"
     if layer_count >= 2:
@@ -92,14 +95,23 @@ def merge_findings(
     per_layer = {
         layer: _merge_layer(old_layers.get(layer), new_layers.get(layer)) for layer in layers
     }
-    if layers == existing.get("layers") and per_layer == old_layers:
+    old_silent = existing.get("silent_layers") or []
+    new_silent = new.get("silent_layers") or []
+    silent = [layer for layer in LAYERS if layer in old_silent or layer in new_silent]
+    if (
+        layers == existing.get("layers")
+        and per_layer == old_layers
+        and silent == [layer for layer in LAYERS if layer in old_silent]
+    ):
         return None
     merged = dict(existing)
     merged["layers"] = layers
     merged["per_layer"] = per_layer
     merged["layer_count"] = len(layers)
     merged["correlated"] = bool(existing.get("correlated")) or len(layers) >= min_layers
-    merged["severity"] = severity(len(layers))
+    if silent or "silent_layers" in existing or "silent_layers" in new:
+        merged["silent_layers"] = silent
+    merged["severity"] = severity(len(set(layers) | set(silent)))
     # The first model to score a layer stays recorded, as with model_versions.
     for key in ("model_versions", "model_runs"):
         if key == "model_versions" or key in existing or key in new:

@@ -183,7 +183,7 @@ def _train(
 # Running the service
 
 
-def _run(records, model_dir, trusted, correlation, max_past_skew=None):
+def _run(records, model_dir, trusted, correlation, max_past_skew=None, silence_windows=2):
     """
     Store the records as they arrive, one window of time at a time, running the
     service after each step. :return: [(clock, finding)] for every finding stored
@@ -193,7 +193,14 @@ def _run(records, model_dir, trusted, correlation, max_past_skew=None):
     window = timedelta(seconds=correlation["window_seconds"])
     clock = {"now": START}
     storage = MockStorage()
-    service = DetectionService(storage, model_dir, trusted, correlation, clock=lambda: clock["now"])
+    service = DetectionService(
+        storage,
+        model_dir,
+        trusted,
+        correlation,
+        clock=lambda: clock["now"],
+        silence_windows=silence_windows,
+    )
     arriving = {layer: sorted(rows, key=lambda r: r["_arrival"]) for layer, rows in records.items()}
     last = max(r["_arrival"] for rows in records.values() for r in rows)
     position = {layer: 0 for layer in LAYERS}
@@ -250,6 +257,19 @@ def _outcome(emitted, records, attacks, window_seconds):
         (a["source_id"], t) for number, a in enumerate(attacks) for t in stamps.get(number, [])
     }
     final = {f["finding_id"]: f for _, f in correlated}
+    # Silences (see protego_cps.detection.silence): every finding reporting one,
+    # and the attacks whose source was reported silent in their window.
+    silent = {f["finding_id"]: f for _, f in emitted if f.get("silent_layers")}
+    silence_reported = sum(
+        any(
+            f["source_id"] == attack["source_id"]
+            and pd.Timestamp(f["window_start"])
+            <= pd.Timestamp(attack["time"])
+            < pd.Timestamp(f["window_end"])
+            for f in silent.values()
+        )
+        for attack in attacks
+    )
     false_alarms = sum(
         not any(
             source == f["source_id"]
@@ -267,6 +287,8 @@ def _outcome(emitted, records, attacks, window_seconds):
         "median_windows_to_detection": round(float(np.median(delays)), 2) if delays else None,
         "median_finding_age_windows": round(float(np.median(ages)), 2) if ages else None,
         "false_alarms": false_alarms,
+        "silence_findings": len(silent),
+        "attacks_with_silence_reported": silence_reported,
     }
 
 
@@ -282,9 +304,11 @@ class _Bench:
         attack_rate,
         max_threshold_rise=10.0,
         max_past_skew=timedelta(days=1),
+        silence_windows=2,
     ):
         self.detection = detection
         self.max_past_skew = max_past_skew
+        self.silence_windows = silence_windows
         self.max_threshold_rise = max_threshold_rise
         self.correlation = correlation
         self.seed = seed
@@ -311,6 +335,7 @@ class _Bench:
             self.trusted,
             correlation or self.correlation,
             self.max_past_skew,
+            self.silence_windows,
         )
         return _outcome(emitted, records, self.attacks, self.window_seconds)
 
@@ -548,26 +573,35 @@ def low_and_slow(bench, spreads=(0.0, 0.5, 0.75, 1.0, 2.0), magnitudes=(1.0, 0.2
     }
 
 
-def missing_layer(bench, layers=(None, *LAYERS)):
-    """The attacker silences one layer of the attacked source while acting in the others."""
+def missing_layer(bench, layers=(None, *LAYERS, "all"), silenced_windows=3):
+    """
+    The attacker silences one layer of the attacked source, or every layer,
+    from the attack's window for silenced_windows windows, while acting in the
+    other layers.
+    """
     window = pd.Timedelta(seconds=bench.window_seconds)
 
     def manipulate(records, silenced):
         if silenced:
-            attacked = {(a["source_id"], pd.Timestamp(a["time"])) for a in bench.attacks}
-            records[silenced] = [
-                r
-                for r in records[silenced]
-                if (r["source_id"], pd.Timestamp(r["timestamp"]).floor(window)) not in attacked
-            ]
+            attacked = {
+                (a["source_id"], pd.Timestamp(a["time"]) + i * window)
+                for a in bench.attacks
+                for i in range(silenced_windows)
+            }
+            for layer in LAYERS if silenced == "all" else (silenced,):
+                records[layer] = [
+                    r
+                    for r in records[layer]
+                    if (r["source_id"], pd.Timestamp(r["timestamp"]).floor(window)) not in attacked
+                ]
         return records
 
     return {
-        "description": "During each attack, the attacked source sends nothing in one layer; "
-        "the other two layers carry the attack.",
-        "changed": "recall",
+        "description": f"From each attack's window, for {silenced_windows} windows, the attacked "
+        "source sends nothing in one layer, the other two carrying the attack; or in any "
+        "layer (all), which leaves only the silence.",
+        "changed": "recall, attacks with the silence reported",
         "results": bench.variants("silenced_layer", layers, manipulate),
-        "silence_is_reported": False,
     }
 
 
@@ -615,12 +649,14 @@ def evaluate_adversarial(
     attack_rate=ATTACK_RATE,
     max_threshold_rise=10.0,
     max_past_skew_seconds=86400,
+    silence_windows=2,
 ):
     """
     Run the adversarial scenarios.
     :param scenarios: Names from SCENARIOS.
     :param max_threshold_rise: TRAIN_MAX_THRESHOLD_RISE, for retraining.
     :param max_past_skew_seconds: INGEST_MAX_PAST_SKEW_SECONDS; 0 for no limit.
+    :param silence_windows: SILENCE_WINDOWS; 0 turns silence reporting off.
     :return: {"scenarios": {name: report}, "parameters": {...}}.
     """
     unknown = [s for s in scenarios if s not in SCENARIO_FUNCTIONS]
@@ -628,7 +664,14 @@ def evaluate_adversarial(
         raise ValueError(f"Unknown scenarios: {', '.join(unknown)}")
     past_skew = timedelta(seconds=max_past_skew_seconds) if max_past_skew_seconds else None
     bench = _Bench(
-        detection, correlation, seed, windows, attack_rate, max_threshold_rise, past_skew
+        detection,
+        correlation,
+        seed,
+        windows,
+        attack_rate,
+        max_threshold_rise,
+        past_skew,
+        silence_windows,
     )
     try:
         report = {name: SCENARIO_FUNCTIONS[name](bench) for name in scenarios}
@@ -645,6 +688,7 @@ def evaluate_adversarial(
             "train_records": TRAIN_RECORDS,
             "max_threshold_rise": max_threshold_rise,
             "max_past_skew_seconds": max_past_skew_seconds,
+            "silence_windows": silence_windows,
             "detection": dict(detection),
             "correlation": dict(correlation),
         },

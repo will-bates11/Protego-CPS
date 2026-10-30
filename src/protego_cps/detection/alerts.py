@@ -28,6 +28,9 @@ severity or makes it correlated. Consumers deduplicate on
       "correlated": true,
       "window_start": "...", "window_end": "...",
       "layers": ["sensor", "network"],
+      "silent_layers": ["application"],  layers the source sent nothing in during the
+                                      window while records kept arriving from other
+                                      sources or layers; they count towards severity
       "per_layer": {layer: {count, records, min_score, p_value, strong, record_ids}},
       "model_versions": {layer: trained_at},  of the model that scored each layer
       "model_runs": {layer: run_id},  the training run of that model (verify it with
@@ -72,6 +75,7 @@ _FIELDS = (
     "window_start",
     "window_end",
     "layers",
+    "silent_layers",
     "per_layer",
     "model_versions",
     "model_runs",
