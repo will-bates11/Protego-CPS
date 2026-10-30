@@ -467,6 +467,7 @@ def _service(storage, trusted_keys, model_dir=None):
         incident_gap_windows=ALERTS["incident_gap_windows"],
         training_range_warn_share=SERVICE["training_range_warn_share"],
         training_range_warn_minutes=SERVICE["training_range_warn_minutes"],
+        silence_windows=SERVICE["silence_windows"],
     )
 
 
@@ -797,6 +798,7 @@ def cmd_evaluate(args):
             scenarios=tuple(dict.fromkeys(args.scenario or ADVERSARIAL_SCENARIOS)),
             max_threshold_rise=SERVICE["train_max_threshold_rise"],
             max_past_skew_seconds=INGESTION["max_past_skew_seconds"],
+            silence_windows=SERVICE["silence_windows"],
         )
     elif args.device_classes:
         report = evaluate_device_classes(DETECTION, CORRELATION, seed=args.seed, windows=windows)

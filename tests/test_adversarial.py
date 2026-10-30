@@ -5,11 +5,12 @@ up as an intentional change here.
 """
 
 import json
+from datetime import timedelta
 
 import pytest
 
 from protego_cps.cli import main
-from protego_cps.detection import adversarial
+from protego_cps.detection import adversarial, service
 
 # The service's defaults (see DEPLOYMENT.md).
 DETECTION = {
@@ -115,11 +116,24 @@ def test_spreading_or_weakening_the_attack_hides_it(bench):
     assert magnitude[0.05]["recall"] == 0.0
 
 
-def test_a_silenced_layer_is_neither_needed_nor_noticed(bench):
-    report = adversarial.missing_layer(bench, layers=(None, "network"))
+def test_a_silenced_layer_is_not_needed_and_is_reported(bench, monkeypatch):
+    # The bench is short: learn sources over 5 windows instead of 30.
+    monkeypatch.setattr(service, "SILENCE_LEARN_WINDOWS", 5)
+    report = adversarial.missing_layer(bench, layers=(None, "network", "all"))
     results = _by(report["results"], "silenced_layer")
+    assert results[None]["silence_findings"] == 0
+    assert results[None]["attacks_with_silence_reported"] == 0
     assert results["network"]["recall"] == results[None]["recall"]
-    assert report["silence_is_reported"] is False
+    # Sources are judged once they have records in 10 windows; a source
+    # silenced while it was being learned learned that gap as normal.
+    judged = adversarial.START + timedelta(minutes=10)
+    learning = {a["source_id"] for a in bench.attacks if a["time"] < judged}
+    learned = sum(a["time"] >= judged and a["source_id"] not in learning for a in bench.attacks)
+    assert learned > 0
+    assert results["network"]["attacks_with_silence_reported"] == learned
+    # Stopping altogether hides every anomaly, but not the silence.
+    assert results["all"]["recall"] == 0.0
+    assert results["all"]["attacks_with_silence_reported"] == learned
 
 
 def test_duplicated_and_reordered_records_change_nothing(bench):
