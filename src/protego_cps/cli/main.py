@@ -14,6 +14,7 @@ import tempfile
 import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import numpy as np
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -36,18 +37,20 @@ from protego_cps.config.settings import (
     STATUS,
     legacy_hmac_key,
 )
+from protego_cps.detection import screening
 from protego_cps.detection.adversarial import SCENARIOS as ADVERSARIAL_SCENARIOS
 from protego_cps.detection.adversarial import evaluate_adversarial
 from protego_cps.detection.alerts import AlertPublisher
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
     class_model_files,
+    fit_bundle,
     legacy_model_files,
     load_signed_bundle,
     manifest_path,
     model_path,
     remove_model,
-    train_layer,
+    save_bundle,
 )
 from protego_cps.detection.evaluation import (
     evaluate,
@@ -83,6 +86,10 @@ EXIT_UNVERIFIED = 3
 
 class TrainingDataError(Exception):
     """Not enough stored records to train a layer."""
+
+
+class ThresholdRiseError(TrainingDataError):
+    """A new model's threshold rose too far above the model's in service."""
 
 
 # Model keys. Training holds the private key; detection holds public keys only.
@@ -140,7 +147,9 @@ def _utcnow():
 # train
 
 
-def train_models(storage, signer, now=None, model_dir=None):
+def train_models(
+    storage, signer, now=None, model_dir=None, screen=True, accept_threshold_change=False
+):
     """
     Train every layer on the records stored in the last TRAIN_WINDOW_HOURS.
 
@@ -151,12 +160,23 @@ def train_models(storage, signer, now=None, model_dir=None):
     and classes no longer defined, have any earlier model removed so their
     sources fall back to the shared model.
 
+    Where a model is already in service, it screens the new training records
+    first: those it rates as strong anomalies are left out and recorded in the
+    new model's provenance (see protego_cps.detection.screening). A new
+    deviation model whose threshold lies more than TRAIN_MAX_THRESHOLD_RISE
+    times further from normal than the one in service is refused, and nothing
+    is written.
+
     All layers are checked before any model is written, so a failed run never
     leaves a mix of old and new models.
     :param signer: The private key the models are signed with.
     :param model_dir: Where to write the models; MODEL_DIR by default.
+    :param screen: Screen the training records with the models in service.
+    :param accept_threshold_change: Save models even if their threshold rose.
     :return: Mapping of layer to the saved shared bundle.
-    :raises TrainingDataError: If a layer has fewer than TRAIN_MIN_RECORDS records.
+    :raises TrainingDataError: If a layer has fewer than TRAIN_MIN_RECORDS records,
+        before or after screening.
+    :raises ThresholdRiseError: If a model's threshold rose too far.
     """
     now = now or _utcnow()
     model_dir = model_dir or MODEL_DIR
@@ -210,7 +230,7 @@ def train_models(storage, signer, now=None, model_dir=None):
                         minimum,
                     )
 
-    def origin(layer, used, device_class=None):
+    def origin(layer, used, device_class=None, screened=None):
         return provenance.build(
             run=run,
             commit=BUILD["commit"],
@@ -222,38 +242,81 @@ def train_models(storage, signer, now=None, model_dir=None):
             device_classes=DEVICE_CLASSES,
             device_class=device_class,
             seed=DETECTION["random_state"],
+            screened=screened,
         )
 
-    os.makedirs(model_dir, exist_ok=True)
-    bundles = {
-        layer: train_layer(
+    trusted = TrustedKeys.of(signer.public_key())
+    jobs: list[tuple[str, str | None, Any]] = [
+        (layer, None, frame) for layer, frame in frames.items()
+    ]
+    jobs += [(layer, cls, subset) for (layer, cls), subset in class_frames.items()]
+    fitted: list[tuple[str, dict[str, Any], str, str | None]] = []
+    refused: list[str] = []
+    for layer, model_class, frame in jobs:
+        path = model_path(model_dir, layer, model_class)
+        label = layer if model_class is None else f"{layer} model for device class {model_class}"
+        previous = screening.model_in_service(path, trusted)
+        screened = None
+        if screen:
+            result = screening.screen(frame, previous, layer, FEATURES[layer], model_class)
+            if result.skipped is None and previous is not None:
+                screened = {
+                    "by": screening.identity(previous),
+                    "excluded_ids": result.excluded_ids,
+                }
+                frame = result.kept
+                if result.excluded_ids:
+                    logger.warning(
+                        "%s: %d of %d training records are strong anomalies for the model in "
+                        "service and are left out; check the training window for an attack or "
+                        "fault, or, if the plant now runs differently on purpose, retrain "
+                        "with --no-screen",
+                        label,
+                        len(result.excluded_ids),
+                        len(result.excluded_ids) + len(frame),
+                    )
+                if len(frame) < minimum:
+                    raise TrainingDataError(
+                        f"{label}: {len(frame)} records remain after screening (need {minimum})"
+                    )
+        bundle = fit_bundle(
             layer,
             frame,
             DETECTION,
-            model_path=model_path(model_dir, layer),
-            signer=signer,
+            device_class=model_class,
             features=FEATURES[layer],
-            provenance=origin(layer, frame),
+            provenance=origin(layer, frame, model_class, screened),
         )
-        for layer, frame in frames.items()
-    }
-    for (layer, device_class), subset in class_frames.items():
-        bundle = train_layer(
-            layer,
-            subset,
-            DETECTION,
-            model_path=model_path(model_dir, layer, device_class),
-            signer=signer,
-            device_class=device_class,
-            features=FEATURES[layer],
-            provenance=origin(layer, subset, device_class),
+        rise = screening.threshold_rise(previous, bundle["pipeline"])
+        if rise is not None and rise > SERVICE["train_max_threshold_rise"]:
+            message = f"{label}: threshold {rise:.3g} times the model in service's"
+            if accept_threshold_change:
+                logger.warning("%s; accepted (--accept-threshold-change)", message)
+            else:
+                refused.append(message)
+        fitted.append((path, bundle, layer, model_class))
+    if refused:
+        raise ThresholdRiseError(
+            "Refusing to replace models whose threshold rose more than "
+            f"TRAIN_MAX_THRESHOLD_RISE ({SERVICE['train_max_threshold_rise']:g}) times: "
+            f"{'; '.join(refused)}. Attack records in the training window can do this; "
+            "check it, and rerun with --accept-threshold-change if the rise is expected. "
+            "No model was written."
         )
-        logger.info(
-            "Trained %s model for device class %s on %d records",
-            layer,
-            device_class,
-            bundle["train_rows"],
-        )
+
+    os.makedirs(model_dir, exist_ok=True)
+    bundles: dict[str, dict[str, Any]] = {}
+    for path, bundle, layer, model_class in fitted:
+        save_bundle(bundle, path, signer)
+        if model_class is None:
+            bundles[layer] = bundle
+        else:
+            logger.info(
+                "Trained %s model for device class %s on %d records",
+                layer,
+                model_class,
+                bundle["train_rows"],
+            )
     for key, path in class_model_files(model_dir).items():
         if key not in class_frames:
             remove_model(path)
@@ -367,7 +430,12 @@ def cmd_train(args):
         )
     logger.info("Signing models with key %s", args.signer.key_id)
     try:
-        bundles = train_models(_prepare_storage(), args.signer)
+        bundles = train_models(
+            _prepare_storage(),
+            args.signer,
+            screen=not args.no_screen,
+            accept_threshold_change=args.accept_threshold_change,
+        )
     except TrainingDataError as e:
         logger.error("%s", e)
         return EXIT_FAILURE
@@ -726,6 +794,7 @@ def cmd_evaluate(args):
             seed=args.seed,
             windows=args.windows or 240,
             scenarios=tuple(dict.fromkeys(args.scenario or ADVERSARIAL_SCENARIOS)),
+            max_threshold_rise=SERVICE["train_max_threshold_rise"],
         )
     elif args.device_classes:
         report = evaluate_device_classes(DETECTION, CORRELATION, seed=args.seed, windows=windows)
@@ -873,6 +942,18 @@ def parse_args(argv=None):
         help="consume only this layer's topic; repeat for several (default: all layers)",
     )
     train = commands.add_parser("train", help="train all layer models on recent stored records")
+    train.add_argument(
+        "--no-screen",
+        action="store_true",
+        help="do not leave out training records the models in service rate as strong "
+        "anomalies (for retraining after the plant deliberately changed how it runs)",
+    )
+    train.add_argument(
+        "--accept-threshold-change",
+        action="store_true",
+        help="save new models even if their threshold rose more than TRAIN_MAX_THRESHOLD_RISE "
+        "times above the models in service",
+    )
     train.add_argument(
         "--reproduce",
         metavar="MANIFEST",

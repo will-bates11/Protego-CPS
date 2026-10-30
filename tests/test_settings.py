@@ -433,3 +433,15 @@ def test_training_range_warning_settings():
 def test_invalid_training_range_warning_settings_rejected(name, value):
     with pytest.raises(ConfigError, match=name):
         load(DB_MOCK="true", **{name: value})
+
+
+def test_threshold_rise_setting():
+    assert load(DB_MOCK="true").service["train_max_threshold_rise"] == 10.0
+    service = load(DB_MOCK="true", TRAIN_MAX_THRESHOLD_RISE="3").service
+    assert service["train_max_threshold_rise"] == 3.0
+
+
+@pytest.mark.parametrize("value", ["0.5", "-1", "high"])
+def test_invalid_threshold_rise_setting_rejected(value):
+    with pytest.raises(ConfigError, match="TRAIN_MAX_THRESHOLD_RISE"):
+        load(DB_MOCK="true", TRAIN_MAX_THRESHOLD_RISE=value)

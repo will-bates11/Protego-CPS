@@ -12,6 +12,7 @@ Notable changes to this project are recorded here. The format follows [Keep a Ch
 
 ### Changed
 
+- Retraining is guarded against attack records in the training window. Where a model is in service, it screens the new training records first, and those it rates as strong anomalies are left out and recorded in the new model's provenance (`screened`); a new deviation model whose threshold lies more than `TRAIN_MAX_THRESHOLD_RISE` (default 10) times further from normal than the one in service is refused, and nothing is written. `protego-cps train --no-screen` and `--accept-threshold-change` override them after a deliberate change in how the plant runs. In the adversarial evaluation, retraining on a window in which 0.5 to 5% of records are the attack now leaves the attack detected (#80).
 - The detection service warns about a source running outside its model's training range only when that lasts: at least `TRAINING_RANGE_WARN_SHARE` (default 0.5) of the source's records over `TRAINING_RANGE_WARN_MINUTES` (default 60) of its event time, with at least 30 records. The warning names the source and the fields, is logged once per move, and its end is logged at INFO; `protego_sources_outside_training{layer}` counts the sources warned about. The first records outside the range are now logged at INFO instead of as a warning, since healthy deployments see some. `protego-cps evaluate --dataset` reports how many sources would be warned about on normal data (`normal_sources_warned_outside_training`) (#74).
 
 ## [0.1.0] - 2026-10-29

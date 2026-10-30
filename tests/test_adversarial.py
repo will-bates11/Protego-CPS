@@ -41,13 +41,23 @@ def test_the_plant_is_detected_without_manipulation(bench):
     assert result["false_alarms"] == 0
 
 
-def test_a_little_poison_in_training_hides_the_attack(bench):
-    results = _by(
-        adversarial.poisoned_training(bench, shares=(0.0, 0.01))["results"], "poisoned_share"
-    )
-    assert results[0.0]["recall"] >= 0.8
-    # 1% of training records being the attack sets the threshold above it.
-    assert results[0.01]["recall"] == 0.0
+def test_retraining_resists_poison_but_a_first_training_does_not(bench):
+    report = adversarial.poisoned_training(bench, shares=(0.0, 0.01))["results"]
+    retraining = _by(report["retraining"], "poisoned_share")
+    assert retraining[0.0]["recall"] >= 0.8 and retraining[0.0]["excluded_records"] == 0
+    # The model in service screens the attack records out (#80).
+    assert retraining[0.01]["excluded_records"] == 3 * 20
+    assert retraining[0.01]["recall"] >= 0.8
+    # Without screening, the threshold check keeps the model in service.
+    no_screen = _by(report["retraining_no_screen"], "poisoned_share")
+    assert no_screen[0.0]["refused_layers"] == []
+    assert no_screen[0.01]["refused_layers"] == ["sensor", "network", "application"]
+    assert no_screen[0.01]["recall"] >= 0.8
+    # With no model in service, 1% of training records being the attack sets the
+    # threshold above it.
+    first = _by(report["first_training"], "poisoned_share")
+    assert first[0.0]["recall"] >= 0.8
+    assert first[0.01]["recall"] == 0.0
 
 
 def test_replaying_two_layers_hides_the_attack_and_exact_copies_show(bench):

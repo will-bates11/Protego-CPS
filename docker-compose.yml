@@ -42,6 +42,7 @@ x-app-environment: &app-environment
   CORRELATION_MODE: ${CORRELATION_MODE:-tumbling}
   TRAIN_WINDOW_HOURS: ${TRAIN_WINDOW_HOURS:-24}
   TRAIN_MIN_RECORDS: ${TRAIN_MIN_RECORDS:-50}
+  TRAIN_MAX_THRESHOLD_RISE: ${TRAIN_MAX_THRESHOLD_RISE:-10}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
   # Logs go to stderr; read them with docker compose logs.
   LOG_FILE: ""

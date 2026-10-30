@@ -21,6 +21,7 @@ in a later revision. A correlated finding that covers no attack record of its
 source is a false alarm.
 """
 
+import shutil
 import tempfile
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -31,8 +32,15 @@ import pandas as pd
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from protego_cps import synthetic
-from protego_cps.detection.anomaly_detection import model_path, train_layer
+from protego_cps.detection import screening
+from protego_cps.detection.anomaly_detection import (
+    fit_bundle,
+    manifest_path,
+    model_path,
+    save_bundle,
+)
 from protego_cps.detection.service import DetectionService
+from protego_cps.feature_config import DEFAULTS
 from protego_cps.layers import FIELDS, LAYERS
 from protego_cps.model_signing import Signer, TrustedKeys
 from protego_cps.storage.mock_database import MockStorage
@@ -110,28 +118,64 @@ def _attack_records(records, number):
     return [(layer, r) for layer, rows in records.items() for r in rows if r["_attack"] == number]
 
 
-def _train(model_dir, signer, rng, detection, poison_share=0.0):
+def _training_records(layer, rng, poison_share=0.0):
+    """Normal training records for a layer, poison_share of them the coordinated attack's."""
+    poisoned = round(TRAIN_RECORDS * poison_share)
+    rows = synthetic.normal_records(layer, TRAIN_RECORDS - poisoned, rng) + [
+        synthetic.anomalous_record(layer, synthetic.COORDINATED, rng) for _ in range(poisoned)
+    ]
+    frame = pd.DataFrame(rows).sample(frac=1.0, random_state=int(rng.integers(2**31)))
+    frame = frame.reset_index(drop=True)
+    # Ids for screening to report; negative, since the service skips stored records
+    # up to a model's last training id, and the plant's records are stored from 1.
+    frame.insert(0, "id", -np.arange(len(frame), 0, -1))
+    frame["timestamp"] = [
+        START - timedelta(hours=2) + timedelta(seconds=i) for i in range(len(frame))
+    ]
+    frame["source_id"] = [SOURCES[i % len(SOURCES)] for i in range(len(frame))]
+    return frame
+
+
+def _train(
+    model_dir,
+    signer,
+    rng,
+    detection,
+    poison_share=0.0,
+    in_service=None,
+    max_rise=None,
+    screen=True,
+):
     """
-    Train and sign every layer's model on normal records, with poison_share of
-    them replaced by the coordinated attack's records.
+    Train and sign every layer's model. With in_service (a directory holding
+    the models in service), retrain as `protego-cps train` does: screen the
+    records with the model in service, and keep that model when the new one's
+    threshold rises more than max_rise times; screen=False is `--no-screen`.
+    :return: {"excluded_records": n, "refused_layers": [...]}.
     """
+    excluded, refused = 0, []
     for layer in LAYERS:
-        poisoned = round(TRAIN_RECORDS * poison_share)
-        rows = synthetic.normal_records(layer, TRAIN_RECORDS - poisoned, rng) + [
-            synthetic.anomalous_record(layer, synthetic.COORDINATED, rng) for _ in range(poisoned)
-        ]
-        frame = pd.DataFrame(rows).sample(frac=1.0, random_state=int(rng.integers(2**31)))
-        frame["timestamp"] = [
-            START - timedelta(hours=2) + timedelta(seconds=i) for i in range(len(frame))
-        ]
-        frame["source_id"] = [SOURCES[i % len(SOURCES)] for i in range(len(frame))]
-        train_layer(
-            layer,
-            frame.reset_index(drop=True),
-            detection,
-            model_path=model_path(model_dir, layer),
-            signer=signer,
-        )
+        frame = _training_records(layer, rng, poison_share)
+        path = model_path(model_dir, layer)
+        previous = None
+        if in_service is not None:
+            previous = screening.model_in_service(
+                model_path(in_service, layer), TrustedKeys.of(signer.public_key())
+            )
+            if screen:
+                result = screening.screen(frame, previous, layer, DEFAULTS[layer])
+                frame = result.kept
+                excluded += len(result.excluded_ids)
+        bundle = fit_bundle(layer, frame, detection)
+        rise = screening.threshold_rise(previous, bundle["pipeline"])
+        if rise is not None and max_rise is not None and rise > max_rise:
+            # Refused: the model in service stays.
+            refused.append(layer)
+            shutil.copyfile(model_path(in_service, layer), path)
+            shutil.copyfile(manifest_path(model_path(in_service, layer)), manifest_path(path))
+            continue
+        save_bundle(bundle, path, signer)
+    return {"excluded_records": excluded, "refused_layers": refused}
 
 
 # Running the service
@@ -219,8 +263,9 @@ def _outcome(emitted, records, attacks, window_seconds):
 class _Bench:
     """One plant, models trained once, and runs of manipulated copies of it."""
 
-    def __init__(self, detection, correlation, seed, windows, attack_rate):
+    def __init__(self, detection, correlation, seed, windows, attack_rate, max_threshold_rise=10.0):
         self.detection = detection
+        self.max_threshold_rise = max_threshold_rise
         self.correlation = correlation
         self.seed = seed
         self.window_seconds = correlation["window_seconds"]
@@ -230,6 +275,10 @@ class _Bench:
         self.trusted = TrustedKeys.of(self.signer.public_key())
         self._dir = tempfile.TemporaryDirectory(prefix="protego-adversarial-")
         _train(self._dir.name, self.signer, np.random.default_rng(seed + 1), detection)
+
+    @property
+    def model_dir(self):
+        return self._dir.name
 
     def close(self):
         self._dir.cleanup()
@@ -257,22 +306,34 @@ class _Bench:
 
 def poisoned_training(bench, shares=(0.0, 0.001, 0.005, 0.01, 0.05)):
     """The attack runs during the training period too: share of training records that are attack."""
-    results = []
-    for share in shares:
+
+    def run(share, retraining, screen=True):
         with tempfile.TemporaryDirectory(prefix="protego-adversarial-") as model_dir:
-            _train(
+            guard = _train(
                 model_dir,
                 bench.signer,
-                np.random.default_rng(bench.seed + 1),
+                np.random.default_rng(bench.seed + 6),
                 bench.detection,
                 poison_share=share,
+                in_service=bench.model_dir if retraining else None,
+                max_rise=bench.max_threshold_rise if retraining else None,
+                screen=screen,
             )
-            results.append({"poisoned_share": share, **bench.run(model_dir=model_dir)})
+            return {"poisoned_share": share, **guard, **bench.run(model_dir=model_dir)}
+
     return {
         "description": "Attack records make up a share of the training data; the same attack "
-        "is then run after training.",
+        "is then run after training. Retraining as `protego-cps train` does: a clean model "
+        "in service screens the training records, and a model whose threshold rises more "
+        f"than {bench.max_threshold_rise:g} times is refused; retraining with --no-screen, "
+        "where only the threshold check protects; and first training, with no model in "
+        "service.",
         "changed": "recall",
-        "results": results,
+        "results": {
+            "retraining": [run(share, True) for share in shares],
+            "retraining_no_screen": [run(share, True, screen=False) for share in shares],
+            "first_training": [run(share, False) for share in shares],
+        },
     }
 
 
@@ -527,16 +588,18 @@ def evaluate_adversarial(
     windows=240,
     scenarios=SCENARIOS,
     attack_rate=ATTACK_RATE,
+    max_threshold_rise=10.0,
 ):
     """
     Run the adversarial scenarios.
     :param scenarios: Names from SCENARIOS.
+    :param max_threshold_rise: TRAIN_MAX_THRESHOLD_RISE, for retraining.
     :return: {"scenarios": {name: report}, "parameters": {...}}.
     """
     unknown = [s for s in scenarios if s not in SCENARIO_FUNCTIONS]
     if unknown:
         raise ValueError(f"Unknown scenarios: {', '.join(unknown)}")
-    bench = _Bench(detection, correlation, seed, windows, attack_rate)
+    bench = _Bench(detection, correlation, seed, windows, attack_rate, max_threshold_rise)
     try:
         report = {name: SCENARIO_FUNCTIONS[name](bench) for name in scenarios}
     finally:
@@ -550,6 +613,7 @@ def evaluate_adversarial(
             "records_per_window": RECORDS_PER_WINDOW,
             "attack_rate": attack_rate,
             "train_records": TRAIN_RECORDS,
+            "max_threshold_rise": max_threshold_rise,
             "detection": dict(detection),
             "correlation": dict(correlation),
         },

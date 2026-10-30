@@ -251,7 +251,9 @@ def test_class_with_too_few_records_falls_back_and_loses_its_old_model(
     _history(storage, now, {"pump-1": "pump"})
     _history(storage, now, {"boiler-1": "boiler"}, rows=10)
     with caplog.at_level(logging.INFO):
-        main.train_models(storage, SIGNER, now=now)
+        # The shared model's data changes a lot (almost no boiler records), which
+        # raises its threshold; that is accepted here (see test_screening.py).
+        main.train_models(storage, SIGNER, now=now, accept_threshold_change=True)
     assert os.path.exists(model_path(str(model_dir), "sensor", "pump"))
     assert not os.path.exists(old_boiler)
     assert not os.path.exists(stale)
