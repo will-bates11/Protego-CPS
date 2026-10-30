@@ -36,6 +36,8 @@ from protego_cps.config.settings import (
     STATUS,
     legacy_hmac_key,
 )
+from protego_cps.detection.adversarial import SCENARIOS as ADVERSARIAL_SCENARIOS
+from protego_cps.detection.adversarial import evaluate_adversarial
 from protego_cps.detection.alerts import AlertPublisher
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
@@ -704,25 +706,36 @@ def _evaluate_dataset(args):
 
 
 def cmd_evaluate(args):
-    if sum((args.device_classes, args.windowing, args.history, bool(args.dataset))) > 1:
+    modes = (args.device_classes, args.windowing, args.history, args.adversarial, args.dataset)
+    if sum(map(bool, modes)) > 1:
         print(
-            "Use only one of --device-classes, --windowing, --history and --dataset",
+            "Use only one of --device-classes, --windowing, --history, --adversarial and --dataset",
             file=sys.stderr,
         )
         return EXIT_CONFIG
+    if args.scenario and not args.adversarial:
+        print("--scenario needs --adversarial", file=sys.stderr)
+        return EXIT_CONFIG
     if args.dataset:
         return _evaluate_dataset(args)
-    if args.device_classes:
-        report = evaluate_device_classes(
-            DETECTION, CORRELATION, seed=args.seed, windows=args.windows
+    windows = args.windows or 500
+    if args.adversarial:
+        report = evaluate_adversarial(
+            DETECTION,
+            CORRELATION,
+            seed=args.seed,
+            windows=args.windows or 240,
+            scenarios=tuple(dict.fromkeys(args.scenario or ADVERSARIAL_SCENARIOS)),
         )
+    elif args.device_classes:
+        report = evaluate_device_classes(DETECTION, CORRELATION, seed=args.seed, windows=windows)
     elif args.windowing:
-        report = evaluate_windowing(DETECTION, CORRELATION, seed=args.seed, windows=args.windows)
+        report = evaluate_windowing(DETECTION, CORRELATION, seed=args.seed, windows=windows)
     elif args.history:
         # --windows sets the timeline length at 12 readings per window.
-        report = evaluate_history(DETECTION, seed=args.seed, records=12 * args.windows)
+        report = evaluate_history(DETECTION, seed=args.seed, records=12 * windows)
     else:
-        report = evaluate(DETECTION, CORRELATION, seed=args.seed, windows=args.windows)
+        report = evaluate(DETECTION, CORRELATION, seed=args.seed, windows=windows)
     print(json.dumps(report, indent=2, sort_keys=True))
     return EXIT_OK
 
@@ -913,7 +926,11 @@ def parse_args(argv=None):
         help="measure detection quality on synthetic labelled data or a public CPS dataset",
     )
     evaluate_parser.add_argument("--seed", type=int, default=0)
-    evaluate_parser.add_argument("--windows", type=_positive_int, default=500)
+    evaluate_parser.add_argument(
+        "--windows",
+        type=_positive_int,
+        help="timeline length in windows (default: 500, or 240 with --adversarial)",
+    )
     evaluate_parser.add_argument(
         "--device-classes",
         action="store_true",
@@ -930,6 +947,18 @@ def parse_args(argv=None):
         action="store_true",
         help="compare per-record sensor features with history features on slow drift "
         "and frozen sensor scenarios",
+    )
+    evaluate_parser.add_argument(
+        "--adversarial",
+        action="store_true",
+        help="run scenarios in which an attacker targets the detector or the pipeline, "
+        "through the detection service on an in-memory store",
+    )
+    evaluate_parser.add_argument(
+        "--scenario",
+        action="append",
+        choices=ADVERSARIAL_SCENARIOS,
+        help="with --adversarial, run only this scenario (repeatable; default: all)",
     )
     evaluate_parser.add_argument(
         "--dataset",

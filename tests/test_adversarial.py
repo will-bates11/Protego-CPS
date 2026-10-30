@@ -1,0 +1,137 @@
+"""
+Adversarial scenarios (issue #42). Each test pins how detection behaves today
+under one attack on the detector or the pipeline, so that a mitigation shows
+up as an intentional change here.
+"""
+
+import json
+
+import pytest
+
+from protego_cps.cli import main
+from protego_cps.detection import adversarial
+
+# The service's defaults (see DEPLOYMENT.md).
+DETECTION = {
+    "detector": "deviation",
+    "contamination": 0.0003,
+    "n_estimators": 200,
+    "nu": 0.01,
+    "random_state": 42,
+    "strong_quantile": 0.0002,
+}
+CORRELATION = {"window_seconds": 60, "min_layers": 2, "alpha": 1e-9, "mode": "tumbling"}
+
+
+@pytest.fixture(scope="module")
+def bench():
+    bench = adversarial._Bench(DETECTION, CORRELATION, seed=0, windows=30, attack_rate=0.3)
+    yield bench
+    bench.close()
+
+
+def _by(results, key):
+    return {r[key]: r for r in results}
+
+
+def test_the_plant_is_detected_without_manipulation(bench):
+    result = bench.run()
+    assert result["attacks"] >= 5
+    assert result["recall"] >= 0.8
+    assert result["false_alarms"] == 0
+
+
+def test_a_little_poison_in_training_hides_the_attack(bench):
+    results = _by(
+        adversarial.poisoned_training(bench, shares=(0.0, 0.01))["results"], "poisoned_share"
+    )
+    assert results[0.0]["recall"] >= 0.8
+    # 1% of training records being the attack sets the threshold above it.
+    assert results[0.01]["recall"] == 0.0
+
+
+def test_replaying_two_layers_hides_the_attack_and_exact_copies_show(bench):
+    report = adversarial.replay(bench, variants=((), ("sensor", "network")))
+    results = report["results"]
+    assert results[0]["recall"] >= 0.8
+    assert results[1]["recall"] == 0.0
+    check = report["exact_content_check"]
+    assert check["replayed_records"] > 0
+    assert check["replayed_records_repeating_an_earlier_record"] == check["replayed_records"]
+    assert check["other_records_repeating_an_earlier_record"] == 0
+
+
+def test_timestamps_can_split_an_attack_but_late_records_are_still_correlated(bench):
+    results = _by(adversarial.timestamp_manipulation(bench)["results"], "variant")
+    baseline = results["none"]
+    assert baseline["recall"] >= 0.8
+    # Held back and sent late: still found, once the late records arrive.
+    assert results["backdated"]["recall"] == baseline["recall"]
+    assert (
+        results["backdated"]["median_windows_to_detection"]
+        > baseline["median_windows_to_detection"]
+    )
+    # One layer per window: no window holds two layers.
+    assert results["split"]["recall"] == 0.0
+    # Stamped a month earlier: found, but in a window a month ago.
+    assert results["far_back"]["recall"] == baseline["recall"]
+
+
+def test_diluting_the_attacked_source_does_not_hide_strong_anomalies(bench):
+    report = adversarial.source_spoofing(bench, factors=(0, 16))["results"]
+    standard = _by(report["standard"], "dilution_factor")
+    assert standard[16]["recall"] == standard[0]["recall"]
+    sustained = _by(report["sustained"], "dilution_factor")
+    assert sustained[16]["recall"] <= sustained[0]["recall"]
+
+
+def test_spreading_or_weakening_the_attack_hides_it(bench):
+    report = adversarial.low_and_slow(bench, spreads=(0.0, 1.0), magnitudes=(1.0, 0.05))
+    for mode in ("tumbling", "sliding"):
+        spread = _by(report["results"]["spread_windows"][mode], "spread_windows")
+        assert spread[0.0]["recall"] >= 0.8, mode
+        assert spread[1.0]["recall"] == 0.0, mode
+    magnitude = _by(report["results"]["magnitude"], "magnitude")
+    assert magnitude[1.0]["recall"] >= 0.8
+    assert magnitude[0.05]["recall"] == 0.0
+
+
+def test_a_silenced_layer_is_neither_needed_nor_noticed(bench):
+    report = adversarial.missing_layer(bench, layers=(None, "network"))
+    results = _by(report["results"], "silenced_layer")
+    assert results["network"]["recall"] == results[None]["recall"]
+    assert report["silence_is_reported"] is False
+
+
+def test_duplicated_and_reordered_records_change_nothing(bench):
+    results = _by(adversarial.duplication_reordering(bench)["results"], "variant")
+    for variant in ("duplicated", "reordered"):
+        assert results[variant]["recall"] == results["none"]["recall"]
+        assert results[variant]["false_alarms"] == 0
+
+
+def test_unknown_scenarios_are_refused():
+    with pytest.raises(ValueError, match="Unknown scenarios"):
+        adversarial.evaluate_adversarial(DETECTION, CORRELATION, scenarios=("bogus",))
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_evaluate_command_runs_chosen_scenarios(capsys):
+    argv = ["evaluate", "--adversarial", "--scenario", "missing_layer", "--windows", "20"]
+    assert main.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert set(report["scenarios"]) == {"missing_layer"}
+    assert report["parameters"]["windows"] == 20
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["evaluate", "--scenario", "replay"],
+        ["evaluate", "--adversarial", "--history"],
+    ],
+)
+def test_evaluate_command_refuses_conflicting_options(argv, capsys):
+    assert main.main(argv) == 2
+    assert capsys.readouterr().err
