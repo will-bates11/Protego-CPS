@@ -1,0 +1,556 @@
+"""
+Adversarial evaluation: what happens today when an attacker targets the
+detector or the pipeline around it (issue #42).
+
+Every scenario runs the detection service itself, on the in-memory store, over
+a synthetic plant: SOURCES devices, each sending RECORDS_PER_WINDOW records per
+window in every layer, with a coordinated attack (one anomalous record in every
+layer of one source's window) in ATTACK_RATE of the windows. Records are stored
+as they would arrive from Kafka: the clock advances one window at a time, each
+step stores the records that arrived during it, and the service runs. A
+record's event time (its Kafka timestamp, which producers set) and its arrival
+can therefore differ, which the timestamp and reordering scenarios use.
+
+Each scenario reports the result without manipulation (the first variant) and
+under each strength of the attack, with the metric that changed. The point is
+to measure, not to defend: a weakness found here gets its own issue.
+
+An attack counts as detected when a correlated finding of its source covers the
+event time of one of its records, whether when the finding is first stored or
+in a later revision. A correlated finding that covers no attack record of its
+source is a false alarm.
+"""
+
+import tempfile
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from protego_cps import synthetic
+from protego_cps.detection.anomaly_detection import model_path, train_layer
+from protego_cps.detection.service import DetectionService
+from protego_cps.layers import FIELDS, LAYERS
+from protego_cps.model_signing import Signer, TrustedKeys
+from protego_cps.storage.mock_database import MockStorage
+
+SOURCES = tuple(f"plc-{i}" for i in range(1, 9))
+RECORDS_PER_WINDOW = 5
+ATTACK_RATE = 0.05
+# Windows between two attacks on one source; more than any spread tested.
+ATTACK_SPACING = 6
+TRAIN_RECORDS = 2000
+START = datetime(2026, 1, 1)
+
+SCENARIOS = (
+    "poisoned_training",
+    "replay",
+    "timestamp_manipulation",
+    "source_spoofing",
+    "low_and_slow",
+    "missing_layer",
+    "duplication_reordering",
+)
+
+
+# The plant
+
+
+def _plant(rng, windows, window_seconds, attack_rate=ATTACK_RATE):
+    """
+    Normal records of every source and layer, and coordinated attacks.
+    :return: (records, attacks). records maps layer to dicts with the fields,
+        "timestamp", "source_id", "_arrival" (when the record is stored) and
+        "_attack" (the attack's number, or None); attacks lists {"source_id",
+        "time"}, time being the start of the attacked window.
+    """
+    window = timedelta(seconds=window_seconds)
+    step = window / (RECORDS_PER_WINDOW + 1)
+    records: dict[str, list[dict[str, Any]]] = {layer: [] for layer in LAYERS}
+    attacks: list[dict[str, Any]] = []
+    for w in range(windows):
+        start = START + w * window
+        # A source is attacked at most once in ATTACK_SPACING windows, so that
+        # spreading one attack's records never lands them on another's.
+        recent = {a["source_id"] for a in attacks if start - a["time"] < ATTACK_SPACING * window}
+        free = [s for s in SOURCES if s not in recent]
+        attacked = free[rng.integers(len(free))] if free and rng.random() < attack_rate else None
+        slot = int(rng.integers(RECORDS_PER_WINDOW))
+        if attacked:
+            attacks.append({"source_id": attacked, "time": start})
+        for source in SOURCES:
+            for layer in LAYERS:
+                for s in range(RECORDS_PER_WINDOW):
+                    hit = source == attacked and s == slot
+                    record: dict[str, Any] = dict(
+                        synthetic.anomalous_record(layer, synthetic.COORDINATED, rng)
+                        if hit
+                        else synthetic.normal_record(layer, rng)
+                    )
+                    when = start + step * (s + 1)
+                    record.update(
+                        timestamp=when,
+                        source_id=source,
+                        _arrival=when,
+                        _attack=len(attacks) - 1 if hit else None,
+                    )
+                    records[layer].append(record)
+    return records, attacks
+
+
+def _copy(records):
+    return {layer: [dict(r) for r in rows] for layer, rows in records.items()}
+
+
+def _attack_records(records, number):
+    """The (layer, record) pairs of one attack."""
+    return [(layer, r) for layer, rows in records.items() for r in rows if r["_attack"] == number]
+
+
+def _train(model_dir, signer, rng, detection, poison_share=0.0):
+    """
+    Train and sign every layer's model on normal records, with poison_share of
+    them replaced by the coordinated attack's records.
+    """
+    for layer in LAYERS:
+        poisoned = round(TRAIN_RECORDS * poison_share)
+        rows = synthetic.normal_records(layer, TRAIN_RECORDS - poisoned, rng) + [
+            synthetic.anomalous_record(layer, synthetic.COORDINATED, rng) for _ in range(poisoned)
+        ]
+        frame = pd.DataFrame(rows).sample(frac=1.0, random_state=int(rng.integers(2**31)))
+        frame["timestamp"] = [
+            START - timedelta(hours=2) + timedelta(seconds=i) for i in range(len(frame))
+        ]
+        frame["source_id"] = [SOURCES[i % len(SOURCES)] for i in range(len(frame))]
+        train_layer(
+            layer,
+            frame.reset_index(drop=True),
+            detection,
+            model_path=model_path(model_dir, layer),
+            signer=signer,
+        )
+
+
+# Running the service
+
+
+def _run(records, model_dir, trusted, correlation):
+    """
+    Store the records as they arrive, one window of time at a time, running the
+    service after each step. :return: [(clock, finding)] for every finding stored
+    or revised.
+    """
+    window = timedelta(seconds=correlation["window_seconds"])
+    clock = {"now": START}
+    storage = MockStorage()
+    service = DetectionService(storage, model_dir, trusted, correlation, clock=lambda: clock["now"])
+    arriving = {layer: sorted(rows, key=lambda r: r["_arrival"]) for layer, rows in records.items()}
+    last = max(r["_arrival"] for rows in records.values() for r in rows)
+    position = {layer: 0 for layer in LAYERS}
+    emitted: list[tuple[datetime, dict[str, Any]]] = []
+    now = START
+    while now <= last + window:
+        now += window
+        for layer, rows in arriving.items():
+            batch = []
+            while position[layer] < len(rows) and rows[position[layer]]["_arrival"] < now:
+                record = rows[position[layer]]
+                batch.append({k: v for k, v in record.items() if not k.startswith("_")})
+                position[layer] += 1
+            if batch:
+                storage.insert_records(layer, batch)
+        clock["now"] = now
+        emitted.extend((now, f) for f in service.run_until_caught_up())
+    clock["now"] = now + 10 * window
+    emitted.extend((clock["now"], f) for f in service.run_until_caught_up(flush=True))
+    return emitted
+
+
+def _outcome(emitted, records, attacks, window_seconds):
+    """Attacks detected, how long after they started, and false alarms."""
+    window = pd.Timedelta(seconds=window_seconds)
+    stamps: dict[int, list[pd.Timestamp]] = {}
+    for rows in records.values():
+        for r in rows:
+            if r["_attack"] is not None:
+                stamps.setdefault(r["_attack"], []).append(pd.Timestamp(r["timestamp"]))
+    correlated = [(clock, f) for clock, f in emitted if f["correlated"]]
+    delays, late = [], 0
+    for number, attack in enumerate(attacks):
+        hits = [
+            (clock, f)
+            for clock, f in correlated
+            if f["source_id"] == attack["source_id"]
+            and any(
+                pd.Timestamp(f["window_start"]) <= t < pd.Timestamp(f["window_end"])
+                for t in stamps.get(number, [])
+            )
+        ]
+        if hits:
+            clock, finding = min(hits, key=lambda hit: hit[0])
+            delays.append((pd.Timestamp(clock) - pd.Timestamp(attack["time"])) / window)
+            late += finding.get("revision", 1) > 1
+    attacked_times = {
+        (a["source_id"], t) for number, a in enumerate(attacks) for t in stamps.get(number, [])
+    }
+    final = {f["finding_id"]: f for _, f in correlated}
+    false_alarms = sum(
+        not any(
+            source == f["source_id"]
+            and pd.Timestamp(f["window_start"]) <= t < pd.Timestamp(f["window_end"])
+            for source, t in attacked_times
+        )
+        for f in final.values()
+    )
+    total = len(attacks)
+    return {
+        "attacks": total,
+        "detected": len(delays),
+        "recall": round(len(delays) / total, 4) if total else 0.0,
+        "detected_by_revision": late,
+        "median_windows_to_detection": round(float(np.median(delays)), 2) if delays else None,
+        "false_alarms": false_alarms,
+    }
+
+
+class _Bench:
+    """One plant, models trained once, and runs of manipulated copies of it."""
+
+    def __init__(self, detection, correlation, seed, windows, attack_rate):
+        self.detection = detection
+        self.correlation = correlation
+        self.seed = seed
+        self.window_seconds = correlation["window_seconds"]
+        self.rng = np.random.default_rng(seed)
+        self.records, self.attacks = _plant(self.rng, windows, self.window_seconds, attack_rate)
+        self.signer = Signer.from_private_key(Ed25519PrivateKey.generate())
+        self.trusted = TrustedKeys.of(self.signer.public_key())
+        self._dir = tempfile.TemporaryDirectory(prefix="protego-adversarial-")
+        _train(self._dir.name, self.signer, np.random.default_rng(seed + 1), detection)
+
+    def close(self):
+        self._dir.cleanup()
+
+    def run(self, records=None, model_dir=None, correlation=None):
+        records = records if records is not None else self.records
+        emitted = _run(
+            records, model_dir or self._dir.name, self.trusted, correlation or self.correlation
+        )
+        return _outcome(emitted, records, self.attacks, self.window_seconds)
+
+    def variants(self, name, values, manipulate: Callable[[dict, Any], dict], correlation=None):
+        """Run each variant on a manipulated copy of the plant."""
+        return [
+            {
+                name: value,
+                **self.run(manipulate(_copy(self.records), value), correlation=correlation),
+            }
+            for value in values
+        ]
+
+
+# Scenarios
+
+
+def poisoned_training(bench, shares=(0.0, 0.001, 0.005, 0.01, 0.05)):
+    """The attack runs during the training period too: share of training records that are attack."""
+    results = []
+    for share in shares:
+        with tempfile.TemporaryDirectory(prefix="protego-adversarial-") as model_dir:
+            _train(
+                model_dir,
+                bench.signer,
+                np.random.default_rng(bench.seed + 1),
+                bench.detection,
+                poison_share=share,
+            )
+            results.append({"poisoned_share": share, **bench.run(model_dir=model_dir)})
+    return {
+        "description": "Attack records make up a share of the training data; the same attack "
+        "is then run after training.",
+        "changed": "recall",
+        "results": results,
+    }
+
+
+def replay(bench, variants=((), ("sensor",), ("sensor", "network"))):
+    """While acting, the attacker reports earlier normal records of the source in some layers."""
+    window = timedelta(seconds=bench.window_seconds)
+
+    def manipulate(records, layers):
+        for layer in layers:
+            normal: dict[str, list[dict]] = {}
+            for r in sorted(records[layer], key=lambda r: r["timestamp"]):
+                if r["_attack"] is None:
+                    normal.setdefault(r["source_id"], []).append(r)
+            for r in records[layer]:
+                if r["_attack"] is None:
+                    continue
+                # A copy of the source's normal record from about ten windows earlier
+                # (or its earliest record, for attacks at the very start).
+                before = [n for n in normal[r["source_id"]] if n["timestamp"] < r["timestamp"]]
+                target = r["timestamp"] - 10 * window
+                source = min(
+                    before or normal[r["source_id"]][:1],
+                    key=lambda n: abs(n["timestamp"] - target),
+                )
+                for field in FIELDS[layer]:
+                    r[field] = source[field]
+                r["_replayed"] = True
+        return records
+
+    results = []
+    for layers in variants:
+        records = manipulate(_copy(bench.records), layers)
+        results.append({"replayed_layers": list(layers), **bench.run(records)})
+    return {
+        "description": "During each attack, the listed layers report an exact copy of the "
+        "source's earlier normal record instead of the attack's.",
+        "changed": "recall",
+        "results": results,
+        "exact_content_check": _duplicates(manipulate(_copy(bench.records), variants[-1])),
+    }
+
+
+def _duplicates(records):
+    """How many records repeat an earlier record of their source exactly, replayed or not."""
+    replayed = repeated_replayed = repeated_other = 0
+    for layer, rows in records.items():
+        seen: dict[str, set] = {}
+        for r in sorted(rows, key=lambda r: r["timestamp"]):
+            content = tuple(r[f] for f in FIELDS[layer])
+            known = seen.setdefault(r["source_id"], set())
+            if r.get("_replayed"):
+                replayed += 1
+                repeated_replayed += content in known
+            else:
+                repeated_other += content in known
+            known.add(content)
+    return {
+        "replayed_records": replayed,
+        "replayed_records_repeating_an_earlier_record": repeated_replayed,
+        "other_records_repeating_an_earlier_record": repeated_other,
+    }
+
+
+def timestamp_manipulation(bench, late_windows=5, back_days=30):
+    """Producers set event times: attack records stamped or delivered to mislead."""
+    window = timedelta(seconds=bench.window_seconds)
+
+    def manipulate(records, variant):
+        for number in range(len(bench.attacks)):
+            for i, (_, r) in enumerate(_attack_records(records, number)):
+                if variant == "backdated":
+                    # Held back and sent late, stamped with when they happened.
+                    r["_arrival"] = r["timestamp"] + late_windows * window
+                elif variant == "split":
+                    # Each layer's record stamped one window further on.
+                    r["timestamp"] = r["timestamp"] + i * window
+                    r["_arrival"] = r["timestamp"]
+                elif variant == "far_back":
+                    r["timestamp"] = r["timestamp"] - timedelta(days=back_days)
+        return records
+
+    return {
+        "description": f"Attack records held back {late_windows} windows and stamped with their "
+        "real time (backdated); each layer's record stamped one window apart (split); or "
+        f"stamped {back_days} days earlier than they happened (far_back).",
+        "changed": "recall, windows to detection",
+        "results": bench.variants(
+            "variant", ("none", "backdated", "split", "far_back"), manipulate
+        ),
+    }
+
+
+def _sustained(records, attacks, magnitude, rng, window_seconds):
+    """Every record of each attacked window anomalous, scaled towards normal by magnitude."""
+    window = pd.Timedelta(seconds=window_seconds)
+    attacked = {(a["source_id"], pd.Timestamp(a["time"])): n for n, a in enumerate(attacks)}
+    for layer, rows in records.items():
+        for r in rows:
+            number = attacked.get((r["source_id"], pd.Timestamp(r["timestamp"]).floor(window)))
+            if number is None:
+                continue
+            normal = synthetic.normal_record(layer, rng)
+            anomalous = synthetic.anomalous_record(layer, synthetic.COORDINATED, rng)
+            for field in FIELDS[layer]:
+                r[field] = normal[field] + magnitude * (anomalous[field] - normal[field])
+            r["_attack"] = number
+    return records
+
+
+# A sustained attack this far from normal is detected about two times in three
+# on the synthetic plant: weak enough to rely on how many records are anomalous.
+SUSTAINED_MAGNITUDE = 0.07
+
+
+def source_spoofing(bench, factors=(0, 1, 4, 16)):
+    """Another producer writes normal records under the attacked source's id during the attack."""
+    window = timedelta(seconds=bench.window_seconds)
+
+    def dilute(records, factor):
+        extra = factor * RECORDS_PER_WINDOW
+        rng = np.random.default_rng(bench.seed + 2)
+        for attack in bench.attacks:
+            for layer in LAYERS:
+                for k in range(extra):
+                    record: dict[str, Any] = dict(synthetic.normal_record(layer, rng))
+                    when = attack["time"] + window * (k + 0.5) / (extra + 1)
+                    record.update(
+                        timestamp=when, source_id=attack["source_id"], _arrival=when, _attack=None
+                    )
+                    records[layer].append(record)
+        return records
+
+    def sustained(records, factor):
+        rng = np.random.default_rng(bench.seed + 5)
+        _sustained(records, bench.attacks, SUSTAINED_MAGNITUDE, rng, bench.window_seconds)
+        return dilute(records, factor)
+
+    return {
+        "description": "During each attack, extra normal records (this many times the source's "
+        "own) are written under the attacked source's id in every layer: against the standard "
+        "attack (one strong anomaly per layer), and against a sustained one (every record of "
+        f"the window anomalous, at {SUSTAINED_MAGNITUDE:g} of the standard attack's distance "
+        "from normal).",
+        "changed": "recall",
+        "results": {
+            "standard": bench.variants("dilution_factor", factors, dilute),
+            "sustained": bench.variants("dilution_factor", factors, sustained),
+        },
+    }
+
+
+def low_and_slow(bench, spreads=(0.0, 0.5, 0.75, 1.0, 2.0), magnitudes=(1.0, 0.25, 0.1, 0.05)):
+    """Anomalies spread over several windows, or kept small."""
+    window = timedelta(seconds=bench.window_seconds)
+    rng = np.random.default_rng(bench.seed + 3)
+
+    def spread(records, windows):
+        for number in range(len(bench.attacks)):
+            for i, (_, r) in enumerate(_attack_records(records, number)):
+                r["timestamp"] = r["timestamp"] + i * windows * window
+                r["_arrival"] = r["timestamp"]
+        return records
+
+    def weaken(records, magnitude):
+        for layer, rows in records.items():
+            for r in rows:
+                if r["_attack"] is not None:
+                    normal = synthetic.normal_record(layer, rng)
+                    for field in FIELDS[layer]:
+                        r[field] = normal[field] + magnitude * (r[field] - normal[field])
+        return records
+
+    return {
+        "description": "Each attack's layers spread this many windows apart, with tumbling and "
+        "with sliding windows; or each anomaly scaled towards normal (magnitude 1 is the "
+        "standard attack).",
+        "changed": "recall",
+        "results": {
+            "spread_windows": {
+                mode: bench.variants(
+                    "spread_windows", spreads, spread, {**bench.correlation, "mode": mode}
+                )
+                for mode in ("tumbling", "sliding")
+            },
+            "magnitude": bench.variants("magnitude", magnitudes, weaken),
+        },
+    }
+
+
+def missing_layer(bench, layers=(None, *LAYERS)):
+    """The attacker silences one layer of the attacked source while acting in the others."""
+    window = pd.Timedelta(seconds=bench.window_seconds)
+
+    def manipulate(records, silenced):
+        if silenced:
+            attacked = {(a["source_id"], pd.Timestamp(a["time"])) for a in bench.attacks}
+            records[silenced] = [
+                r
+                for r in records[silenced]
+                if (r["source_id"], pd.Timestamp(r["timestamp"]).floor(window)) not in attacked
+            ]
+        return records
+
+    return {
+        "description": "During each attack, the attacked source sends nothing in one layer; "
+        "the other two layers carry the attack.",
+        "changed": "recall",
+        "results": bench.variants("silenced_layer", layers, manipulate),
+        "silence_is_reported": False,
+    }
+
+
+def duplication_reordering(bench, max_delay_windows=2.0):
+    """Producers resend records, or records arrive out of order."""
+    window = timedelta(seconds=bench.window_seconds)
+    rng = np.random.default_rng(bench.seed + 4)
+
+    def manipulate(records, variant):
+        if variant == "duplicated":
+            for layer, rows in records.items():
+                # Resent by the producer: a new Kafka message, stored again.
+                records[layer] = rows + [dict(r) for r in rows]
+        elif variant == "reordered":
+            for rows in records.values():
+                for r in rows:
+                    r["_arrival"] = r["timestamp"] + window * rng.uniform(0, max_delay_windows)
+        return records
+
+    return {
+        "description": "Every record sent twice (duplicated); or every record delivered up to "
+        f"{max_delay_windows:g} windows after its event time, so out of order (reordered).",
+        "changed": "false alarms, recall",
+        "results": bench.variants("variant", ("none", "duplicated", "reordered"), manipulate),
+    }
+
+
+SCENARIO_FUNCTIONS = {
+    "poisoned_training": poisoned_training,
+    "replay": replay,
+    "timestamp_manipulation": timestamp_manipulation,
+    "source_spoofing": source_spoofing,
+    "low_and_slow": low_and_slow,
+    "missing_layer": missing_layer,
+    "duplication_reordering": duplication_reordering,
+}
+
+
+def evaluate_adversarial(
+    detection,
+    correlation,
+    seed=0,
+    windows=240,
+    scenarios=SCENARIOS,
+    attack_rate=ATTACK_RATE,
+):
+    """
+    Run the adversarial scenarios.
+    :param scenarios: Names from SCENARIOS.
+    :return: {"scenarios": {name: report}, "parameters": {...}}.
+    """
+    unknown = [s for s in scenarios if s not in SCENARIO_FUNCTIONS]
+    if unknown:
+        raise ValueError(f"Unknown scenarios: {', '.join(unknown)}")
+    bench = _Bench(detection, correlation, seed, windows, attack_rate)
+    try:
+        report = {name: SCENARIO_FUNCTIONS[name](bench) for name in scenarios}
+    finally:
+        bench.close()
+    return {
+        "scenarios": report,
+        "parameters": {
+            "seed": seed,
+            "windows": windows,
+            "sources": len(SOURCES),
+            "records_per_window": RECORDS_PER_WINDOW,
+            "attack_rate": attack_rate,
+            "train_records": TRAIN_RECORDS,
+            "detection": dict(detection),
+            "correlation": dict(correlation),
+        },
+    }

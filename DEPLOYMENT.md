@@ -825,6 +825,39 @@ Judging each source by the mean of its last 10 or 30 scores instead, with the th
 
 Nonlinear relations were tried too (#79), in place of the linear ones in `plant_dynamics`: each tag predicted from the others and their earlier values by gradient-boosted trees, or all tags reconstructed through a small autoencoder (scikit-learn's `MLPRegressor`, three layers of 64, a quarter of the tags and 64 units), with the later scaling fitted on errors from models trained on the other half of the training data. Neither was better. On HAI 21.03 the autoencoder detected 72% at 0.64 false alarm episodes a day (eTaPR F1 0.55) against 84% at 2.1 a day (0.53), and the trees 64% at 1.7 a day (0.36); on HAI 23.05 they detected 27% and 6% against 54%; on BATADAL both detected every attack but flagged so many normal readings that eTaPR F1 fell to 0.27 and 0.22 against 0.42. More flexible models follow the training period more closely and carry over worse to test periods that differ from it. Their settings were not tuned, so that tuning would not fit them to the test data.
 
+## Adversarial evaluation
+
+The evaluations above measure detection against a cooperative data stream. `protego-cps evaluate --adversarial` measures what happens today when an attacker targets the detector or the pipeline around it (`--scenario NAME` runs only the named scenarios; `--seed` and `--windows` as for the other evaluations). It needs no database or keys and takes about eleven minutes at the defaults.
+
+Every scenario runs the detection service itself, on an in-memory store, over a synthetic plant: 8 sources, each sending 5 records per window in every layer, with a coordinated attack (one strong anomaly in every layer of one source's window) in 5% of the 240 windows, 16 attacks in all. Records are stored as they would arrive from Kafka, one window of time at a time, with the service running after each step, so a record's event time (its Kafka timestamp, which producers set) and its arrival can differ. An attack counts as detected when a correlated finding of its source covers one of its records, when first stored or in a later revision; no scenario produced a false alarm. Each scenario is deterministic for a given seed, and `tests/test_adversarial.py` pins today's behaviour, so a mitigation shows up as an intentional change. Results at the defaults (seed 0):
+
+| Scenario | Attack | Attacks detected (of 16) | Follow-up |
+|---|---|---|---|
+| none | | 16, two windows after the attack began (median) | |
+| `poisoned_training` | the attack's records make up 0.1%, 0.5%, 1% and 5% of the training records | 16, 0, 0, 0 | #80 |
+| `replay` | the attacked source reports exact copies of its earlier normal records in the sensor layer; in the sensor and network layers | 16; 0 | #82 |
+| `timestamp_manipulation` | attack records held back 5 windows and stamped with their real time; each layer's record stamped one window apart; stamped 30 days earlier | 16, four windows later; 0; 16, but in windows a month ago | #81, #85 |
+| `source_spoofing` | extra normal records written under the attacked source's id, 1, 4 and 16 times its own: against the standard attack; against a sustained moderate one (every record anomalous at 0.07 of the standard distance from normal; 13 without dilution) | 16, 16, 16; 7, 3, 3 | #83 |
+| `low_and_slow` | each layer's anomaly 0.5, 0.75, 1 and 2 windows after the previous one, tumbling windows; sliding windows; anomalies scaled to 0.25, 0.1 and 0.05 of the standard attack | 16, 8, 0, 0; 16, 16, 0, 0; 16, 10, 0 | #81 |
+| `missing_layer` | the attacked source sends nothing in the sensor, network or application layer during the attack | 16 each; the silence itself is never reported | #84 |
+| `duplication_reordering` | every record sent twice; every record delivered up to two windows after its event time | 16; 16 (5 of them through a later revision) | |
+
+What is defended:
+
+- Redelivered and duplicated messages, and records that arrive out of order or late: late records are correlated into the stored finding as revisions (see "Finding identity and revisions"), so holding an attack's records back delays its detection without hiding it.
+- Strong anomalies cannot be diluted: one is significant in its window however many records the window holds.
+- One layer is enough to lose: two layers carry a correlated finding.
+
+What is not:
+
+- A few attack records in the most recent part of the training window blind the model to that attack (#80): the threshold is set by the most extreme held-out training record. Train on data known to be clean, and check that a new model's threshold has not jumped.
+- An attack whose layers fall in different windows, by spreading it over time or by stamping each layer into a different window, is never correlated (#81); sliding windows help up to about three quarters of a window.
+- Replayed readings look normal (#82); exact repeats are easy to recognise on this plant, but real readings repeat legitimately more often.
+- `source_id` comes from the message, so any producer allowed on a topic can dilute or impersonate any source (#83). Restrict who can write to the topics.
+- A layer that goes silent is not noticed (#84), and past timestamps are trusted however old (#85).
+
+The synthetic plant is a model, not a plant: its attacks are far stronger than most process attacks, which makes these results optimistic wherever detection holds.
+
 ## Model integrity
 
 Two separate protections apply to every model:
@@ -907,8 +940,9 @@ Limits: reproduction needs the training records, so with `RETENTION_DAYS` shorte
 3. **PostgreSQL TLS**: the driver (libpq) reads the standard `PGSSLMODE` and `PGSSLROOTCERT` environment variables. Set `PGSSLMODE=verify-full` and `PGSSLROOTCERT` to the server's CA file to require an encrypted, verified connection.
 4. **Least privilege**: give each service its own database login with one of the roles from `roles.sql` (`protego-cps roles`; the compose stack does this in `db-init`), run them with `DB_AUTO_MIGRATE=false`, and apply migrations separately (see "Database roles").
 5. **Network isolation**: keep Kafka, PostgreSQL and the status endpoints on private networks.
-6. **Container image**: the image runs as an unprivileged user (uid 10001), contains only the installed application with hash-pinned dependencies, and its `HEALTHCHECK` runs `protego-cps-health --service`. `make docker` builds it and verifies these properties.
-7. **Model files and keys**: only the trainer should be able to write `MODEL_DIR` or read the private signing key; the detection service needs read access to `MODEL_DIR` and the public keys only (the compose stack mounts both read-only). Run the trainer on another host or as another user where you can.
+6. **Who can write to the topics**: ingestion takes each record's `source_id` from the message, so a producer allowed to write to a topic can write records for any source, diluting or impersonating it (see "Adversarial evaluation"; #83). Grant write access to the sensor, network and application topics only to the producers or gateways that need it, with Kafka ACLs.
+7. **Container image**: the image runs as an unprivileged user (uid 10001), contains only the installed application with hash-pinned dependencies, and its `HEALTHCHECK` runs `protego-cps-health --service`. `make docker` builds it and verifies these properties.
+8. **Model files and keys**: only the trainer should be able to write `MODEL_DIR` or read the private signing key; the detection service needs read access to `MODEL_DIR` and the public keys only (the compose stack mounts both read-only). Run the trainer on another host or as another user where you can.
 
 ### Availability and Scaling
 
