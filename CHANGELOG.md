@@ -7,6 +7,7 @@ Notable changes to this project are recorded here. The format follows [Keep a Ch
 ### Added
 
 - `protego-cps evaluate --dataset` reports eTaPR (enhanced time-series aware precision and recall, the metric of HAI's benchmark) over the flagged readings, so results can be compared with published ones; DEPLOYMENT.md lists it for every dataset and configuration (#79).
+- `plant_dynamics` in `protego-cps evaluate --dataset`: one relation model with lag features over every stage's tags. On HAI it detected more attacks than one model per stage at about half the false alarm episodes, and DEPLOYMENT.md now recommends a whole-plant definition for coupled stages (#79).
 
 ### Changed
 

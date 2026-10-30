@@ -517,6 +517,12 @@ def test_constant_tags_are_left_out_and_stages_get_their_own_models(hai_fixture)
     assert {s: d.fields for s, d in relations.items()} == {s: d.fields for s, d in stages.items()}
     assert relations["p1"].history == ()
     assert relations["p1"].relations == "linear"
+    # One model over every stage's tags, each predicted from all the others.
+    plant = model_definitions(dataset, "plant_dynamics", 20)
+    assert set(plant) == {"plant"}
+    assert set(plant["plant"].fields) == {"p1_lit01", "p1_ft01", "p2_sit01"}
+    assert plant["plant"].relations == "linear"
+    assert plant["plant"].lag_names()
 
 
 def test_harness_detects_the_injected_attacks(hai_fixture):
@@ -530,6 +536,7 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
         "relations",
         "dynamics",
         "dynamics_unchecked",
+        "plant_dynamics",
     }
     for name, result in report["configurations"].items():
         events = result["events"]

@@ -8,7 +8,7 @@ only, so everything runs on the sensor layer and correlation looks for
 significant single-layer windows (min_layers 1). Cross-layer correlation, which
 the synthetic benchmark measures, is not exercised; the report says so.
 
-Six configurations are compared:
+Seven configurations are compared:
 
 - per_record: one model over every tag that varies in training, features of
   each reading on its own;
@@ -26,7 +26,9 @@ Six configurations are compared:
   further predictors, so attacks that change how the process evolves are
   seen too. Records outside the training regime are judged by values;
 - dynamics_unchecked: the same, with relations judging every record
-  ("relation_envelope": false).
+  ("relation_envelope": false);
+- plant_dynamics: dynamics with one model over every stage's tags, so each
+  tag is also predicted from the other stages' tags.
 
 Metrics are reported per reading (a reading is flagged when any model flagged
 it), with the share of normal readings outside the training range of the
@@ -71,6 +73,7 @@ CONFIGURATIONS = (
     "relations",
     "dynamics",
     "dynamics_unchecked",
+    "plant_dynamics",
 )
 # Records back (seconds on HAI, SWaT and WADI) of the lag features in "dynamics".
 LAGS = (1, 5, 30)
@@ -118,6 +121,10 @@ def model_definitions(
         return {"plant": _definition(varying(dataset.train, tags), None)}
     if configuration == "history":
         return {"plant": _definition(varying(dataset.train, tags), history_records)}
+    if configuration == "plant_dynamics":
+        staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
+        fields = varying(dataset.train, staged)
+        return {"plant": _definition(fields, None, relations=True, lags=LAGS)}
     if configuration in ("per_stage", "relations", "dynamics", "dynamics_unchecked"):
         definitions = {}
         for stage, columns in sorted(dataset.stages.items()):
