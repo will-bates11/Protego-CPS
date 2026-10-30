@@ -17,11 +17,12 @@ import logging
 import math
 import re
 import time
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from protego_cps import metrics
-from protego_cps.config.settings import FEATURES, INGESTION, KAFKA
+from protego_cps.config.settings import CORRELATION, FEATURES, INGESTION, KAFKA
 from protego_cps.layers import (
     DEFAULT_SOURCE_ID,
     FIELDS,
@@ -36,7 +37,8 @@ logger = logging.getLogger(__name__)
 LAYER_FIELDS = FIELDS
 
 # Producers set message timestamps, so they are untrusted. Timestamps further
-# in the future than this are replaced with the ingest time.
+# in the future than this are replaced with the ingest time, and so are those
+# older than INGEST_MAX_PAST_SKEW_SECONDS (see bound_event_time).
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 
 _SOURCE_ID = re.compile(SOURCE_ID_PATTERN)
@@ -104,29 +106,71 @@ def parse_message(
     return values
 
 
-def event_time(message: Any, now: datetime | None = None) -> datetime:
+def bound_event_time(
+    stamp: datetime, now: datetime, max_past_skew: timedelta | None
+) -> tuple[datetime, str | None]:
     """
-    Return the message's event time as a naive UTC datetime.
+    Bound a producer-set event time by the ingest time.
 
-    Uses the Kafka message timestamp when present and not in the future
-    (beyond MAX_FUTURE_SKEW); otherwise the ingest time.
+    A record stamped far in the past would be correlated in windows long
+    closed, joining old incidents instead of raising a current one, and could
+    be pruned at once; one stamped in the future would hold its window open.
+    Replacing the time keeps the record and its detection, at the ingest time.
+    :param max_past_skew: How far before now a stamp is trusted; None for no limit.
+    :return: (event time, reason): reason is "future" or "past" when the stamp
+        was replaced with now, otherwise None.
     """
-    now = now or datetime.now(UTC).replace(tzinfo=None)
+    if stamp > now + MAX_FUTURE_SKEW:
+        return now, "future"
+    if max_past_skew is not None and stamp < now - max_past_skew:
+        return now, "past"
+    return stamp, None
+
+
+def _event_time(
+    message: Any, now: datetime, max_past_skew: timedelta | None
+) -> tuple[datetime, str | None]:
     timestamp_ms = getattr(message, "timestamp", None)
     if not isinstance(timestamp_ms, int) or timestamp_ms <= 0:
-        return now
+        return now, None
     try:
         stamp = datetime.fromtimestamp(timestamp_ms / 1000, UTC).replace(tzinfo=None)
     except (OverflowError, OSError, ValueError):
-        return now
-    if stamp > now + MAX_FUTURE_SKEW:
-        return now
-    return stamp
+        return now, None
+    return bound_event_time(stamp, now, max_past_skew)
 
 
-def handle_message(layer: str, message: Any, max_bytes: int) -> dict[str, Any] | None:
+def event_time(
+    message: Any, now: datetime | None = None, max_past_skew: timedelta | None = None
+) -> datetime:
+    """
+    Return the message's event time as a naive UTC datetime.
+
+    Uses the Kafka message timestamp when present and within the bounds of
+    bound_event_time; otherwise the ingest time.
+    """
+    now = now or datetime.now(UTC).replace(tzinfo=None)
+    return _event_time(message, now, max_past_skew)[0]
+
+
+def max_past_skew() -> timedelta | None:
+    """INGEST_MAX_PAST_SKEW_SECONDS as a timedelta; None when 0 (no limit)."""
+    seconds = INGESTION["max_past_skew_seconds"]
+    return timedelta(seconds=seconds) if seconds else None
+
+
+def handle_message(
+    layer: str,
+    message: Any,
+    max_bytes: int,
+    max_past_skew: timedelta | None = None,
+    replaced: Counter | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
     """
     Validate one consumed message.
+    :param max_past_skew: See bound_event_time.
+    :param replaced: Counts event times replaced with the ingest time, by reason.
     :return: Record dict (fields plus "timestamp") to store, or None if rejected.
     """
     try:
@@ -143,8 +187,18 @@ def handle_message(layer: str, message: Any, max_bytes: int) -> dict[str, Any] |
             reason,
         )
         return None
+    now = now or datetime.now(UTC).replace(tzinfo=None)
+    stamp, bound = _event_time(message, now, max_past_skew)
+    if bound is not None:
+        metrics.EVENT_TIMES_REPLACED.inc(layer=layer, reason=bound)
+        if replaced is not None:
+            replaced[bound] += 1
+    elif stamp < now - timedelta(seconds=CORRELATION["window_seconds"]):
+        # Kept, but arriving after its window would normally have closed: a
+        # producer holding records back, or with a clock running behind.
+        metrics.RECORDS_LATE.inc(layer=layer)
     record: dict[str, Any] = dict(values)
-    record["timestamp"] = event_time(message)
+    record["timestamp"] = stamp
     # Where the message came from, so a redelivered message is stored once.
     timestamp = getattr(message, "timestamp", None)
     record["kafka_topic"] = getattr(message, "topic", None)
@@ -174,6 +228,7 @@ async def consume_layer(layer, consumer_factory=None, storage=None):
     max_bytes = KAFKA["max_message_bytes"]
     batch_size = INGESTION["batch_size"]
     timeout_ms = int(INGESTION["flush_seconds"] * 1000)
+    past_skew = max_past_skew()
 
     consumer = consumer_factory(KAFKA["topics"][layer])
     try:
@@ -186,13 +241,24 @@ async def consume_layer(layer, consumer_factory=None, storage=None):
                 continue
             records = []
             consumed = 0
+            replaced: Counter = Counter()
             for messages in batches.values():
                 for message in messages:
                     consumed += 1
-                    record = handle_message(layer, message, max_bytes)
+                    record = handle_message(layer, message, max_bytes, past_skew, replaced)
                     if record is not None:
                         records.append(record)
             metrics.MESSAGES_CONSUMED.inc(consumed, layer=layer)
+            if replaced:
+                # One line per batch: a producer with a wrong clock sends many.
+                logger.warning(
+                    "Stored %d %s records at the ingest time instead of their event time "
+                    "(%d too far in the past, %d in the future). Check the producers' clocks",
+                    sum(replaced.values()),
+                    layer,
+                    replaced["past"],
+                    replaced["future"],
+                )
             if records:
                 # Storage calls block, so they run off the event loop.
                 stored = await asyncio.to_thread(storage.insert_records, layer, records)

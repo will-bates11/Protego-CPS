@@ -83,8 +83,17 @@ def test_timestamps_can_split_an_attack_but_late_records_are_still_correlated(be
     )
     # One layer per window: no window holds two layers.
     assert results["split"]["recall"] == 0.0
-    # Stamped a month earlier: found, but in a window a month ago.
+    # Stamped a month earlier: stored at arrival, as ingestion does beyond
+    # INGEST_MAX_PAST_SKEW_SECONDS, so found as recent as the timely case (#85).
     assert results["far_back"]["recall"] == baseline["recall"]
+    assert results["far_back"]["median_finding_age_windows"] <= 2
+
+
+def test_without_a_past_limit_backdated_attacks_are_found_a_month_ago(bench, monkeypatch):
+    monkeypatch.setattr(bench, "max_past_skew", None)
+    results = _by(adversarial.timestamp_manipulation(bench)["results"], "variant")
+    assert results["far_back"]["recall"] == results["none"]["recall"]
+    assert results["far_back"]["median_finding_age_windows"] > 30 * 24 * 60 - 10
 
 
 def test_diluting_the_attacked_source_does_not_hide_strong_anomalies(bench):

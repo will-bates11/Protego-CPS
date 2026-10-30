@@ -234,10 +234,19 @@ def _logging(env):
     }
 
 
+# Ten years: a larger past skew is no different from no limit (0).
+MAX_PAST_SKEW_LIMIT = 10 * 365 * 86400
+
+
 def _ingestion(env):
     return {
         "batch_size": _int(env, "INGEST_BATCH_SIZE", 500, 1, 10000),
         "flush_seconds": _float(env, "INGEST_FLUSH_SECONDS", 1.0, 0.05, 60.0),
+        # Event times older than this before ingestion are replaced with the
+        # ingest time; 0 trusts any past time, for replaying historical data.
+        "max_past_skew_seconds": _int(
+            env, "INGEST_MAX_PAST_SKEW_SECONDS", 86400, 0, MAX_PAST_SKEW_LIMIT
+        ),
         "mock_max_rows": _int(env, "MOCK_MAX_ROWS", 100_000, 1, 10_000_000),
     }
 

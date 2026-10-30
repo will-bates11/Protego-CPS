@@ -1,7 +1,8 @@
 import asyncio
 import json
 import time
-from datetime import datetime, timedelta
+from collections import Counter
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from aiokafka.errors import KafkaConnectionError
@@ -401,8 +402,97 @@ def test_event_time_falls_back_to_ingest_time(timestamp):
     assert consumer.event_time(FakeMessage(b"", timestamp=timestamp), now=NOW) == NOW
 
 
+DAY = timedelta(days=1)
+
+
+@pytest.mark.parametrize(
+    ("stamp", "expected"),
+    [
+        (NOW - DAY, (NOW - DAY, None)),
+        (NOW - DAY - timedelta(milliseconds=1), (NOW, "past")),
+        (NOW - timedelta(days=30), (NOW, "past")),
+        (NOW + consumer.MAX_FUTURE_SKEW, (NOW + consumer.MAX_FUTURE_SKEW, None)),
+        (NOW + consumer.MAX_FUTURE_SKEW + timedelta(milliseconds=1), (NOW, "future")),
+    ],
+)
+def test_event_time_bounds(stamp, expected):
+    assert consumer.bound_event_time(stamp, NOW, DAY) == expected
+
+
+def test_event_time_past_bound_is_optional():
+    stamp = NOW - timedelta(days=3650)
+    assert consumer.bound_event_time(stamp, NOW, None) == (stamp, None)
+    assert consumer.event_time(FakeMessage(b"", timestamp=_ms(stamp)), now=NOW) == stamp
+    message = FakeMessage(b"", timestamp=_ms(stamp))
+    assert consumer.event_time(message, now=NOW, max_past_skew=DAY) == NOW
+
+
+def test_max_past_skew_setting(monkeypatch):
+    monkeypatch.setitem(consumer.INGESTION, "max_past_skew_seconds", 3600)
+    assert consumer.max_past_skew() == timedelta(hours=1)
+    monkeypatch.setitem(consumer.INGESTION, "max_past_skew_seconds", 0)
+    assert consumer.max_past_skew() is None
+
+
+def test_handled_messages_count_replaced_and_late_event_times():
+    payload = encode(SENSOR)
+    replaced = Counter()
+    window = timedelta(seconds=consumer.CORRELATION["window_seconds"])
+    stamps = {
+        "on_time": NOW - timedelta(seconds=1),
+        "late": NOW - 2 * window,
+        "past": NOW - 2 * DAY,
+        "future": NOW + timedelta(hours=1),
+    }
+    stored = {
+        name: consumer.handle_message(
+            "sensor", FakeMessage(payload, timestamp=_ms(stamp)), 65536, DAY, replaced, now=NOW
+        )["timestamp"]
+        for name, stamp in stamps.items()
+    }
+    assert stored == {
+        "on_time": stamps["on_time"],
+        "late": stamps["late"],
+        "past": NOW,
+        "future": NOW,
+    }
+    assert replaced == {"past": 1, "future": 1}
+    assert metrics.EVENT_TIMES_REPLACED.value(layer="sensor", reason="past") == 1
+    assert metrics.EVENT_TIMES_REPLACED.value(layer="sensor", reason="future") == 1
+    # Replaced records are not also counted as late.
+    assert metrics.RECORDS_LATE.value(layer="sensor") == 1
+
+
+def test_records_stamped_too_far_back_are_stored_at_ingest_time(
+    fake_consumer, storage, monkeypatch, caplog
+):
+    old = datetime(2020, 1, 1)
+
+    class StampedConsumer(FakeConsumer):
+        async def getmany(self, timeout_ms, max_records):
+            batches = await super().getmany(timeout_ms, max_records)
+            for messages in batches.values():
+                for m in messages:
+                    m.timestamp = _ms(old)
+            return batches
+
+    monkeypatch.setattr(kafka_client, "create_consumer", StampedConsumer)
+    fake_consumer.pending = [[encode(SENSOR)] * 3]
+    before = datetime.now(UTC).replace(tzinfo=None)
+    with caplog.at_level("WARNING"):
+        run_until_drained(ingest_sensor_data.ingest_sensor_data())
+    stamps = storage.fetch_records("sensor")["timestamp"].tolist()
+    assert len(stamps) == 3 and all(s >= before for s in stamps)
+    # Where it came from keeps the producer's timestamp.
+    assert {r["position"][3] for r in storage._rows["sensor"]} == {_ms(old)}
+    assert metrics.EVENT_TIMES_REPLACED.value(layer="sensor", reason="past") == 3
+    warnings = [r for r in caplog.records if "ingest time" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "3 sensor records" in warnings[0].getMessage()
+
+
 def test_stored_records_carry_event_time(fake_consumer, storage, monkeypatch):
-    stamp = datetime(2026, 1, 1, 0, 0, 0)
+    stamp = datetime.now(UTC).replace(tzinfo=None, microsecond=0) - timedelta(hours=1)
 
     class StampedConsumer(FakeConsumer):
         async def getmany(self, timeout_ms, max_records):
