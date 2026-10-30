@@ -12,8 +12,8 @@ correlated with its calibration; every other record uses the shared layer
 model. The shared models are required; class models are optional.
 
 Progress is saved in a checkpoint (last scored record id per layer, the
-start of the last evaluated window, and sliding-window findings still held
-back) in the same transaction as each cycle's findings. A restarted service
+start of the last evaluated window, sliding-window findings still held
+back, and silence tracking) in the same transaction as each cycle's findings. A restarted service
 resumes from it: records are not scored twice, findings are not stored or
 published twice, and windows that were still open are rebuilt by scoring
 their records again.
@@ -578,14 +578,17 @@ class DetectionService:
     # Checkpoint
 
     def _checkpoint(self):
+        state = {
+            "window_seconds": self.window_seconds,
+            "hop_seconds": self.hop,
+            "chains": self._merger.state(),
+        }
+        if self._silence is not None:
+            state["silence"] = self._silence.state()
         return {
             "watermarks": dict(self.watermarks),
             "horizon": self._horizon.isoformat() if self._horizon is not None else None,
-            "state": {
-                "window_seconds": self.window_seconds,
-                "hop_seconds": self.hop,
-                "chains": self._merger.state(),
-            },
+            "state": state,
         }
 
     def _checkpoint_from_findings(self):
@@ -663,6 +666,7 @@ class DetectionService:
             if horizon is not None:
                 horizon = horizon.floor(pd.Timedelta(seconds=self.hop))
         self._horizon = horizon
+        self._restore_silence(state)
 
         since = horizon + pd.Timedelta(seconds=self.hop) if horizon is not None else None
         if since is not None:
@@ -690,6 +694,19 @@ class DetectionService:
             horizon.isoformat() if horizon is not None else "none",
             rebuilt,
         )
+
+    def _restore_silence(self, state):
+        """Continue silence tracking from the checkpoint (see protego_cps.detection.silence)."""
+        if self._silence is None:
+            return
+        if "silence" not in state:
+            logger.info("No saved silence tracking; every source is learned again")
+            return
+        if self._silence.restore(state["silence"]):
+            silent = {layer: self._silence.silent(layer) for layer in LAYERS}
+            for layer, count in silent.items():
+                metrics.SOURCES_SILENT.set(count, layer=layer)
+            logger.info("Resumed silence tracking: sources silent now %s", silent)
 
     def _rebuild_history(self, before):
         """
