@@ -823,6 +823,8 @@ eTaPR scores ranges of flagged readings against attacks rather than single readi
 
 Judging each source by the mean of its last 10 or 30 scores instead, with the threshold set the same way on the smoothed held-out scores, was tried (#79). It helped where the process is slow: eTaPR F1 0.68 against 0.50 on BATADAL and 0.86 against 0.79 on Tennessee Eastman with `dynamics`, with no more false alarms. On HAI it raised recall but turned small lasting shifts in normal operation into false alarms (109 episodes a day on HAI 21.03), and with the threshold widened to compensate it detected no more than without smoothing at the same false alarm rate. It is not part of the service.
 
+Nonlinear relations were tried too (#79), in place of the linear ones in `plant_dynamics`: each tag predicted from the others and their earlier values by gradient-boosted trees, or all tags reconstructed through a small autoencoder (scikit-learn's `MLPRegressor`, three layers of 64, a quarter of the tags and 64 units), with the later scaling fitted on errors from models trained on the other half of the training data. Neither was better. On HAI 21.03 the autoencoder detected 72% at 0.64 false alarm episodes a day (eTaPR F1 0.55) against 84% at 2.1 a day (0.53), and the trees 64% at 1.7 a day (0.36); on HAI 23.05 they detected 27% and 6% against 54%; on BATADAL both detected every attack but flagged so many normal readings that eTaPR F1 fell to 0.27 and 0.22 against 0.42. More flexible models follow the training period more closely and carry over worse to test periods that differ from it. Their settings were not tuned, so that tuning would not fit them to the test data.
+
 ## Model integrity
 
 Two separate protections apply to every model:
