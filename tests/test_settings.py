@@ -36,7 +36,12 @@ def test_mock_mode_defaults():
         "signing_key_passphrase_file": None,
         "trusted_keys_file": None,
     }
-    assert s.ingestion == {"batch_size": 500, "flush_seconds": 1.0, "mock_max_rows": 100_000}
+    assert s.ingestion == {
+        "batch_size": 500,
+        "flush_seconds": 1.0,
+        "max_past_skew_seconds": 86400,
+        "mock_max_rows": 100_000,
+    }
     assert s.correlation == {
         "window_seconds": 60,
         "min_layers": 2,
@@ -281,6 +286,9 @@ def test_detection_overrides():
         ("DETECTOR_N_ESTIMATORS", "1"),
         ("INGEST_BATCH_SIZE", "0"),
         ("INGEST_FLUSH_SECONDS", "inf"),
+        ("INGEST_MAX_PAST_SKEW_SECONDS", "-1"),
+        ("INGEST_MAX_PAST_SKEW_SECONDS", "1.5"),
+        ("INGEST_MAX_PAST_SKEW_SECONDS", str(10 * 365 * 86400 + 1)),
         ("MOCK_MAX_ROWS", "-5"),
     ],
 )
@@ -291,9 +299,18 @@ def test_invalid_numeric_and_choice_settings_rejected(name, value):
 
 def test_ingestion_overrides():
     s = load(
-        DB_MOCK="true", INGEST_BATCH_SIZE="50", INGEST_FLUSH_SECONDS="0.25", MOCK_MAX_ROWS="10"
+        DB_MOCK="true",
+        INGEST_BATCH_SIZE="50",
+        INGEST_FLUSH_SECONDS="0.25",
+        INGEST_MAX_PAST_SKEW_SECONDS="0",
+        MOCK_MAX_ROWS="10",
     )
-    assert s.ingestion == {"batch_size": 50, "flush_seconds": 0.25, "mock_max_rows": 10}
+    assert s.ingestion == {
+        "batch_size": 50,
+        "flush_seconds": 0.25,
+        "max_past_skew_seconds": 0,
+        "mock_max_rows": 10,
+    }
 
 
 @pytest.mark.parametrize(

@@ -9,7 +9,8 @@ layer of one source's window) in ATTACK_RATE of the windows. Records are stored
 as they would arrive from Kafka: the clock advances one window at a time, each
 step stores the records that arrived during it, and the service runs. A
 record's event time (its Kafka timestamp, which producers set) and its arrival
-can therefore differ, which the timestamp and reordering scenarios use.
+can therefore differ, which the timestamp and reordering scenarios use. Event
+times are bounded by arrival as ingestion bounds them (INGEST_MAX_PAST_SKEW_SECONDS).
 
 Each scenario reports the result without manipulation (the first variant) and
 under each strength of the attack, with the metric that changed. The point is
@@ -41,6 +42,7 @@ from protego_cps.detection.anomaly_detection import (
 )
 from protego_cps.detection.service import DetectionService
 from protego_cps.feature_config import DEFAULTS
+from protego_cps.ingestion.consumer import bound_event_time
 from protego_cps.layers import FIELDS, LAYERS
 from protego_cps.model_signing import Signer, TrustedKeys
 from protego_cps.storage.mock_database import MockStorage
@@ -181,11 +183,12 @@ def _train(
 # Running the service
 
 
-def _run(records, model_dir, trusted, correlation):
+def _run(records, model_dir, trusted, correlation, max_past_skew=None):
     """
     Store the records as they arrive, one window of time at a time, running the
     service after each step. :return: [(clock, finding)] for every finding stored
-    or revised.
+    or revised. Event times out of bounds are replaced in the records, as
+    ingestion stores them, so that attacks are judged at the stored time.
     """
     window = timedelta(seconds=correlation["window_seconds"])
     clock = {"now": START}
@@ -202,6 +205,9 @@ def _run(records, model_dir, trusted, correlation):
             batch = []
             while position[layer] < len(rows) and rows[position[layer]]["_arrival"] < now:
                 record = rows[position[layer]]
+                record["timestamp"] = bound_event_time(
+                    record["timestamp"], record["_arrival"], max_past_skew
+                )[0]
                 batch.append({k: v for k, v in record.items() if not k.startswith("_")})
                 position[layer] += 1
             if batch:
@@ -222,7 +228,7 @@ def _outcome(emitted, records, attacks, window_seconds):
             if r["_attack"] is not None:
                 stamps.setdefault(r["_attack"], []).append(pd.Timestamp(r["timestamp"]))
     correlated = [(clock, f) for clock, f in emitted if f["correlated"]]
-    delays, late = [], 0
+    delays, ages, late = [], [], 0
     for number, attack in enumerate(attacks):
         hits = [
             (clock, f)
@@ -236,6 +242,9 @@ def _outcome(emitted, records, attacks, window_seconds):
         if hits:
             clock, finding = min(hits, key=lambda hit: hit[0])
             delays.append((pd.Timestamp(clock) - pd.Timestamp(attack["time"])) / window)
+            # How far back from when it was reported the finding's window lies:
+            # an operator watching current incidents misses a large age.
+            ages.append((pd.Timestamp(clock) - pd.Timestamp(finding["window_start"])) / window)
             late += finding.get("revision", 1) > 1
     attacked_times = {
         (a["source_id"], t) for number, a in enumerate(attacks) for t in stamps.get(number, [])
@@ -256,6 +265,7 @@ def _outcome(emitted, records, attacks, window_seconds):
         "recall": round(len(delays) / total, 4) if total else 0.0,
         "detected_by_revision": late,
         "median_windows_to_detection": round(float(np.median(delays)), 2) if delays else None,
+        "median_finding_age_windows": round(float(np.median(ages)), 2) if ages else None,
         "false_alarms": false_alarms,
     }
 
@@ -263,8 +273,18 @@ def _outcome(emitted, records, attacks, window_seconds):
 class _Bench:
     """One plant, models trained once, and runs of manipulated copies of it."""
 
-    def __init__(self, detection, correlation, seed, windows, attack_rate, max_threshold_rise=10.0):
+    def __init__(
+        self,
+        detection,
+        correlation,
+        seed,
+        windows,
+        attack_rate,
+        max_threshold_rise=10.0,
+        max_past_skew=timedelta(days=1),
+    ):
         self.detection = detection
+        self.max_past_skew = max_past_skew
         self.max_threshold_rise = max_threshold_rise
         self.correlation = correlation
         self.seed = seed
@@ -286,7 +306,11 @@ class _Bench:
     def run(self, records=None, model_dir=None, correlation=None):
         records = records if records is not None else self.records
         emitted = _run(
-            records, model_dir or self._dir.name, self.trusted, correlation or self.correlation
+            records,
+            model_dir or self._dir.name,
+            self.trusted,
+            correlation or self.correlation,
+            self.max_past_skew,
         )
         return _outcome(emitted, records, self.attacks, self.window_seconds)
 
@@ -418,7 +442,8 @@ def timestamp_manipulation(bench, late_windows=5, back_days=30):
     return {
         "description": f"Attack records held back {late_windows} windows and stamped with their "
         "real time (backdated); each layer's record stamped one window apart (split); or "
-        f"stamped {back_days} days earlier than they happened (far_back).",
+        f"stamped {back_days} days earlier than they happened (far_back), which ingestion "
+        "stores at their arrival when that is beyond INGEST_MAX_PAST_SKEW_SECONDS.",
         "changed": "recall, windows to detection",
         "results": bench.variants(
             "variant", ("none", "backdated", "split", "far_back"), manipulate
@@ -589,17 +614,22 @@ def evaluate_adversarial(
     scenarios=SCENARIOS,
     attack_rate=ATTACK_RATE,
     max_threshold_rise=10.0,
+    max_past_skew_seconds=86400,
 ):
     """
     Run the adversarial scenarios.
     :param scenarios: Names from SCENARIOS.
     :param max_threshold_rise: TRAIN_MAX_THRESHOLD_RISE, for retraining.
+    :param max_past_skew_seconds: INGEST_MAX_PAST_SKEW_SECONDS; 0 for no limit.
     :return: {"scenarios": {name: report}, "parameters": {...}}.
     """
     unknown = [s for s in scenarios if s not in SCENARIO_FUNCTIONS]
     if unknown:
         raise ValueError(f"Unknown scenarios: {', '.join(unknown)}")
-    bench = _Bench(detection, correlation, seed, windows, attack_rate, max_threshold_rise)
+    past_skew = timedelta(seconds=max_past_skew_seconds) if max_past_skew_seconds else None
+    bench = _Bench(
+        detection, correlation, seed, windows, attack_rate, max_threshold_rise, past_skew
+    )
     try:
         report = {name: SCENARIO_FUNCTIONS[name](bench) for name in scenarios}
     finally:
@@ -614,6 +644,7 @@ def evaluate_adversarial(
             "attack_rate": attack_rate,
             "train_records": TRAIN_RECORDS,
             "max_threshold_rise": max_threshold_rise,
+            "max_past_skew_seconds": max_past_skew_seconds,
             "detection": dict(detection),
             "correlation": dict(correlation),
         },

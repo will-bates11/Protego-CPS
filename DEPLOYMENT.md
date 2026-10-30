@@ -201,6 +201,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `KAFKA_TOPIC_APP` | Application data topic | app_data |
 | `INGEST_BATCH_SIZE` | Maximum messages stored per batch | 500 |
 | `INGEST_FLUSH_SECONDS` | Longest wait before storing a partial batch | 1.0 |
+| `INGEST_MAX_PAST_SKEW_SECONDS` | How far before ingestion a message's event time is trusted; older ones are replaced with the ingest time (see "Ingestion and storage"). 0 trusts any past time, for replaying historical data | 86400 (one day) |
 | `MOCK_MAX_ROWS` | Records kept per layer by the in-memory store; oldest are dropped first | 100000 |
 | `KAFKA_GROUP_ID` | Consumer group; committed offsets let a restart resume where it stopped | protego-cps |
 | `KAFKA_MAX_MESSAGE_BYTES` | Largest accepted message; larger messages are rejected | 65536 |
@@ -333,6 +334,8 @@ Metrics (all prefixed `protego_`):
 |--------|--------|-----|
 | `messages_consumed_total`, `records_stored_total` | layer | Ingestion throughput |
 | `records_duplicate_total` | layer | Redelivered messages already stored |
+| `event_times_replaced_total` | layer, reason | Records stored at the ingest time because their event time was more than `INGEST_MAX_PAST_SKEW_SECONDS` before it (`past`) or five minutes after it (`future`): check the producers' clocks |
+| `records_late_total` | layer | Records kept with an event time more than one correlation window before ingestion |
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
 | `consumer_up` | layer | Consumer state |
@@ -458,7 +461,9 @@ Each layer's consumer reads messages in batches of up to `INGEST_BATCH_SIZE`, st
 
 Each record's measurements are stored as a JSON object in the `measurements` column (migration 0003 copied existing rows into it; the older fixed columns are no longer written). Reading a configured field that a record lacks, or that is not a number, gives a missing value, which models impute.
 
-Records keep the Kafka message timestamp as their event time. Timestamps are set by producers, so one more than five minutes in the future is replaced with the ingest time.
+Records keep the Kafka message timestamp as their event time. Timestamps are set by producers, a wrong clock or an attacker can set any value, so a timestamp more than five minutes after ingestion, or more than `INGEST_MAX_PAST_SKEW_SECONDS` (default one day) before it, is replaced with the ingest time. The record is kept and detected, at the time it arrived: a record stamped a month back would otherwise be correlated in a window a month ago, joining whatever incident was open then instead of raising a current one, and could be pruned by `RETENTION_DAYS` at once. The stored Kafka timestamp keeps the producer's value. `protego_event_times_replaced_total{layer, reason}` counts the replaced times (`past` or `future`), and each batch with any logs one warning with the counts. `protego_records_late_total{layer}` counts the records kept with an event time more than one correlation window before ingestion, which arrive after their window would normally have closed and are correlated as revisions: a share that keeps rising points to a producer holding records back or with a clock running behind. Records held back for less than the limit keep their event time, so an outage of a gateway that buffers its data does not move it, as long as it reconnects within the limit.
+
+To replay historical data through Kafka, for example to backfill a new deployment, run the ingestion that reads it with `INGEST_MAX_PAST_SKEW_SECONDS=0`, and set it back once the replay is done. Detection then sees the records as late, older ones, as described for catching up in "Running detection".
 
 With `DB_MOCK=true` records live in memory in the current process only and are lost on exit.
 
@@ -847,7 +852,7 @@ Every scenario runs the detection service itself, on an in-memory store, over a 
 | none | | 16, two windows after the attack began (median) | |
 | `poisoned_training` | the attack's records make up 0.1%, 0.5%, 1% and 5% of the training records: retraining with a clean model in service, as `protego-cps train` does; retraining with `--no-screen`; a first training | 16 each (every attack record screened out); 16 each (the threshold check refused the new models); 16, 0, 0, 0 | #80 (done) |
 | `replay` | the attacked source reports exact copies of its earlier normal records in the sensor layer; in the sensor and network layers | 16; 0 | #82 |
-| `timestamp_manipulation` | attack records held back 5 windows and stamped with their real time; each layer's record stamped one window apart; stamped 30 days earlier | 16, four windows later; 0; 16, but in windows a month ago | #81, #85 |
+| `timestamp_manipulation` | attack records held back 5 windows and stamped with their real time; each layer's record stamped one window apart; stamped 30 days earlier | 16, four windows later; 0; 16, stored at their arrival (with `INGEST_MAX_PAST_SKEW_SECONDS=0`, in windows a month ago) | #81, #85 (done) |
 | `source_spoofing` | extra normal records written under the attacked source's id, 1, 4 and 16 times its own: against the standard attack; against a sustained moderate one (every record anomalous at 0.07 of the standard distance from normal; 13 without dilution) | 16, 16, 16; 7, 3, 3 | #83 |
 | `low_and_slow` | each layer's anomaly 0.5, 0.75, 1 and 2 windows after the previous one, tumbling windows; sliding windows; anomalies scaled to 0.25, 0.1 and 0.05 of the standard attack | 16, 8, 0, 0; 16, 16, 0, 0; 16, 10, 0 | #81 |
 | `missing_layer` | the attacked source sends nothing in the sensor, network or application layer during the attack | 16 each; the silence itself is never reported | #84 |
@@ -858,6 +863,7 @@ What is defended:
 - Redelivered and duplicated messages, and records that arrive out of order or late: late records are correlated into the stored finding as revisions (see "Finding identity and revisions"), so holding an attack's records back delays its detection without hiding it.
 - Strong anomalies cannot be diluted: one is significant in its window however many records the window holds.
 - One layer is enough to lose: two layers carry a correlated finding.
+- Event times far from the ingest time: since #85 they are replaced with it, so a backdated attack is reported now, in a current window (see "Ingestion and storage").
 
 What is not:
 
@@ -865,7 +871,8 @@ What is not:
 - An attack whose layers fall in different windows, by spreading it over time or by stamping each layer into a different window, is never correlated (#81); sliding windows help up to about three quarters of a window.
 - Replayed readings look normal (#82); exact repeats are easy to recognise on this plant, but real readings repeat legitimately more often.
 - `source_id` comes from the message, so any producer allowed on a topic can dilute or impersonate any source (#83). Restrict who can write to the topics.
-- A layer that goes silent is not noticed (#84), and past timestamps are trusted however old (#85).
+- A layer that goes silent is not noticed (#84).
+- Within `INGEST_MAX_PAST_SKEW_SECONDS`, event times are trusted: records stamped up to a day back are correlated in those windows, as late records with revisions.
 
 The synthetic plant is a model, not a plant: its attacks are far stronger than most process attacks, which makes these results optimistic wherever detection holds.
 

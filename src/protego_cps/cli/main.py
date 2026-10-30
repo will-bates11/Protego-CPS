@@ -29,6 +29,7 @@ from protego_cps.config.settings import (
     DETECTION,
     DEVICE_CLASSES,
     FEATURES,
+    INGESTION,
     LEGACY_HMAC_KEY,
     LOGGING,
     MODEL_DIR,
@@ -795,6 +796,7 @@ def cmd_evaluate(args):
             windows=args.windows or 240,
             scenarios=tuple(dict.fromkeys(args.scenario or ADVERSARIAL_SCENARIOS)),
             max_threshold_rise=SERVICE["train_max_threshold_rise"],
+            max_past_skew_seconds=INGESTION["max_past_skew_seconds"],
         )
     elif args.device_classes:
         report = evaluate_device_classes(DETECTION, CORRELATION, seed=args.seed, windows=windows)

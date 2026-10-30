@@ -129,6 +129,16 @@ RECORDS_DUPLICATE = counter(
     "Redelivered Kafka messages whose records were already stored.",
     ["layer"],
 )
+EVENT_TIMES_REPLACED = counter(
+    "protego_event_times_replaced_total",
+    "Records stored at the ingest time because their event time was out of bounds.",
+    ["layer", "reason"],
+)
+RECORDS_LATE = counter(
+    "protego_records_late_total",
+    "Records kept with an event time more than one correlation window before ingestion.",
+    ["layer"],
+)
 LAST_BATCH_STORED = gauge(
     "protego_last_batch_stored_timestamp_seconds",
     "Unix time of the last stored batch.",
