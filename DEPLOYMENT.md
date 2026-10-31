@@ -247,6 +247,18 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `ALERT_MIN_SEVERITY` | Lowest severity published: low, medium or high | medium |
 | `ALERT_MAX_AGE_HOURS` | Alerts still undelivered this long after their finding (or revision) was stored are dropped instead of sent late; 0 keeps trying forever | 24 |
 | `ALERT_INCIDENT_GAP_WINDOWS` | Quiet correlation windows allowed between findings of one incident, which is alerted on once (see "Incidents"); 0 to 1000, or `off` to alert on every finding | 1 |
+| `ALERT_SYSLOG_URL` | Syslog receiver for alerts (see "Syslog and CEF"): `tls://host:port` (default port 6514) or, for labs only, `udp://host:port` (514). Plain TCP is not offered. Empty disables it | none |
+| `ALERT_SYSLOG_FORMAT` | `cef`, or `json` to send the alert JSON as the message | cef |
+| `ALERT_SYSLOG_HOSTNAME` | HOSTNAME in each message and CEF `dvchost` | the host name |
+| `ALERT_SYSLOG_FACILITY` | `user`, `daemon`, `auth`, `authpriv` or `local0` to `local7` | local4 |
+| `ALERT_SYSLOG_CAFILE` | CA certificates (PEM) the receiver's certificate is verified against | the system CAs |
+| `ALERT_SYSLOG_CERTFILE`, `ALERT_SYSLOG_KEYFILE` | Client certificate and unencrypted key (PEM) for receivers that require one | none |
+| `ALERT_TAXII_URL` | `https://` URL of a TAXII 2.1 collection to post incidents to as STIX 2.1 (see "STIX 2.1"); no credentials in the URL | none |
+| `ALERT_TAXII_TOKEN` | Bearer token for the collection (or `ALERT_TAXII_TOKEN_FILE`) | none |
+| `ALERT_TAXII_USER`, `ALERT_TAXII_PASSWORD` | Basic authentication for the collection, instead of a token (or `ALERT_TAXII_PASSWORD_FILE`) | none |
+| `ALERT_TAXII_CAFILE` | CA certificates (PEM) the collection's certificate is verified against | the system CAs |
+| `ALERT_STIX_DIR` | Write each incident version as a STIX bundle file here instead, for transfer to air-gapped systems; not with `ALERT_TAXII_URL` | none |
+| `ALERT_STIX_IDENTITY` | Name of the STIX `identity` that creates the incidents | Protego CPS on the host name |
 | `MODEL_SIGNING_KEY_FILE` | Trainer only: PKCS#8 PEM Ed25519 private key that `train` and `models convert` sign models with (create it with `protego-cps keygen`). Must not be accessible to other users (POSIX). `detect` refuses to start when it is set. | none |
 | `MODEL_SIGNING_KEY_PASSPHRASE_FILE` | Trainer only: file holding the passphrase of an encrypted `MODEL_SIGNING_KEY_FILE` | none |
 | `MODEL_TRUSTED_KEYS_FILE` | Detection only: one or more PEM Ed25519 public keys that models must be signed with. Required by `detect`; re-read when it changes. | none |
@@ -361,7 +373,8 @@ Metrics (all prefixed `protego_`):
 | `incidents_total` | event | New findings that `opened` an incident or `joined` one (see "Incidents"); the ratio shows how much grouping saves |
 | `detection_cycles_total`, `last_detection_cycle_timestamp_seconds` | | Detection loop progress |
 | `detection_backlog`, `detection_lag_seconds` | layer; none | 1 while a layer is catching up; how far window closing is held behind the clock. Alert when the lag keeps growing |
-| `alerts_published_total`, `alert_errors_total` | | Alerts delivered; failed delivery attempts (retried) |
+| `alerts_published_total`, `alert_errors_total` | | Alerts delivered to Kafka; failed attempts (retried) |
+| `alerts_delivered_total`, `alert_delivery_errors_total` | exporter | Alerts delivered per destination (`kafka`, `syslog`, `stix`); failed attempts (retried) |
 | `alerts_pending`, `alert_oldest_pending_seconds` | exporter | Alerts not yet delivered and the age of the oldest: alert when it keeps rising |
 | `alerts_expired_total`, `alerts_failed_total` | exporter | Alerts dropped after `ALERT_MAX_AGE_HOURS`, or rejected as invalid by the destination |
 
@@ -407,6 +420,68 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
 `incident_id` is the finding's incident, and `alert_reason` is `opened` when the finding opened it or `escalated` when it raised the incident's severity or made it correlated; both are null with `ALERT_INCIDENT_GAP_WINDOWS=off` and for findings stored before incidents existed. `silent_layers` lists the layers the source sent nothing in during the window while records kept arriving from other sources or its other layers (see "Sources that go silent"); it is empty otherwise, and missing in findings stored before it existed. `linked_layers` lists the layers significant in the source's findings in nearby windows that count towards this one's correlation and severity, and `linked_findings` their `finding_id`s (see "Across windows"); both are empty otherwise. `device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model. `model_runs` gives, per layer, that model's training run (see "Model provenance"), or null for a model trained before runs were recorded.
 
 Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY` and those not alerted on, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; incidents are in `cps_data.incidents`.
+
+The same alerts can also go to a SIEM over syslog and to a threat-intelligence platform as STIX 2.1, below. Each destination is a further exporter over the same stored alerts, with its own delivery records (`exporter` `syslog` or `stix`): each gets the at-least-once delivery, ordering, backoff, `ALERT_MAX_AGE_HOURS` expiry and per-exporter metrics described above, and a slow or unreachable destination never holds back another, or detection. `ALERT_MIN_SEVERITY` applies to all of them, and each exports only alertable findings: those that open or escalate an incident.
+
+### Syslog and CEF
+
+With `ALERT_SYSLOG_URL` set, each alert is one RFC 5424 message: `APP-NAME` `protego-cps`, `MSGID` `finding`, `HOSTNAME` from `ALERT_SYSLOG_HOSTNAME`, facility `ALERT_SYSLOG_FACILITY`, severity 2 (critical) for high findings, 4 (warning) for medium and 5 (notice) for low, and no structured data (that would need an IANA private enterprise number). The message is a CEF event, or with `ALERT_SYSLOG_FORMAT=json` the alert JSON above.
+
+- **TLS** (`tls://`, RFC 5425): TLS 1.2 or later, the receiver's certificate verified against `ALERT_SYSLOG_CAFILE` and its name against the URL's host, with a client certificate when `ALERT_SYSLOG_CERTFILE` is set, and octet-counting framing. Certificates are verified strictly (Python 3.13 and later, including the image): a private CA's certificates need the usual key identifier extensions, as certificates issued by standard CA tools have; the same applies to the TAXII collection. Syslog over TLS has no acknowledgement, so an alert counts as delivered once the connection is still healthy after it was written: the connection is checked before the next batch is sent and at least every 5 seconds. If the receiver reset or closed it by then, the alerts written since the last check are sent again on a new connection, so a SIEM may see an alert twice; deduplicate on `externalId` and `cn1`.
+- **UDP** (`udp://`, RFC 5426): only when set explicitly, for labs. An alert counts as delivered when sent, so a lost datagram is lost, and anyone on the path can read or forge messages. The service warns at startup. Messages over 8 KB are not sent over UDP (counted as failed).
+
+CEF is the contract with SIEM content:
+
+`CEF:0|Protego|Protego CPS|<version>|<signatureId>|<name>|<severity>|<extensions>`
+
+| CEF | Value |
+|-----|-------|
+| signatureId | `protego-cps:` and the finding's layers in fixed order joined with `+`, for example `protego-cps:sensor+network`. The 7 possible values are stable, so rules can key on them |
+| name | `Correlated CPS anomaly (sensor, network)` or `CPS anomaly (sensor)` |
+| severity | low 3, medium 6, high 9 |
+| rt | when this revision was detected (a later revision's own time), ms since the epoch |
+| start, end | the window, ms since the epoch |
+| externalId | `finding_id` |
+| cat | `correlated` or `single-layer` |
+| cn1 / cn1Label | revision / `revision` |
+| cs1 / cs1Label | `source_id` / `sourceId` |
+| cs2 / cs2Label | layers, comma-separated / `layers` |
+| cs3 / cs3Label | device class, or empty / `deviceClass` |
+| cs4 / cs4Label | correlation mode / `correlationMode` |
+| cs5 / cs5Label | `incident_id` / `incidentId`: group a source's alerts as one episode on it |
+| cs6 / cs6Label | `alert_reason` / `alertReason` (`opened` or `escalated`) |
+| dvchost | the Protego host (`ALERT_SYSLOG_HOSTNAME`) |
+| msg | one line: severity, source, layers and window |
+
+`source_id` is not put in `shost` or `src`: it names a device or service, not necessarily a host or address, and SIEMs treat those fields as network identifiers. Escaping follows the CEF specification: header values escape `\` and `|` (and carry no line breaks), extension values escape `\`, `=`, and CR and LF as `\r` and `\n`; every value is cut to 1023 characters. This is applied to every field, whatever it holds.
+
+Most SIEMs parse CEF over syslog without configuration: point a TLS syslog input (for example rsyslog `imtcp` with `StreamDriver.Mode="1"`, syslog-ng `network(transport("tls"))`, or the SIEM's own collector) at port 6514 with a server certificate the detection service trusts, and set `ALERT_SYSLOG_URL` and `ALERT_SYSLOG_CAFILE`.
+
+### STIX 2.1
+
+With `ALERT_TAXII_URL` or `ALERT_STIX_DIR` set, incidents are exported as STIX 2.1 for threat-intelligence platforms such as OpenCTI and MISP. One Protego incident is one STIX `incident` object. Each alertable finding of the incident publishes it again: the same id, a later `modified`, and the findings so far, which is how STIX versions an object. A platform that keeps the latest version sees the whole episode; findings that join an incident without escalating it are not exported. A finding stored without an incident (before incidents existed, or with `ALERT_INCIDENT_GAP_WINDOWS=off`) is exported as an incident of its own, keyed by its `finding_id`.
+
+Each bundle holds the `identity` of the Protego project and the `extension-definition` of the incident's property extension, both fixed; the `identity` of this instance (`ALERT_STIX_IDENTITY`), which creates the incidents; and the `incident`, with `name`, `description` and the extension. The extension's JSON schema is [docs/stix/incident-extension-v1.json](docs/stix/incident-extension-v1.json): `incident_id`, `source_id`, `device_class` (when there is one), `severity` and `correlated` (the highest of the alerted findings), `first_window_start`, `last_window_end`, and `findings`, one entry per alerted finding with its `finding_id`, `revision`, `alert_reason`, window, layers, severity and `correlated`. There are no `grouping`, `sighting` or `indicator` objects: a sighting must refer to an indicator or malware, which Protego does not have.
+
+Ids are derived from the incident (UUIDv5 under the project's namespace), so re-deliveries, replays and restarts never create new objects. STIX says object ids SHOULD be UUIDv4; that is the one recommendation not followed, on purpose. The tests run every generated bundle through the OASIS `stix2-validator` in strict mode, with only that check disabled.
+
+- **TAXII**: the objects are posted to `<ALERT_TAXII_URL>objects/` with the TAXII 2.1 media type, with a bearer token or basic authentication, over TLS verified against `ALERT_TAXII_CAFILE`. A 2xx response is delivery. A 400, 413, 415 or 422, or a status reporting failed objects, is a rejection: the alert is counted as failed and not sent again. Anything else (an outage, a timeout, 401, 403, 5xx) is retried. Redirects are not followed, so credentials never go to another address. The standard `HTTPS_PROXY` and `NO_PROXY` variables apply.
+- **Directory**: each incident version is written to `ALERT_STIX_DIR` as `<incident id>--<modified>.json`, readable by the service's user only (the directory is created with mode 0700), written to a temporary file, fsynced and renamed, so a reader never sees half a file. Writing the same version again gives the same file. Move the files to the other network and import them there as STIX 2.1 bundles.
+
+On the platform, create a TAXII 2.1 collection that accepts writes, with a dedicated account allowed to write to that collection only, and set `ALERT_TAXII_URL` to the collection's URL (`https://<server>/<api root>/collections/<id>/`) and `ALERT_TAXII_TOKEN_FILE` (or `ALERT_TAXII_USER` and `ALERT_TAXII_PASSWORD_FILE`) to that account's credentials. Platforms that only read from TAXII servers, rather than accept posts, need the directory output and their file import instead. The exporter was tested against a minimal TAXII 2.1 endpoint, not against a particular platform.
+
+With compose, the URLs and formats are passed through from the environment; certificates, the token and the STIX directory are files, mounted into the detection service (uid 10001 must be able to read them, and write the directory), for example in a `docker-compose.override.yml`:
+
+```yaml
+services:
+  protego-cps:
+    environment:
+      ALERT_SYSLOG_CAFILE: /run/secrets/siem-ca.pem
+      ALERT_TAXII_TOKEN_FILE: /run/secrets/taxii-token
+    volumes:
+      - ./siem-ca.pem:/run/secrets/siem-ca.pem:ro
+      - ./taxii-token:/run/secrets/taxii-token:ro
+```
 
 ## Schema migrations
 
@@ -1108,7 +1183,7 @@ Limits: without an export, reproduction needs the training records still stored,
 
 1. **Logs**: forward container stderr to your log platform. Correlated findings are logged at WARNING.
 2. **Metrics**: scrape `/metrics` (see "Monitoring").
-3. **Alerting**: consume the alert topic (`ALERT_TOPIC`), and alert on the metrics for service failures, stalled ingestion, rejected messages and rejected models.
+3. **Alerting**: consume the alert topic (`ALERT_TOPIC`), or send alerts to a SIEM over syslog and to a threat-intelligence platform as STIX ("Syslog and CEF", "STIX 2.1"), and alert on the metrics for service failures, stalled ingestion, rejected messages and rejected models.
 
 ## Testing the Deployment
 

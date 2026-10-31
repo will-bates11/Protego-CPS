@@ -490,6 +490,19 @@ class PostgresStorage:
 
         return self._run(operation)
 
+    def incident_alerts(self, incident_id: str) -> list[dict[str, Any]]:
+        """An incident's alertable findings (those that opened or escalated it), in alert order."""
+        query = sql.SQL(
+            "SELECT anomaly_details FROM {}.anomalies WHERE incident_id = %s "
+            "AND alert_revision IS NOT NULL ORDER BY alert_at, id"
+        ).format(sql.Identifier(SCHEMA))
+
+        def operation(cur):
+            cur.execute(query, [incident_id])
+            return [row[0] for row in cur.fetchall()]
+
+        return self._run(operation)
+
     # Alert outbox (see migration 0006)
 
     _PENDING = (

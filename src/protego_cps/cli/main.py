@@ -62,6 +62,8 @@ from protego_cps.detection.evaluation import (
     evaluate_windowing,
 )
 from protego_cps.detection.service import DetectionService
+from protego_cps.detection.stix_export import StixDirectory, StixExporter, TaxiiCollection
+from protego_cps.detection.syslog_export import SyslogExporter
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import custom_field_layers, model_features, separate_classes
 from protego_cps.ingestion.consumer import consume_layer
@@ -577,18 +579,24 @@ def _service(storage, trusted_keys, model_dir=None):
     )
 
 
-async def detect_forever(storage, ingest=True, service=None, publisher=None, trusted_keys=None):
+async def detect_forever(
+    storage, ingest=True, service=None, publisher=None, trusted_keys=None, exporters=()
+):
     """
     Run ingestion (optional) and periodic detection until cancelled or a task fails.
     :param service: The DetectionService; one with trusted_keys is created when None.
     :param publisher: Optional started AlertPublisher; it delivers stored findings
         in its own task, woken after each detection cycle.
+    :param exporters: Further started exporters (see protego_cps.detection.alerts),
+        each in its own task, likewise.
     """
     service = service or _service(storage, trusted_keys)
     interval = SERVICE["detect_interval_seconds"]
     retention_days = SERVICE["retention_days"]
     last_prune = None
-    alerts_due = asyncio.Event()
+    delivering = [e for e in (publisher, *exporters) if e is not None]
+    # One event each, so one exporter waking does not consume another's signal.
+    due = [asyncio.Event() for _ in delivering]
 
     async def detection_loop():
         nonlocal last_prune
@@ -597,7 +605,8 @@ async def detect_forever(storage, ingest=True, service=None, publisher=None, tru
             metrics.DETECTION_CYCLES.inc()
             metrics.LAST_CYCLE.set(time.time())
             if findings:
-                alerts_due.set()
+                for event in due:
+                    event.set()
             if retention_days and (last_prune is None or time.monotonic() - last_prune >= 3600):
                 await asyncio.to_thread(prune, storage, retention_days)
                 last_prune = time.monotonic()
@@ -609,8 +618,8 @@ async def detect_forever(storage, ingest=True, service=None, publisher=None, tru
             for layer in LAYERS:
                 group.create_task(consume_layer(layer, storage=storage))
         group.create_task(detection_loop())
-        if publisher is not None:
-            group.create_task(publisher.run(storage, alerts_due))
+        for exporter, event in zip(delivering, due, strict=True):
+            group.create_task(exporter.run(storage, event))
 
 
 async def _serve(name, status, run):
@@ -657,6 +666,30 @@ async def _serve(name, status, run):
     return EXIT_OK
 
 
+def alert_exporters(alerts=None):
+    """The exporters ALERT_TOPIC, ALERT_SYSLOG_URL and ALERT_TAXII_URL or ALERT_STIX_DIR set."""
+    alerts = ALERTS if alerts is None else alerts
+    common = {"max_age_hours": alerts["max_age_hours"]}
+    exporters: list[Any] = []
+    if alerts["topic"]:
+        exporters.append(AlertPublisher(alerts["topic"], alerts["min_severity"], **common))
+    syslog = alerts.get("syslog")
+    if syslog:
+        exporters.append(SyslogExporter(min_severity=alerts["min_severity"], **syslog, **common))
+    stix = alerts.get("stix")
+    if stix:
+        if stix.get("directory"):
+            target: Any = StixDirectory(stix["directory"])
+        else:
+            target = TaxiiCollection(
+                stix["url"], stix["token"], stix["user"], stix["password"], stix["cafile"]
+            )
+        exporters.append(
+            StixExporter(target, alerts["min_severity"], identity=stix["identity"], **common)
+        )
+    return exporters
+
+
 async def _run_detect(ingest, trusted_keys):
     logger.info(
         "Starting detection service (ingest=%s); trusted model keys: %s",
@@ -666,19 +699,17 @@ async def _run_detect(ingest, trusted_keys):
     status = ServiceStatus(SERVICE["detect_interval_seconds"], ingest)
 
     async def run(storage):
-        publisher = None
+        started = []
         try:
-            if ALERTS["topic"]:
-                publisher = AlertPublisher(
-                    ALERTS["topic"], ALERTS["min_severity"], max_age_hours=ALERTS["max_age_hours"]
-                )
-                await publisher.start()
+            for exporter in alert_exporters():
+                await exporter.start()
+                started.append(exporter)
             await detect_forever(
-                storage, ingest=ingest, publisher=publisher, trusted_keys=trusted_keys
+                storage, ingest=ingest, trusted_keys=trusted_keys, exporters=started
             )
         finally:
-            if publisher is not None:
-                await publisher.stop()
+            for exporter in reversed(started):
+                await exporter.stop()
 
     return await _serve("Detection service", status, run)
 

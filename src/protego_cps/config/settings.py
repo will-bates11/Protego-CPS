@@ -390,6 +390,96 @@ def _alerts(env):
         # Pending alerts older than this are dropped instead of sent late; 0 never drops.
         "max_age_hours": _float(env, "ALERT_MAX_AGE_HOURS", 24.0, 0.0, 24.0 * 366),
         "incident_gap_windows": _incident_gap(env),
+        "syslog": _syslog(env),
+        "stix": _stix(env),
+    }
+
+
+def _readable(env, name):
+    """A file path setting that must name a readable file, or None when unset."""
+    path = _get(env, name) or None
+    if path is not None and not os.access(path, os.R_OK):
+        raise ConfigError(f"{name} cannot be read: {path}")
+    return path
+
+
+def _syslog(env):
+    """The syslog exporter (see protego_cps.detection.syslog_export); None when off."""
+    from protego_cps.detection.syslog_export import FACILITIES, FORMATS, HOSTNAME, parse_url
+
+    url = _get(env, "ALERT_SYSLOG_URL", "")
+    if not url:
+        return None
+    try:
+        target = parse_url(url)
+    except ValueError as e:
+        raise ConfigError(f"ALERT_SYSLOG_URL {e}") from None
+    hostname = _get(env, "ALERT_SYSLOG_HOSTNAME") or None
+    if hostname is not None and not HOSTNAME.fullmatch(hostname):
+        raise ConfigError(
+            "ALERT_SYSLOG_HOSTNAME must be 1 to 255 printable ASCII characters without spaces"
+        )
+    facility = _get(env, "ALERT_SYSLOG_FACILITY", "local4").lower()
+    if facility not in FACILITIES:
+        raise ConfigError(f"ALERT_SYSLOG_FACILITY must be one of {', '.join(FACILITIES)}")
+    message_format = _get(env, "ALERT_SYSLOG_FORMAT", "cef").lower()
+    if message_format not in FORMATS:
+        raise ConfigError(f"ALERT_SYSLOG_FORMAT must be one of {', '.join(FORMATS)}")
+    tls = {
+        "cafile": _readable(env, "ALERT_SYSLOG_CAFILE"),
+        "certfile": _readable(env, "ALERT_SYSLOG_CERTFILE"),
+        "keyfile": _readable(env, "ALERT_SYSLOG_KEYFILE"),
+    }
+    if target.transport == "udp" and any(tls.values()):
+        raise ConfigError("ALERT_SYSLOG_CAFILE, _CERTFILE and _KEYFILE need a tls:// URL")
+    if tls["keyfile"] and not tls["certfile"]:
+        raise ConfigError("ALERT_SYSLOG_KEYFILE needs ALERT_SYSLOG_CERTFILE")
+    return {
+        "url": url,
+        "hostname": hostname,
+        "facility": facility,
+        "message_format": message_format,
+        **tls,
+    }
+
+
+def _stix(env):
+    """The STIX exporter (see protego_cps.detection.stix_export); None when off."""
+    url = _get(env, "ALERT_TAXII_URL", "")
+    directory = _get(env, "ALERT_STIX_DIR", "")
+    if not url and not directory:
+        for name in ("ALERT_TAXII_TOKEN", "ALERT_TAXII_USER", "ALERT_TAXII_PASSWORD"):
+            if env.get(name) or env.get(f"{name}_FILE"):
+                raise ConfigError(f"{name} needs ALERT_TAXII_URL")
+        return None
+    if url and directory:
+        raise ConfigError("Set only one of ALERT_TAXII_URL and ALERT_STIX_DIR")
+    identity = _get(env, "ALERT_STIX_IDENTITY") or None
+    if identity is not None and not 1 <= len(identity) <= 256:
+        raise ConfigError("ALERT_STIX_IDENTITY must be 1 to 256 characters")
+    if directory:
+        return {"directory": directory, "identity": identity}
+    if not url.startswith("https://"):
+        raise ConfigError("ALERT_TAXII_URL must be an https:// URL of a TAXII 2.1 collection")
+    if "@" in url.split("/", 3)[2]:
+        raise ConfigError(
+            "ALERT_TAXII_URL must not hold credentials; use ALERT_TAXII_TOKEN or _USER and "
+            "_PASSWORD"
+        )
+    token = _secret(env, "ALERT_TAXII_TOKEN") or None
+    user = _get(env, "ALERT_TAXII_USER") or None
+    password = _secret(env, "ALERT_TAXII_PASSWORD") or None
+    if token and (user or password):
+        raise ConfigError("Use either ALERT_TAXII_TOKEN or ALERT_TAXII_USER and _PASSWORD")
+    if bool(user) != bool(password):
+        raise ConfigError("ALERT_TAXII_USER and ALERT_TAXII_PASSWORD go together")
+    return {
+        "url": url,
+        "token": token,
+        "user": user,
+        "password": password,
+        "cafile": _readable(env, "ALERT_TAXII_CAFILE"),
+        "identity": identity,
     }
 
 
