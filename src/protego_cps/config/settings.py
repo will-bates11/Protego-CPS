@@ -49,6 +49,8 @@ class Settings:
     alerts: dict = field(default_factory=dict)
     # Device class name -> source_id patterns; empty when DEVICE_CLASSES_FILE is unset.
     device_classes: dict = field(default_factory=dict)
+    # Layer -> topic -> allowed source_id patterns; empty when SOURCE_TOPICS_FILE is unset.
+    source_topics: dict = field(default_factory=dict)
     # Layer -> LayerFeatures; the built-in definitions when FEATURES_FILE is unset.
     features: dict = field(default_factory=dict)
     # Paths of the model key files (see model_keys()).
@@ -409,6 +411,18 @@ def _device_classes(env):
         raise ConfigError(f"DEVICE_CLASSES_FILE is invalid: {e}") from None
 
 
+def _source_topics(env):
+    path = _get(env, "SOURCE_TOPICS_FILE", "")
+    if not path:
+        return {}
+    from protego_cps.source_topics import load_source_topics
+
+    try:
+        return load_source_topics(path)
+    except ValueError as e:
+        raise ConfigError(f"SOURCE_TOPICS_FILE is invalid: {e}") from None
+
+
 def _features(env):
     from protego_cps.feature_config import DEFAULTS, load_features
 
@@ -478,6 +492,7 @@ def load_settings(env=None):
         status=_status(env),
         alerts=_alerts(env),
         device_classes=_device_classes(env),
+        source_topics=_source_topics(env),
         features=_features(env),
         model_keys=_model_keys(env),
         build=_build(env),
@@ -503,5 +518,6 @@ SERVICE = SETTINGS.service
 STATUS = SETTINGS.status
 ALERTS = SETTINGS.alerts
 DEVICE_CLASSES = SETTINGS.device_classes
+SOURCE_TOPICS = SETTINGS.source_topics
 FEATURES = SETTINGS.features
 BUILD = SETTINGS.build

@@ -111,6 +111,10 @@ def test_diluting_the_attacked_source_does_not_hide_strong_anomalies(bench):
     assert standard[16]["recall"] == standard[0]["recall"]
     sustained = _by(report["sustained"], "dilution_factor")
     assert sustained[16]["recall"] <= sustained[0]["recall"]
+    # Bound to topics (#83), the spoofer's records are rejected: as undiluted.
+    bound = _by(report["sustained_bound"], "dilution_factor")
+    assert bound[16]["recall"] == sustained[0]["recall"]
+    assert _by(report["standard_bound"], "dilution_factor")[16]["recall"] == standard[0]["recall"]
 
 
 def test_spreading_the_attack_is_linked_but_weakening_it_hides_it(bench):

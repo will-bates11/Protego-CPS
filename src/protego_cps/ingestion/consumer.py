@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from protego_cps import metrics
-from protego_cps.config.settings import CORRELATION, FEATURES, INGESTION, KAFKA
+from protego_cps.config.settings import CORRELATION, FEATURES, INGESTION, KAFKA, SOURCE_TOPICS
 from protego_cps.layers import (
     DEFAULT_SOURCE_ID,
     FIELDS,
@@ -30,6 +30,7 @@ from protego_cps.layers import (
     SOURCE_ID_PATTERN,
     check_layer,
 )
+from protego_cps.source_topics import SourceBinding
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,9 @@ LAYER_FIELDS = FIELDS
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 
 _SOURCE_ID = re.compile(SOURCE_ID_PATTERN)
+
+# Which topics may carry which sources (SOURCE_TOPICS_FILE).
+BINDING = SourceBinding(SOURCE_TOPICS)
 
 
 class MessageRejected(ValueError):
@@ -175,6 +179,9 @@ def handle_message(
     """
     try:
         values = parse_message(layer, message.value, max_bytes)
+        topic = getattr(message, "topic", None)
+        if not BINDING.allows(layer, topic, str(values["source_id"])):
+            raise MessageRejected("source_not_allowed")
     except MessageRejected as e:
         reason = str(e)
         metrics.MESSAGES_REJECTED.inc(layer=layer, reason=reason)
@@ -210,9 +217,10 @@ def handle_message(
 
 async def consume_layer(layer, consumer_factory=None, storage=None):
     """
-    Consume one layer's topic until cancelled, storing valid records.
+    Consume one layer's topic, or its bound topics (SOURCE_TOPICS_FILE), until
+    cancelled, storing valid records.
     :param layer: "sensor", "network" or "application".
-    :param consumer_factory: Callable(topic) returning a consumer; defaults to
+    :param consumer_factory: Callable(topic or list of topics) returning a consumer; defaults to
         protego_cps.kafka_client.create_consumer.
     :param storage: Storage backend; defaults to protego_cps.storage.get_storage().
     """
@@ -230,7 +238,15 @@ async def consume_layer(layer, consumer_factory=None, storage=None):
     timeout_ms = int(INGESTION["flush_seconds"] * 1000)
     past_skew = max_past_skew()
 
-    consumer = consumer_factory(KAFKA["topics"][layer])
+    topics = BINDING.topics(layer, KAFKA["topics"][layer])
+    if not BINDING.bound(layer):
+        logger.info(
+            "%s: any producer allowed to write %s may send records for any source_id; "
+            "bind sources to topics with SOURCE_TOPICS_FILE",
+            layer,
+            topics[0],
+        )
+    consumer = consumer_factory(topics[0] if len(topics) == 1 else topics)
     try:
         await consumer.start()
         metrics.CONSUMER_UP.set(1, layer=layer)
