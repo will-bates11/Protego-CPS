@@ -25,6 +25,7 @@ from protego_cps.config.errors import ConfigError
 from protego_cps.config.settings import (
     ALERTS,
     BUILD,
+    CLASS_FEATURES,
     CORRELATION,
     DATABASE,
     DETECTION,
@@ -62,7 +63,7 @@ from protego_cps.detection.evaluation import (
 )
 from protego_cps.detection.service import DetectionService
 from protego_cps.device_classes import DeviceClassifier
-from protego_cps.feature_config import custom_field_layers
+from protego_cps.feature_config import custom_field_layers, model_features, separate_classes
 from protego_cps.ingestion.consumer import consume_layer
 from protego_cps.layers import LAYERS
 from protego_cps.logging_setup import configure_logging
@@ -182,12 +183,17 @@ def train_models(
     """
     Train every layer on the records stored in the last TRAIN_WINDOW_HOURS.
 
-    Each layer always gets a shared model trained on all its records that
-    carry every configured field. When
-    DEVICE_CLASSES_FILE defines device classes, each (layer, class) with at
-    least TRAIN_MIN_RECORDS records also gets its own model; other classes,
-    and classes no longer defined, have any earlier model removed so their
-    sources fall back to the shared model.
+    Each layer gets a shared model trained on all its records that carry every
+    configured field. When DEVICE_CLASSES_FILE defines device classes, each
+    (layer, class) with at least TRAIN_MIN_RECORDS records also gets its own
+    model; other classes, and classes no longer defined, have any earlier
+    model removed so their sources fall back to the shared model.
+
+    A class with its own fields in a layer (other than the layer's) is left
+    out of the layer's shared model, and its sources have no fallback, so its
+    model in service stays when it has too few records. In a layer with such
+    classes, the shared model is trained only when the other sources have
+    enough records; otherwise any model in service stays.
 
     Where a model is already in service, it screens the new training records
     first: those it rates as strong anomalies are left out and recorded in the
@@ -204,7 +210,8 @@ def train_models(
     :param accept_threshold_change: Save models even if their threshold rose.
     :param export_dir: Also write each model's training records there (see
         protego_cps.provenance.write_training_data); None writes none.
-    :return: Mapping of layer to the saved shared bundle.
+    :return: Mapping of layer to the saved shared bundle (none for a layer whose
+        shared model was not trained).
     :raises TrainingDataError: If a layer has fewer than TRAIN_MIN_RECORDS records,
         before or after screening.
     :raises ThresholdRiseError: If a model's threshold rose too far.
@@ -216,25 +223,8 @@ def train_models(
     query = provenance.TrainingQuery(since, now, SERVICE["train_max_records"])
     run = provenance.new_run(now)
     selections = {
-        layer: provenance.fetch_training_records(
-            storage, layer, list(FEATURES[layer].fields), query
-        )
-        for layer in LAYERS
+        layer: provenance.fetch_training_records(storage, layer, query) for layer in LAYERS
     }
-    for layer, selected in selections.items():
-        if selected.skipped:
-            logger.warning(
-                "%s: %d records lack configured fields and are not used for training",
-                layer,
-                selected.skipped,
-            )
-    frames = {layer: selected.complete for layer, selected in selections.items()}
-    short = [f"{layer} has {len(frame)}" for layer, frame in frames.items() if len(frame) < minimum]
-    if short:
-        raise TrainingDataError(
-            f"Not enough records since {since.isoformat()} to train "
-            f"(need {minimum}): {'; '.join(short)}"
-        )
     for layer, selected in selections.items():
         if selected.fetched >= query.limit:
             logger.warning(
@@ -242,26 +232,82 @@ def train_models(
                 layer,
                 selected.fetched,
             )
-
     classifier = DeviceClassifier(DEVICE_CLASSES)
-    class_frames = {}
-    if classifier:
-        for layer, frame in frames.items():
-            for device_class in classifier.classes:
-                subset = provenance.class_records(frame, classifier, device_class)
-                if len(subset) >= minimum:
-                    class_frames[(layer, device_class)] = subset
-                else:
-                    logger.warning(
-                        "%s: device class %s has %d records (need %d); its sources use "
-                        "the shared model",
-                        layer,
-                        device_class,
-                        len(subset),
-                        minimum,
-                    )
 
-    def origin(layer, used, device_class=None, screened=None):
+    # (layer, device class or None) -> (records, how many lacked a field), per model.
+    selected_records: dict[tuple[str, str | None], tuple[Any, int]] = {}
+    short = []
+    for layer, selected in selections.items():
+        separate = separate_classes(FEATURES, CLASS_FEATURES, layer)
+        shared = provenance.model_records(
+            selected.records, list(FEATURES[layer].fields), classifier, None, separate
+        )
+        if len(shared[0]) >= minimum:
+            selected_records[(layer, None)] = shared
+        elif not separate:
+            short.append(f"{layer} has {len(shared[0])}")
+        for device_class in classifier.classes:
+            fields = list(model_features(FEATURES, CLASS_FEATURES, layer, device_class).fields)
+            subset = provenance.model_records(selected.records, fields, classifier, device_class)
+            if len(subset[0]) >= minimum:
+                selected_records[(layer, device_class)] = subset
+            elif device_class in separate:
+                in_service = os.path.exists(
+                    manifest_path(model_path(model_dir, layer, device_class))
+                )
+                logger.warning(
+                    "%s: device class %s has %d records (need %d); its sources carry their "
+                    "own fields, so %s",
+                    layer,
+                    device_class,
+                    len(subset[0]),
+                    minimum,
+                    "its model in service stays"
+                    if in_service
+                    else "they are not scored without a model of their own",
+                )
+            else:
+                logger.warning(
+                    "%s: device class %s has %d records (need %d); its sources use "
+                    "the shared model",
+                    layer,
+                    device_class,
+                    len(subset[0]),
+                    minimum,
+                )
+        if separate and (layer, None) not in selected_records:
+            if not any(key[0] == layer for key in selected_records):
+                short.append(f"{layer} has no model with enough records")
+            else:
+                logger.warning(
+                    "%s: %d records of sources outside %s (need %d), so no shared model is "
+                    "trained; %s",
+                    layer,
+                    len(shared[0]),
+                    ", ".join(separate),
+                    minimum,
+                    "the one in service stays"
+                    if os.path.exists(manifest_path(model_path(model_dir, layer)))
+                    else "their records are not scored",
+                )
+    if short:
+        raise TrainingDataError(
+            f"Not enough records since {since.isoformat()} to train "
+            f"(need {minimum}): {'; '.join(short)}"
+        )
+    for (layer, model_class), (_, skipped) in selected_records.items():
+        if skipped:
+            logger.warning(
+                "%s: %d records lack configured fields and are not used for training%s",
+                layer,
+                skipped,
+                "" if model_class is None else f" (device class {model_class})",
+            )
+
+    def features_of(layer, device_class):
+        return model_features(FEATURES, CLASS_FEATURES, layer, device_class)
+
+    def origin(layer, used, skipped, device_class=None, screened=None):
         return provenance.build(
             run=run,
             commit=BUILD["commit"],
@@ -269,27 +315,28 @@ def train_models(
             query=query,
             selected=selections[layer],
             used=used,
-            fields=list(FEATURES[layer].fields),
+            skipped=skipped,
+            fields=list(features_of(layer, device_class).fields),
             device_classes=DEVICE_CLASSES,
             device_class=device_class,
             seed=DETECTION["random_state"],
             screened=screened,
+            separate=()
+            if device_class is not None
+            else separate_classes(FEATURES, CLASS_FEATURES, layer),
         )
 
     trusted = TrustedKeys.of(signer.public_key())
-    jobs: list[tuple[str, str | None, Any]] = [
-        (layer, None, frame) for layer, frame in frames.items()
-    ]
-    jobs += [(layer, cls, subset) for (layer, cls), subset in class_frames.items()]
     fitted: list[tuple[str, dict[str, Any], str, str | None, Any]] = []
     refused: list[str] = []
-    for layer, model_class, frame in jobs:
+    for (layer, model_class), (frame, skipped) in selected_records.items():
+        features = features_of(layer, model_class)
         path = model_path(model_dir, layer, model_class)
         label = layer if model_class is None else f"{layer} model for device class {model_class}"
         previous = screening.model_in_service(path, trusted)
         screened = None
         if screen:
-            result = screening.screen(frame, previous, layer, FEATURES[layer], model_class)
+            result = screening.screen(frame, previous, layer, features, model_class)
             if result.skipped is None and previous is not None:
                 screened = {
                     "by": screening.identity(previous),
@@ -315,8 +362,8 @@ def train_models(
             frame,
             DETECTION,
             device_class=model_class,
-            features=FEATURES[layer],
-            provenance=origin(layer, frame, model_class, screened),
+            features=features,
+            provenance=origin(layer, frame, skipped, model_class, screened),
             repeat_lookback=SERVICE["replay_lookback_records"],
             repeat_long_hours=SERVICE["replay_long_hours"],
         )
@@ -343,7 +390,7 @@ def train_models(
         save_bundle(bundle, path, signer)
         if export_dir is not None:
             exported = provenance.export_path(export_dir, path)
-            fields = list(FEATURES[layer].fields)
+            fields = list(features_of(layer, model_class).fields)
             digest = provenance.write_training_data(exported, frame, fields)
             # The export is what the signed digest covers, or it is useless.
             if digest != bundle["provenance"]["data"]["sha256"]:
@@ -359,7 +406,9 @@ def train_models(
                 bundle["train_rows"],
             )
     for key, path in class_model_files(model_dir).items():
-        if key not in class_frames:
+        # A class with its own fields has no fallback: keep its model in service.
+        kept = key[1] in separate_classes(FEATURES, CLASS_FEATURES, key[0])
+        if key not in selected_records and not kept:
             remove_model(path)
             logger.info("Removed %s model for device class %s", *key)
     # Pickle models of earlier versions are never loaded; the new models replace them.
@@ -520,6 +569,7 @@ def _service(storage, trusted_keys, model_dir=None):
         backlog_max_seconds=SERVICE["detect_backlog_max_seconds"],
         device_classes=DEVICE_CLASSES,
         features=FEATURES,
+        class_features=CLASS_FEATURES,
         incident_gap_windows=ALERTS["incident_gap_windows"],
         training_range_warn_share=SERVICE["training_range_warn_share"],
         training_range_warn_minutes=SERVICE["training_range_warn_minutes"],

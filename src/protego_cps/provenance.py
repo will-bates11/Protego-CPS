@@ -281,43 +281,59 @@ class TrainingQuery:
 class TrainingRecords:
     """
     :ivar fetched: How many records the query returned.
-    :ivar complete: The fetched records that carry every configured field.
+    :ivar records: Every record the query returned.
     :ivar max_id: The highest id the query returned, or None when it returned none.
     """
 
     fetched: int
-    complete: pd.DataFrame
+    records: pd.DataFrame
     max_id: int | None
 
-    @property
-    def skipped(self) -> int:
-        return self.fetched - len(self.complete)
 
-
-def fetch_training_records(storage, layer: str, fields: list[str], query: TrainingQuery):
+def fetch_training_records(storage, layer: str, query: TrainingQuery) -> TrainingRecords:
     """
-    Fetch a layer's training records. Records lacking a configured field (stored
-    before the fields changed) are left out: they would only teach the model
-    imputed values. Training and the checks of its provenance select records
-    only through this function.
+    Fetch the records of a layer's training query. Training and the checks of
+    its provenance select records only through this function and model_records.
     """
     frame = storage.fetch_records(
         layer, since=query.since, until=query.until, limit=query.limit, max_id=query.max_id
     )
-    complete = frame[fields].notna().all(axis=1).to_numpy(dtype=bool)
     max_id = int(frame["id"].max()) if len(frame) else None
-    return TrainingRecords(len(frame), frame[complete], max_id)
+    return TrainingRecords(len(frame), frame, max_id)
 
 
-def class_records(
-    records: pd.DataFrame, classifier: DeviceClassifier, device_class: str
-) -> pd.DataFrame:
-    """The records of one device class."""
+def _record_classes(records: pd.DataFrame, classifier: DeviceClassifier) -> pd.Series:
     if "source_id" in records:
         sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
     else:
         sources = pd.Series(DEFAULT_SOURCE_ID, index=records.index)
-    return records[(classifier.classify_all(sources) == device_class).to_numpy()]
+    return classifier.classify_all(sources)
+
+
+def model_records(
+    records: pd.DataFrame,
+    fields: list[str],
+    classifier: DeviceClassifier | None = None,
+    device_class: str | None = None,
+    separate: tuple[str, ...] | list[str] = (),
+) -> tuple[pd.DataFrame, int]:
+    """
+    The records one model trains on: those of its sources (the class's, or for
+    the shared model every source outside the `separate` classes, which carry
+    other fields) that carry every one of its fields. Records lacking one
+    (stored before the fields changed) are left out: they would only teach the
+    model imputed values.
+    :return: (the records, how many of its sources' records lacked a field).
+    """
+    if device_class is not None or separate:
+        classes = _record_classes(records, classifier or DeviceClassifier())
+        mine = (classes == device_class) if device_class is not None else ~classes.isin(separate)
+        records = records[mine.to_numpy(dtype=bool)]
+    missing = [f for f in fields if f not in records]
+    if missing:
+        return records.iloc[:0], len(records)
+    complete = records[fields].notna().all(axis=1).to_numpy(dtype=bool)
+    return records[complete], int((~complete).sum())
 
 
 def build(
@@ -328,14 +344,19 @@ def build(
     query: TrainingQuery,
     selected: TrainingRecords,
     used: pd.DataFrame,
+    skipped: int,
     fields: list[str],
     device_classes: dict[str, tuple[str, ...]],
     device_class: str | None,
     seed: int,
     screened: dict[str, Any] | None = None,
+    separate: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """
     The provenance of one model, for its signed metadata.
+    :param skipped: How many of its sources' records lacked one of its fields.
+    :param separate: For a shared model, the device classes whose records it
+        left out because they carry other fields (see model_records).
     :param screened: When the model in service screened the records (see
         protego_cps.detection.screening): {"by": what identifies that model,
         "excluded_ids": ids of the records left out}. `used` is what remained.
@@ -349,7 +370,7 @@ def build(
             "layer": layer,
             "query": recorded.as_dict(),
             "fetched": selected.fetched,
-            "skipped": selected.skipped,
+            "skipped": int(skipped),
             "used": int(len(used)),
             "first_id": int(used["id"].min()) if len(used) else None,
             "last_id": int(used["id"].max()) if len(used) else None,
@@ -361,6 +382,8 @@ def build(
         },
         "seed": int(seed),
     }
+    if separate:
+        provenance["config"]["separate_classes"] = list(separate)
     if screened is not None:
         provenance["data"]["screened"] = {
             "by": dict(screened["by"]),
@@ -415,6 +438,7 @@ def check_training_data(
         expected_used, expected_digest = int(data["used"]), str(data["sha256"])
         device_class = config["device_class"]
         recorded_classes = config["device_classes_sha256"]
+        separate = [str(name) for name in config.get("separate_classes", [])]
         excluded = {int(i) for i in (data.get("screened") or {}).get("excluded_ids", [])}
     except (KeyError, TypeError, ValueError) as e:
         return DataCheck("unavailable", f"the recorded provenance is malformed ({e})")
@@ -431,16 +455,25 @@ def check_training_data(
             "signed data digest",
             records,
         )
-    if device_class is not None and recorded_classes != device_classes_digest(device_classes):
+    if (device_class is not None or separate) and recorded_classes != device_classes_digest(
+        device_classes
+    ):
         return DataCheck(
             "unavailable",
             "DEVICE_CLASSES_FILE differs from the one in force at training, so the "
-            "class's records cannot be selected as they were",
+            "model's records cannot be selected as they were",
         )
-    selected = fetch_training_records(storage, layer, fields, query)
-    used = selected.complete
-    if device_class is not None:
-        used = class_records(used, DeviceClassifier(device_classes), device_class)
+    selected = fetch_training_records(storage, layer, query)
+    missing = [f for f in fields if f not in selected.records]
+    if missing:
+        return DataCheck(
+            "unavailable",
+            f"the model's fields {', '.join(missing[:5])} are no longer configured "
+            "(FEATURES_FILE or DEVICE_CLASSES_FILE), so its records cannot be read",
+        )
+    used, _ = model_records(
+        selected.records, fields, DeviceClassifier(device_classes), device_class, separate
+    )
     if excluded:
         # Left out by the model in service when this model was trained.
         used = used[~used["id"].isin(excluded)]

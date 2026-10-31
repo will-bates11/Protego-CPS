@@ -8,16 +8,18 @@ only, so everything runs on the sensor layer and correlation looks for
 significant single-layer windows (min_layers 1). Cross-layer correlation, which
 the synthetic benchmark measures, is not exercised; the report says so.
 
-Seven configurations are compared:
+Eight configurations are compared:
 
 - per_record: one model over every tag that varies in training, features of
   each reading on its own;
 - history: the same, plus each tag's rolling mean and standard deviation over
   the source's last readings;
 - per_stage: one model per process stage, each over that stage's tags, with
-  history features. Stages have different tags, and device classes share their
-  layer's fields, so stages are separate feature definitions, as separate
-  deployments would be, rather than device classes;
+  history features, each stage a separate feature definition, as separate
+  deployments would be;
+- device_classes: the same within one deployment: each stage is a device
+  class with its own fields and history (DEVICE_CLASSES_FILE), parsed and
+  matched to its source as the service does;
 - relations: one model per stage over that stage's tags, each tag replaced
   by how far it is from what the stage's other tags imply ("relations":
   "linear"), so attacks that keep values plausible but break how the tags
@@ -54,7 +56,8 @@ from protego_cps.datasets.common import attack_events
 from protego_cps.detection.correlation import correlate
 from protego_cps.detection.etapr import THETA_P, THETA_R, etapr
 from protego_cps.detection.outside_share import BUCKETS, OutsideShare
-from protego_cps.feature_config import LayerFeatures, parse_features
+from protego_cps.device_classes import DeviceClassifier, parse_device_class_file
+from protego_cps.feature_config import DEFAULTS, LayerFeatures, model_features, parse_features
 from protego_cps.processing.features import (
     add_history,
     fit_layer,
@@ -70,6 +73,7 @@ CONFIGURATIONS = (
     "per_record",
     "history",
     "per_stage",
+    "device_classes",
     "relations",
     "dynamics",
     "dynamics_unchecked",
@@ -89,14 +93,14 @@ def varying(train: pd.DataFrame, columns: list[str]) -> list[str]:
     return [c for c in columns if train[c].nunique(dropna=True) > 1]
 
 
-def _definition(
+def _spec(
     fields: list[str],
     history_records: int | None,
     relations: bool = False,
     lags: tuple[int, ...] = (),
     envelope: bool = True,
-) -> LayerFeatures:
-    """A sensor-layer feature definition, validated as a FEATURES_FILE would be."""
+) -> dict[str, Any]:
+    """A sensor-layer definition as a FEATURES_FILE would hold it."""
     spec: dict[str, Any] = {"fields": fields}
     if history_records:
         spec["history"] = [
@@ -109,7 +113,30 @@ def _definition(
         spec["history"] = [{"type": "lag", "records": lag} for lag in lags]
     if not envelope:
         spec["relation_envelope"] = False
+    return spec
+
+
+def _definition(
+    fields: list[str],
+    history_records: int | None,
+    relations: bool = False,
+    lags: tuple[int, ...] = (),
+    envelope: bool = True,
+) -> LayerFeatures:
+    """A sensor-layer feature definition, validated as a FEATURES_FILE would be."""
+    spec = _spec(fields, history_records, relations, lags, envelope)
     return parse_features(json.dumps({LAYER: spec}))[LAYER]
+
+
+def class_file(dataset: Dataset, history_records: int) -> str:
+    """A DEVICE_CLASSES_FILE making each stage a class with its own fields and history."""
+    classes = {}
+    for stage, columns in sorted(dataset.stages.items()):
+        fields = varying(dataset.train, columns)
+        if fields:
+            spec = _spec(fields, history_records)
+            classes[stage] = {"sources": [stage], "features": {LAYER: spec}}
+    return json.dumps(classes)
 
 
 def model_definitions(
@@ -121,6 +148,13 @@ def model_definitions(
         return {"plant": _definition(varying(dataset.train, tags), None)}
     if configuration == "history":
         return {"plant": _definition(varying(dataset.train, tags), history_records)}
+    if configuration == "device_classes":
+        patterns, class_features = parse_device_class_file(class_file(dataset, history_records))
+        classifier = DeviceClassifier(patterns)
+        return {
+            stage: model_features(DEFAULTS, class_features, LAYER, classifier.classify(stage))
+            for stage in patterns
+        }
     if configuration == "plant_dynamics":
         staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
         fields = varying(dataset.train, staged)

@@ -78,8 +78,8 @@ class Recorder:
         self.values = {}
         original = service._with_history
 
-        def spy(layer, records):
-            enriched = original(layer, records)
+        def spy(layer, records, group=None):
+            enriched = original(layer, records, group)
             if layer == "sensor":
                 for record_id, row in zip(
                     enriched["id"], enriched[HISTORY_COLUMNS].values, strict=True

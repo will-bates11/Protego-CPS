@@ -365,7 +365,7 @@ def test_service_continues_history_across_batches(tmp_path):
     assert enriched["temp_mean_3"].iloc[0] == pytest.approx((2 + 4 + 8) / 3)
     assert enriched["interval_seconds"].iloc[0] == 1.0
     # Only as many records per source as the history needs are kept.
-    assert len(service._tails["sensor"]) == CUSTOM.history_depth()
+    assert len(service._tails[("sensor", None)]) == CUSTOM.history_depth()
 
 
 def test_service_keeps_history_for_a_bounded_number_of_sources(tmp_path, monkeypatch):
@@ -375,7 +375,7 @@ def test_service_keeps_history_for_a_bounded_number_of_sources(tmp_path, monkeyp
     service = _service(store, tmp_path, features)
     frames = [_records([(i, float(i), 1.0)], source=f"s{i}").assign(id=i + 1) for i in range(5)]
     service._with_history("sensor", pd.concat(frames, ignore_index=True))
-    assert sorted(service._tails["sensor"]["source_id"]) == ["s2", "s3", "s4"]
+    assert sorted(service._tails[("sensor", None)]["source_id"]) == ["s2", "s3", "s4"]
 
 
 def test_service_scores_with_a_history_model_and_refuses_a_mismatch(tmp_path, caplog):

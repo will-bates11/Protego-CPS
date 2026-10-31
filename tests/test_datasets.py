@@ -14,10 +14,12 @@ from protego_cps.cli import main
 from protego_cps.datasets import DatasetError, batadal, hai, skab, swat, tep, wadi
 from protego_cps.datasets.common import attack_events, download, field_names
 from protego_cps.detection.dataset_evaluation import (
+    class_file,
     evaluate_dataset,
     event_metrics,
     model_definitions,
 )
+from protego_cps.device_classes import parse_device_class_file
 
 DETECTION = {
     "detector": "isolation_forest",
@@ -513,6 +515,11 @@ def test_constant_tags_are_left_out_and_stages_get_their_own_models(hai_fixture)
         "p2": ("p2_sit01",),
     }
     assert stages["p1"].history == (("rolling_mean", 20), ("rolling_std", 20))
+    # The same models, as device classes with their own fields in one deployment (#53).
+    assert model_definitions(dataset, "device_classes", 20) == stages
+    patterns, class_features = parse_device_class_file(class_file(dataset, 20))
+    assert patterns == {"p1": ("p1",), "p2": ("p2",)}
+    assert class_features["p2"]["sensor"] == stages["p2"]
     relations = model_definitions(dataset, "relations", 20)
     assert {s: d.fields for s, d in relations.items()} == {s: d.fields for s, d in stages.items()}
     assert relations["p1"].history == ()
@@ -533,6 +540,7 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
         "per_record",
         "history",
         "per_stage",
+        "device_classes",
         "relations",
         "dynamics",
         "dynamics_unchecked",
@@ -548,6 +556,8 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
         assert 0 < result["records"]["etapr"]["f1"] <= 1, name
     assert report["parameters"]["etapr"] == {"theta_p": 0.5, "theta_r": 0.1, "delta": 0.0}
     assert set(report["configurations"]["per_stage"]["models"]) == {"p1", "p2"}
+    classes = report["configurations"]["device_classes"]
+    assert classes == report["configurations"]["per_stage"]
     assert "cross-layer correlation is not measured" in report["notes"][0]
 
 

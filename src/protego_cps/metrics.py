@@ -170,6 +170,12 @@ MODEL_REJECTED = counter(
     ["layer", "reason"],
 )
 RECORDS_SCORED = counter("protego_records_scored_total", "Records scored.", ["layer"])
+RECORDS_UNSCORED = counter(
+    "protego_records_unscored_total",
+    "Records no loaded model can score: their device class has its own fields and no model, "
+    "or the layer has no shared model.",
+    ["layer"],
+)
 RELATION_ROUNDED = counter(
     "protego_relation_rounded_records_total",
     "Records scored by relation models whose readings were reported more coarsely than in "

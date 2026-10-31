@@ -97,11 +97,13 @@ def create_storage(
     database: dict[str, Any] | None = None, ingestion: dict[str, Any] | None = None
 ) -> Storage:
     """Create a new backend from settings (defaults to the process configuration)."""
-    from protego_cps.config.settings import DATABASE, FEATURES, INGESTION
+    from protego_cps.config.settings import CLASS_FEATURES, DATABASE, FEATURES, INGESTION
+    from protego_cps.feature_config import stored_fields
 
     database = DATABASE if database is None else database
     ingestion = INGESTION if ingestion is None else ingestion
-    fields = {layer: features.fields for layer, features in FEATURES.items()}
+    # Device classes with their own fields store and read those too.
+    fields = stored_fields(FEATURES, CLASS_FEATURES)
     if database["mock"]:
         from protego_cps.storage.mock_database import MockStorage
 
