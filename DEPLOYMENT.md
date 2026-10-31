@@ -1037,13 +1037,19 @@ Records stored after training have higher ids than `max_id`, so running the reco
 |------|----------|---------|
 | 0 | `unchanged` | Every training record is as it was |
 | 1 | `changed` | A training record was changed, or the query now selects different records |
-| 1 | `invalid` | The model failed verification (signature, key, hash, metadata) |
+| 1 | `invalid` | The model failed verification (signature, key, hash, metadata), or a `--training-data` export is not its training data (see below) |
 | 3 | `unavailable` | The check could not be made: some training records are no longer stored (`RETENTION_DAYS` prunes them), the model predates provenance, or `DEVICE_CLASSES_FILE` changed since a class model was trained |
 | 4 | | The database could not be reached or used: one line on stderr names the database, host, port and user (never the password), and no report is printed |
 
 `protego-cps train --reproduce MANIFEST`, where the trainer runs, trains the model again from the recorded records with the manifest's own detection settings and feature definition, without saving anything, and compares it with the signed model: the scores of every training record, the calibration and the training range. It exits 0 when they are identical, 1 when they differ or the data changed, 3 when the check cannot be made, as above, and 4 when the database cannot be reached. Identical results need identical library versions as well as data; the report lists the versions that differ from the ones recorded (`environment_differences`).
 
-Limits: reproduction needs the training records, so with `RETENTION_DAYS` shorter than the training window's age it reports `unavailable`; export or back up the database if models must stay reproducible for longer. Models trained before provenance was recorded have none, and neither do the models `protego-cps evaluate` fits, which are never saved.
+### Exporting the training records
+
+Both checks need the training records, so once `RETENTION_DAYS` has pruned them they report `unavailable`. To keep a model verifiable for longer, train with `protego-cps train --export-training-data DIR`: next to saving each model, it writes the records the model was trained on to `DIR/<model name>.training-data.jsonl.gz`. The file is exactly the text the signed data digest is computed over (`provenance.data.sha256`: a domain line, then one line per record with its id, timestamp, `source_id` and field values written so they restore exactly, in id order), gzip-compressed. Later, `protego-cps verify-model MODEL --training-data FILE` and `protego-cps train --reproduce MANIFEST --training-data FILE` use the file instead of the database (which they then do not open): the decompressed content's SHA-256 must equal the signed digest and its record count the signed count, so nothing in the file is trusted before it is checked. A file that differs in any byte, holds more or fewer records, or is not such an export is refused (`invalid`, exit 1); one that cannot be opened is `unavailable` (exit 3). Reading stops at the signed record count and at 1 MB per line, so a hostile file cannot exhaust memory.
+
+The export holds plant data, as the database does, and needs the same protection. It is written only when asked for, readable by its owner only (mode 0600, in a directory created with mode 0700, on POSIX), and refused inside `MODEL_DIR`, which the detection service reads. Keep it where the trainer's backups go, under the same retention and access rules as the database.
+
+Limits: without an export, reproduction needs the training records still stored, so with `RETENTION_DAYS` shorter than the training window's age it reports `unavailable`. Models trained before provenance was recorded have none, and neither do the models `protego-cps evaluate` fits, which are never saved.
 
 ## Production Best Practices
 

@@ -23,16 +23,21 @@ they never enter it, and records changed or deleted since show up as a
 different digest or count (see check_training_data).
 """
 
+import gzip
 import hashlib
 import json
 import math
+import os
 import platform
 import uuid
+import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import metadata
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from protego_cps.device_classes import DeviceClassifier
@@ -84,15 +89,15 @@ def _value(value: Any) -> str | None:
     return repr(number) if math.isfinite(number) else None
 
 
-def data_digest(records: pd.DataFrame, fields: list[str]) -> str:
+def canonical_lines(records: pd.DataFrame, fields: list[str]) -> Iterator[bytes]:
     """
-    SHA-256 over the records in id order, one canonical JSON line each:
-    [id, timestamp (ISO 8601), source_id or null, [field values as repr
-    strings or null]], after a domain line. Floats are written as their
-    repr, which restores them exactly, so one digest exists for one set of
-    records.
+    The records in id order as the data digest reads them: a domain line, then
+    one canonical JSON line per record, [id, timestamp (ISO 8601), source_id
+    or null, [field values as repr strings or null]], each ending in a newline.
+    Floats are written as their repr, which restores them exactly, so one set
+    of records gives one text, and one digest.
     """
-    digest = hashlib.sha256(f"{TRAINING_DATA_DOMAIN}\n".encode())
+    yield f"{TRAINING_DATA_DOMAIN}\n".encode()
     ordered = records.sort_values("id", kind="stable")
     sources = (
         ordered["source_id"] if "source_id" in ordered else pd.Series(None, index=ordered.index)
@@ -112,9 +117,136 @@ def data_digest(records: pd.DataFrame, fields: list[str]) -> str:
             source,
             [_value(column[i]) for column in columns],
         ]
-        digest.update(json.dumps(line, separators=(",", ":"), ensure_ascii=False).encode())
-        digest.update(b"\n")
+        yield json.dumps(line, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+
+
+def data_digest(records: pd.DataFrame, fields: list[str]) -> str:
+    """SHA-256 over the records' canonical lines (see canonical_lines)."""
+    digest = hashlib.sha256()
+    for line in canonical_lines(records, fields):
+        digest.update(line)
     return digest.hexdigest()
+
+
+# Training data exports (#78): the canonical lines of a model's training
+# records, gzip-compressed, so their SHA-256 is the signed data digest.
+EXPORT_SUFFIX = ".training-data.jsonl.gz"
+# Bounds on reading an export, which may come from anywhere.
+MAX_LINE_BYTES = 1 << 20
+
+
+class TrainingDataFileError(ValueError):
+    """A training data export is malformed, or not the model's training data."""
+
+
+def export_path(directory: str, model_file: str) -> str:
+    """Where the training data of a model file is exported to in a directory."""
+    name = os.path.basename(model_file)
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return os.path.join(directory, stem + EXPORT_SUFFIX)
+
+
+def write_training_data(path: str, records: pd.DataFrame, fields: list[str]) -> str:
+    """
+    Write records as a training data export, readable by its owner only (0600
+    on POSIX), replacing any earlier file atomically.
+    :return: The data digest of what was written (see data_digest).
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    temporary = f"{path}.{uuid.uuid4().hex}.tmp"
+    digest = hashlib.sha256()
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as raw:
+            # mtime 0: the same records always give the same file.
+            with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as compressed:
+                for line in canonical_lines(records, fields):
+                    digest.update(line)
+                    compressed.write(line)
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+        raise
+    return digest.hexdigest()
+
+
+def _parse_line(
+    line: bytes, fields: list[str]
+) -> tuple[int, pd.Timestamp, str | None, list[float]]:
+    try:
+        record_id, timestamp, source, values = json.loads(line)
+        if isinstance(record_id, bool) or not isinstance(record_id, int):
+            raise TypeError("id")
+        if not isinstance(timestamp, str) or not (source is None or isinstance(source, str)):
+            raise TypeError("timestamp or source_id")
+        if not isinstance(values, list) or len(values) != len(fields):
+            raise TypeError("field values")
+        numbers = [
+            math.nan if v is None else float(v) for v in values if v is None or isinstance(v, str)
+        ]
+        if len(numbers) != len(fields):
+            raise TypeError("field values")
+        return record_id, pd.Timestamp(timestamp), source, numbers
+    except (ValueError, TypeError) as e:
+        raise TrainingDataFileError(f"a record line is malformed ({e})") from None
+
+
+def read_training_data(
+    path: str, fields: list[str], expected_sha256: str, expected_count: int
+) -> pd.DataFrame:
+    """
+    Read a training data export, checking it against the model's signed data
+    digest and record count; nothing in the file is trusted before that.
+    :raises TrainingDataFileError: If the file is malformed, holds more or fewer
+        records, or its content does not match the digest.
+    :raises OSError: If the file cannot be opened.
+    """
+    digest = hashlib.sha256()
+    rows: list[tuple[int, pd.Timestamp, str | None, list[float]]] = []
+    with open(path, "rb") as raw:
+        try:
+            with gzip.GzipFile(fileobj=raw, mode="rb") as compressed:
+                first = compressed.readline(MAX_LINE_BYTES + 1)
+                digest.update(first)
+                if first != f"{TRAINING_DATA_DOMAIN}\n".encode():
+                    raise TrainingDataFileError("it is not a training data export")
+                while True:
+                    line = compressed.readline(MAX_LINE_BYTES + 1)
+                    if not line:
+                        break
+                    if len(line) > MAX_LINE_BYTES or not line.endswith(b"\n"):
+                        raise TrainingDataFileError("a record line is too long or unterminated")
+                    if len(rows) >= expected_count:
+                        raise TrainingDataFileError(
+                            f"it holds more than the {expected_count} records the model was "
+                            "trained on"
+                        )
+                    digest.update(line)
+                    rows.append(_parse_line(line, fields))
+        except (OSError, EOFError, zlib.error) as e:
+            if isinstance(e, FileNotFoundError | PermissionError):
+                raise
+            raise TrainingDataFileError(f"it is not a readable gzip file ({e})") from None
+    if len(rows) != expected_count:
+        raise TrainingDataFileError(
+            f"it holds {len(rows)} records, not the {expected_count} the model was trained on"
+        )
+    if digest.hexdigest() != expected_sha256:
+        raise TrainingDataFileError("its content does not match the model's signed data digest")
+    frame = pd.DataFrame(
+        {
+            "id": [r[0] for r in rows],
+            "timestamp": [r[1].to_pydatetime() for r in rows],
+            "source_id": [r[2] for r in rows],
+        }
+    )
+    for j, field in enumerate(fields):
+        frame[field] = np.array([r[3][j] for r in rows], dtype=float)
+    return frame
 
 
 @dataclass
@@ -253,13 +385,22 @@ class DataCheck:
 
 
 def check_training_data(
-    storage, bundle: dict[str, Any], device_classes: dict[str, tuple[str, ...]]
+    storage,
+    bundle: dict[str, Any],
+    device_classes: dict[str, tuple[str, ...]],
+    training_data: str | None = None,
 ) -> DataCheck:
     """
     Run a model's recorded training query again and compare what it selects
-    with what the model was trained on.
+    with what the model was trained on; or, with training_data, check an export
+    of the training records (see write_training_data) against the model's
+    signed digest instead, without the database.
     :param bundle: The model's signed metadata.
     :param device_classes: The device classes in force now.
+    :param training_data: Path of a training data export, or None.
+    :return: With training_data: "unchanged" with the records when the export
+        is the model's training data, "invalid" when it is not, and
+        "unavailable" when it cannot be read.
     """
     provenance = bundle.get("provenance")
     if not isinstance(provenance, dict):
@@ -277,6 +418,19 @@ def check_training_data(
         excluded = {int(i) for i in (data.get("screened") or {}).get("excluded_ids", [])}
     except (KeyError, TypeError, ValueError) as e:
         return DataCheck("unavailable", f"the recorded provenance is malformed ({e})")
+    if training_data is not None:
+        try:
+            records = read_training_data(training_data, fields, expected_digest, expected_used)
+        except TrainingDataFileError as e:
+            return DataCheck("invalid", f"{training_data} is refused: {e}")
+        except OSError as e:
+            return DataCheck("unavailable", f"{training_data} cannot be read ({e.strerror})")
+        return DataCheck(
+            "unchanged",
+            f"the {expected_used} training records in {training_data} match the model's "
+            "signed data digest",
+            records,
+        )
     if device_class is not None and recorded_classes != device_classes_digest(device_classes):
         return DataCheck(
             "unavailable",
@@ -312,7 +466,10 @@ def check_training_data(
 
 
 def reproduce(
-    storage, bundle: dict[str, Any], device_classes: dict[str, tuple[str, ...]]
+    storage,
+    bundle: dict[str, Any],
+    device_classes: dict[str, tuple[str, ...]],
+    training_data: str | None = None,
 ) -> dict[str, Any]:
     """
     Train a model again from its recorded query and its signed settings, without
@@ -323,6 +480,8 @@ def reproduce(
     range and repeat check. Identical results need the same records, code and library versions;
     the report lists the versions that differ.
     :param bundle: The model, as load_signed_bundle returns it.
+    :param training_data: A training data export to use instead of the database
+        (see check_training_data).
     :return: A report with "status": "identical", "different", or the data
         check's "changed" or "unavailable".
     """
@@ -330,7 +489,7 @@ def reproduce(
     from protego_cps.feature_config import LayerFeatures
     from protego_cps.processing.features import fit_layer, training_range
 
-    check = check_training_data(storage, bundle, device_classes)
+    check = check_training_data(storage, bundle, device_classes, training_data)
     report: dict[str, Any] = {"data": check.status, "detail": check.detail}
     recorded_environment = (bundle.get("provenance") or {}).get("environment") or {}
     current = environment_info()

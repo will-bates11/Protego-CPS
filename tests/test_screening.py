@@ -190,14 +190,16 @@ def test_too_few_records_after_screening_is_an_error(storage, model_dir, monkeyp
 
 
 @pytest.mark.usefixtures("restore_root_logging")
-def test_train_command_options(storage, model_dir, trainer_keys, monkeypatch, capsys):
+def test_train_command_options(storage, model_dir, trainer_keys, monkeypatch, capsys, tmp_path):
     calls = []
     monkeypatch.setattr(main, "train_models", lambda *a, **k: calls.append(k) or {})
     assert main.main(["train"]) == 0
     assert main.main(["train", "--no-screen", "--accept-threshold-change"]) == 0
+    assert main.main(["train", "--export-training-data", str(tmp_path / "exports")]) == 0
     assert calls == [
-        {"screen": True, "accept_threshold_change": False},
-        {"screen": False, "accept_threshold_change": True},
+        {"screen": True, "accept_threshold_change": False, "export_dir": None},
+        {"screen": False, "accept_threshold_change": True, "export_dir": None},
+        {"screen": True, "accept_threshold_change": False, "export_dir": str(tmp_path / "exports")},
     ]
 
     def refuse(*args, **kwargs):
