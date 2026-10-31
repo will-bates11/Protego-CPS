@@ -64,6 +64,10 @@ from protego_cps.processing.features import add_history, outside_training, score
 
 logger = logging.getLogger(__name__)
 
+# Records per layer read back after a restart to refill the replay check's
+# long memory (see protego_cps.detection.repeats).
+REPEAT_REBUILD_RECORDS = 1_000_000
+
 # A source is learned over this many windows before its silences are judged
 # (see protego_cps.detection.silence).
 SILENCE_LEARN_WINDOWS = 30
@@ -759,39 +763,89 @@ class DetectionService:
     def _rebuild_repeats(self, before):
         """
         Restore each judged source's recent records for the repeat check after a
-        restart (see protego_cps.detection.repeats), as for history features:
-        the latest records before the open windows, which are scored again next.
+        restart (see protego_cps.detection.repeats), as for history features,
+        from the records before the open windows, which are scored again next:
+        those of the last long_hours hours, at most REPEAT_REBUILD_RECORDS per
+        layer, or without a long horizon each source's latest `lookback`.
         """
+        started = time.monotonic()
+        restored = []
         for layer in LAYERS:
             models = [self.bundles.get(layer)] + [
                 bundle for (lyr, _), bundle in self.class_bundles.items() if lyr == layer
             ]
-            lookback = max(
-                ((b.get("repeats") or {}).get("lookback", 0) for b in models if b), default=0
-            )
+            saved = [b.get("repeats") or {} for b in models if b]
+            lookback = max((r.get("lookback", 0) for r in saved), default=0)
+            long_hours = max((r.get("long_hours", 0) for r in saved), default=0)
             if not lookback:
                 continue
-            records = self.storage.fetch_latest_per_source(
+            if long_hours:
+                batches = self._records_since(
+                    layer, before - pd.Timedelta(hours=long_hours), before
+                )
+            else:
+                batches = [
+                    self.storage.fetch_latest_per_source(
+                        layer,
+                        lookback,
+                        after_id=self._trained_until[layer],
+                        max_id=self.watermarks[layer],
+                        before=before.to_pydatetime(),
+                        max_sources=MAX_HISTORY_SOURCES,
+                    )
+                ]
+            count = 0
+            for records in batches:
+                count += len(records)
+                self._follow_repeats(layer, records)
+            restored.append(f"{layer}: {count} records")
+        if restored:
+            logger.info(
+                "Restored replay check memory (%s) in %.2fs",
+                "; ".join(restored),
+                time.monotonic() - started,
+            )
+
+    def _records_since(self, layer, since, before):
+        """A layer's scored records from `since` until `before`, in id order, in batches."""
+        after = self._trained_until[layer]
+        fetched = 0
+        while fetched < REPEAT_REBUILD_RECORDS:
+            records = self.storage.fetch_records(
                 layer,
-                lookback,
-                after_id=self._trained_until[layer],
+                since=since.to_pydatetime(),
+                until=before.to_pydatetime(),
+                after_id=after,
                 max_id=self.watermarks[layer],
-                before=before.to_pydatetime(),
-                max_sources=MAX_HISTORY_SOURCES,
+                limit=min(self.max_records, REPEAT_REBUILD_RECORDS - fetched),
             )
             if records.empty:
-                continue
-            fields = list(self.features[layer].fields)
-            sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
-            classes = self._model_classes(layer, sources)
-            for device_class in pd.unique(classes):
-                rows = classes.isna() if device_class is None else classes == device_class
-                bundle = (
-                    self.bundles[layer]
-                    if device_class is None
-                    else self.class_bundles[(layer, device_class)]
-                )
-                self._repeats.check(layer, records[rows.to_numpy()], fields, bundle.get("repeats"))
+                return
+            after = int(records["id"].max())
+            fetched += len(records)
+            yield records
+        logger.warning(
+            "%s: replay check memory restored from the first %d records of the window; "
+            "later ones are compared only from now on",
+            layer,
+            REPEAT_REBUILD_RECORDS,
+        )
+
+    def _follow_repeats(self, layer, records):
+        """Add records to the repeat check's memory, per the model that scores each source."""
+        if records.empty:
+            return
+        fields = list(self.features[layer].fields)
+        sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
+        classes = self._model_classes(layer, sources)
+        for device_class in pd.unique(classes):
+            rows = classes.isna() if device_class is None else classes == device_class
+            bundle = (
+                self.bundles[layer]
+                if device_class is None
+                else self.class_bundles[(layer, device_class)]
+            )
+            self._repeats.check(layer, records[rows.to_numpy()], fields, bundle.get("repeats"))
 
     def _rebuild_history(self, before):
         """

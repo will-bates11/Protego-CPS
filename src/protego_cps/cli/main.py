@@ -288,6 +288,7 @@ def train_models(
             features=FEATURES[layer],
             provenance=origin(layer, frame, model_class, screened),
             repeat_lookback=SERVICE["replay_lookback_records"],
+            repeat_long_hours=SERVICE["replay_long_hours"],
         )
         rise = screening.threshold_rise(previous, bundle["pipeline"])
         if rise is not None and rise > SERVICE["train_max_threshold_rise"]:
@@ -801,6 +802,7 @@ def cmd_evaluate(args):
             max_past_skew_seconds=INGESTION["max_past_skew_seconds"],
             silence_windows=SERVICE["silence_windows"],
             replay_lookback=SERVICE["replay_lookback_records"],
+            replay_long_hours=SERVICE["replay_long_hours"],
         )
     elif args.device_classes:
         report = evaluate_device_classes(DETECTION, CORRELATION, seed=args.seed, windows=windows)

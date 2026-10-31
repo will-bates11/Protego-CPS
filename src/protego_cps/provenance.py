@@ -354,9 +354,18 @@ def reproduce(
     same_range = "training_range" not in bundle or (
         training_range(layer, records, features) == bundle["training_range"]
     )
-    same_repeats = "repeats" not in bundle or (
-        repeats.learn(records, list(features.fields), bundle["repeats"]["lookback"])
-        == bundle["repeats"]
+    saved_repeats = bundle.get("repeats")
+    # A check saved before resolutions were learned (#87) cannot be learned again.
+    same_repeats = (
+        saved_repeats is None
+        or "steps" not in saved_repeats
+        or repeats.learn(
+            records,
+            list(features.fields),
+            saved_repeats["lookback"],
+            saved_repeats["long_hours"],
+        )
+        == saved_repeats
     )
     report.update(
         {

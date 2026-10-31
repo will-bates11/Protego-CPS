@@ -498,3 +498,14 @@ def test_correlation_lookback_setting():
 def test_invalid_correlation_lookback_rejected(value):
     with pytest.raises(ConfigError, match="CORRELATION_LOOKBACK_WINDOWS"):
         load(DB_MOCK="true", CORRELATION_LOOKBACK_WINDOWS=value)
+
+
+def test_replay_long_hours_setting():
+    assert load(DB_MOCK="true").service["replay_long_hours"] == 24
+    assert load(DB_MOCK="true", REPLAY_LONG_HOURS="0").service["replay_long_hours"] == 0
+
+
+@pytest.mark.parametrize("value", ["-1", "169", "1.5", "day"])
+def test_invalid_replay_long_hours_rejected(value):
+    with pytest.raises(ConfigError, match="REPLAY_LONG_HOURS"):
+        load(DB_MOCK="true", REPLAY_LONG_HOURS=value)

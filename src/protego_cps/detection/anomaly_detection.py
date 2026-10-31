@@ -291,6 +291,7 @@ def train_layer(
     features: LayerFeatures | None = None,
     provenance: dict[str, Any] | None = None,
     repeat_lookback: int = repeats.DEFAULT_LOOKBACK,
+    repeat_long_hours: int = repeats.DEFAULT_LONG_HOURS,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
@@ -305,6 +306,7 @@ def train_layer(
         features=features,
         provenance=provenance,
         repeat_lookback=repeat_lookback,
+        repeat_long_hours=repeat_long_hours,
     )
     save_bundle(bundle, model_path, signer)
     return bundle
@@ -324,6 +326,7 @@ def fit_bundle(
     features: LayerFeatures | None = None,
     provenance: dict[str, Any] | None = None,
     repeat_lookback: int = repeats.DEFAULT_LOOKBACK,
+    repeat_long_hours: int = repeats.DEFAULT_LONG_HOURS,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline, without saving it.
@@ -333,6 +336,8 @@ def fit_bundle(
         `protego-cps train`.
     :param repeat_lookback: Records of each source a record is compared with to
         flag replayed readings (see protego_cps.detection.repeats); 0 flags none.
+    :param repeat_long_hours: Hours of each source's records, sampled, it is
+        also compared with; 0 compares the last repeat_lookback records only.
     :param records: Stored records for the layer (id, timestamp and fields).
     :param detection: DETECTION settings dict.
     :param device_class: The device class the records belong to, or None for
@@ -366,7 +371,9 @@ def fit_bundle(
         "sklearn_version": sklearn.__version__,
     }
     if repeat_lookback:
-        bundle["repeats"] = repeats.learn(records, list(features.fields), repeat_lookback)
+        bundle["repeats"] = repeats.learn(
+            records, list(features.fields), repeat_lookback, repeat_long_hours
+        )
     if provenance is not None:
         bundle["provenance"] = provenance
     return bundle

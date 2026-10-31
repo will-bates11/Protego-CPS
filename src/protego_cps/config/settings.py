@@ -356,6 +356,9 @@ def _service(env):
         # record with to flag replayed readings; 0 turns it off (see
         # protego_cps.detection.repeats).
         "replay_lookback_records": _int(env, "REPLAY_LOOKBACK_RECORDS", 600, 0, 10_000),
+        # Hours of each source's records, one in 16 kept, that a record is also
+        # compared with; 0 compares the last REPLAY_LOOKBACK_RECORDS only.
+        "replay_long_hours": _int(env, "REPLAY_LONG_HOURS", 24, 0, 168),
     }
 
 
