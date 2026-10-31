@@ -45,6 +45,7 @@ from protego_cps.feature_config import DEFAULTS
 from protego_cps.ingestion.consumer import bound_event_time
 from protego_cps.layers import FIELDS, LAYERS
 from protego_cps.model_signing import Signer, TrustedKeys
+from protego_cps.source_topics import SourceBinding
 from protego_cps.storage.mock_database import MockStorage
 
 SOURCES = tuple(f"plc-{i}" for i in range(1, 9))
@@ -508,6 +509,20 @@ def _sustained(records, attacks, magnitude, rng, window_seconds):
 SUSTAINED_MAGNITUDE = 0.07
 
 
+# Each device writes its own topic, and the spoofer one of its own, allowed only
+# for its own devices: SOURCE_TOPICS_FILE as DEPLOYMENT.md recommends it.
+SPOOFER_TOPIC = "gateway-intruder"
+BINDING = SourceBinding(
+    {
+        layer: {
+            **{f"gateway-{source}": [source] for source in SOURCES},
+            SPOOFER_TOPIC: ["intruder-*"],
+        }
+        for layer in LAYERS
+    }
+)
+
+
 def source_spoofing(bench, factors=(0, 1, 4, 16)):
     """Another producer writes normal records under the attacked source's id during the attack."""
     window = timedelta(seconds=bench.window_seconds)
@@ -521,7 +536,11 @@ def source_spoofing(bench, factors=(0, 1, 4, 16)):
                     record: dict[str, Any] = dict(synthetic.normal_record(layer, rng))
                     when = attack["time"] + window * (k + 0.5) / (extra + 1)
                     record.update(
-                        timestamp=when, source_id=attack["source_id"], _arrival=when, _attack=None
+                        timestamp=when,
+                        source_id=attack["source_id"],
+                        _arrival=when,
+                        _attack=None,
+                        _topic=SPOOFER_TOPIC,
                     )
                     records[layer].append(record)
         return records
@@ -530,6 +549,23 @@ def source_spoofing(bench, factors=(0, 1, 4, 16)):
         rng = np.random.default_rng(bench.seed + 5)
         _sustained(records, bench.attacks, SUSTAINED_MAGNITUDE, rng, bench.window_seconds)
         return dilute(records, factor)
+
+    def bound(manipulate):
+        """As ingestion with BINDING: records on a topic not allowed their source are rejected."""
+
+        def run(records, factor):
+            records = manipulate(records, factor)
+            for layer, rows in records.items():
+                records[layer] = [
+                    r
+                    for r in rows
+                    if BINDING.allows(
+                        layer, r.get("_topic", f"gateway-{r['source_id']}"), r["source_id"]
+                    )
+                ]
+            return records
+
+        return run
 
     return {
         "description": "During each attack, extra normal records (this many times the source's "
@@ -541,6 +577,10 @@ def source_spoofing(bench, factors=(0, 1, 4, 16)):
         "results": {
             "standard": bench.variants("dilution_factor", factors, dilute),
             "sustained": bench.variants("dilution_factor", factors, sustained),
+            # With sources bound to topics (SOURCE_TOPICS_FILE), the spoofer's
+            # records are rejected at ingestion.
+            "standard_bound": bench.variants("dilution_factor", factors, bound(dilute)),
+            "sustained_bound": bench.variants("dilution_factor", factors, bound(sustained)),
         },
     }
 

@@ -16,7 +16,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from protego_cps.config.settings import DATABASE, KAFKA, LOGGING, MODEL_DIR, STATUS
+from protego_cps.config.settings import DATABASE, KAFKA, LOGGING, MODEL_DIR, SOURCE_TOPICS, STATUS
 
 TIMEOUT_SECONDS = 5
 
@@ -61,7 +61,11 @@ def check_kafka():
         topics = asyncio.run(asyncio.wait_for(_kafka_topics(), TIMEOUT_SECONDS * 2))
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
-    missing = sorted(set(KAFKA["topics"].values()) - set(topics))
+    from protego_cps.source_topics import SourceBinding
+
+    binding = SourceBinding(SOURCE_TOPICS)
+    consumed = {t for layer, d in KAFKA["topics"].items() for t in binding.topics(layer, d)}
+    missing = sorted(consumed - set(topics))
     if missing:
         # Topics may be created on first write; report without failing.
         return True, f"connected; topics not created yet: {', '.join(missing)}"

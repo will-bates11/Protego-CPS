@@ -215,6 +215,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `LOG_LEVEL` | DEBUG, INFO, WARNING, ERROR or CRITICAL | INFO |
 | `MODEL_DIR` | Directory for trained models | models |
 | `FEATURES_FILE` | JSON file defining each layer's measurement fields and history features; see "Measurement fields and features". Unset: the built-in fields and features. | none |
+| `SOURCE_TOPICS_FILE` | JSON file binding each layer's sources to the topics allowed to carry them; records of other sources are rejected. See "Binding sources to producers". Unset: each layer is consumed from its `KAFKA_TOPIC_*` topic with any source allowed. | none |
 | `DEVICE_CLASSES_FILE` | JSON file assigning sources to device classes that get their own models; see "Device classes". Unset: one shared model per layer. | none |
 | `DETECTOR` | `deviation`, `isolation_forest` or `one_class_svm`; see "Detection models" | deviation |
 | `DETECTOR_CONTAMINATION` | Target share of normal records flagged (0.000001-0.5; 0.00003 is recommended with relations and lag features). Deviation: set on held-out training records. Isolation Forest: share of training records treated as anomalous, or `auto` | 0.0003 for deviation, 0.01 otherwise |
@@ -475,6 +476,38 @@ Records keep the Kafka message timestamp as their event time. Timestamps are set
 To replay historical data through Kafka, for example to backfill a new deployment, run the ingestion that reads it with `INGEST_MAX_PAST_SKEW_SECONDS=0`, and set it back once the replay is done. Detection then sees the records as late, older ones, as described for catching up in "Running detection".
 
 With `DB_MOCK=true` records live in memory in the current process only and are lost on exit.
+
+### Binding sources to producers
+
+A record's `source_id` comes from its message, and Kafka does not tell a consumer which producer sent a message. Without more, any producer allowed to write a topic can write records for any source: dilute a source's windows with normal records so that a sustained moderate attack is lost among them, or attribute its own records to another source.
+
+What Kafka does enforce is which authenticated principal may write which topic. So give each producer, or each gateway, its own principal (SASL or TLS client certificates) and its own topics, and name in `SOURCE_TOPICS_FILE`, per layer, the topics ingestion consumes and the `source_id`s each may carry:
+
+```json
+{
+  "sensor": {
+    "sensors_gw1": ["pump-*", "boiler-1"],
+    "sensors_gw2": ["plc-*"]
+  },
+  "network": {"network_gw1": ["pump-*", "boiler-1", "plc-*"]}
+}
+```
+
+Patterns are exact `source_id`s or shell-style globs, as in `DEVICE_CLASSES_FILE`. Ingestion then consumes a bound layer from its listed topics instead of its `KAFKA_TOPIC_*` topic, and rejects a record whose `source_id` no pattern of its topic matches (`protego_messages_rejected_total{reason="source_not_allowed"}`, and a warning per message). A source may be allowed on several topics, for one that moves between gateways; a topic belongs to one layer. A layer the file does not name is consumed as before, with any source allowed, and ingestion says so at INFO when it starts. The file is limited to 1,000 topics and 10,000 patterns; an invalid file stops the service at startup with the reason.
+
+The ACLs then decide who may write each topic. With Kafka's own tool, for a gateway `gw1` writing `sensors_gw1` and ingestion's principal `protego` (`BROKER` being an authenticated listener's address, and `admin.properties` an administrator's client settings):
+
+```bash
+kafka-acls.sh --bootstrap-server "$BROKER" --command-config admin.properties \
+  --add --allow-principal User:gw1 --operation Write --operation Describe --topic sensors_gw1
+kafka-acls.sh --bootstrap-server "$BROKER" --command-config admin.properties \
+  --add --allow-principal User:protego --operation Read --operation Describe \
+  --topic sensors_gw1 --group protego-cps
+```
+
+and no other principal with Write on `sensors_gw1` (do not grant Write on all topics with a wildcard). The compose deployment runs Kafka without authentication, so there any client can write any topic: use the TLS and SCRAM setup ("Kafka with TLS and SCRAM authentication") with ACLs for a real deployment.
+
+Limits: a producer can still write records for every source allowed on its own topics, so a compromised gateway can impersonate every device behind it; `protego-cps-generate`, the synthetic data generator, writes the `KAFKA_TOPIC_*` topics only. In the adversarial evaluation, the spoofer's records written from a topic not allowed to carry the attacked source are rejected, so diluting it no longer hides the sustained attack (see "Adversarial evaluation").
 
 ## Detection models
 
@@ -908,7 +941,7 @@ Every scenario runs the detection service itself, on an in-memory store, over a 
 | `poisoned_training` | the attack's records make up 0.1%, 0.5%, 1% and 5% of the training records: retraining with a clean model in service, as `protego-cps train` does; retraining with `--no-screen`; a first training | 16 each (every attack record screened out); 16 each (the threshold check refused the new models); 16, 0, 0, 0 | #80 (done) |
 | `replay` | the attacked source reports exact copies of its earlier normal records in the sensor layer; in the sensor and network layers | 16; 16, the copies flagged as repeats (0 without that) | #82 (done) |
 | `timestamp_manipulation` | attack records held back 5 windows and stamped with their real time; each layer's record stamped one window apart; stamped 30 days earlier | 16, four windows later; 16, linked across windows (0 without the lookback); 16, stored at their arrival (with `INGEST_MAX_PAST_SKEW_SECONDS=0`, in windows a month ago) | #81, #85 (done) |
-| `source_spoofing` | extra normal records written under the attacked source's id, 1, 4 and 16 times its own: against the standard attack; against a sustained moderate one (every record anomalous at 0.07 of the standard distance from normal; 13 without dilution) | 16, 16, 16; 7, 3, 3 | #83 |
+| `source_spoofing` | extra normal records written under the attacked source's id, 1, 4 and 16 times its own: against the standard attack; against a sustained moderate one (every record anomalous at 0.07 of the standard distance from normal; 13 without dilution) | 16, 16, 16; 7, 3, 3; with sources bound to topics (`SOURCE_TOPICS_FILE`), the spoofed records are rejected: 16, 16, 16; 13, 13, 13 | #83 (done) |
 | `low_and_slow` | each layer's anomaly 0.5, 0.75, 1 and 2 windows after the previous one, tumbling windows; sliding windows; anomalies scaled to 0.25, 0.1 and 0.05 of the standard attack | 16 each (without the lookback: 16, 8, 0, 0); 16 each (16, 16, 0, 0); 16, 10, 0 | #81 (done) |
 | `missing_layer` | from the attack's window, for 3 windows, the attacked source sends nothing in the sensor, network or application layer; in any layer | 16 each, the silence reported for 7; 0, the silence reported for 7 | #84 (done) |
 | `duplication_reordering` | every record sent twice; every record delivered up to two windows after its event time | 16; 16 (5 of them through a later revision) | |
@@ -929,7 +962,7 @@ What is not:
 - An attack whose layers fall more than `CORRELATION_LOOKBACK_WINDOWS` (default 2) windows apart, by spreading it over time or stamping its layers further apart; a larger lookback links more unrelated anomalies too (see "Across windows").
 - Anomalies too weak to be significant in any window, however they are spread.
 - Replays other than exact copies of a source's recent records: older ones, slightly altered ones, or from a source whose readings repeat by nature (see "Replayed readings").
-- `source_id` comes from the message, so any producer allowed on a topic can dilute or impersonate any source (#83). Restrict who can write to the topics.
+- Without `SOURCE_TOPICS_FILE` and Kafka ACLs, any producer allowed on a topic can dilute or impersonate any source (#83). With them, a producer can still do so for the sources allowed on its own topics (see "Binding sources to producers").
 - Within `INGEST_MAX_PAST_SKEW_SECONDS`, event times are trusted: records stamped up to a day back are correlated in those windows, as late records with revisions.
 
 The synthetic plant is a model, not a plant: its attacks are far stronger than most process attacks, which makes these results optimistic wherever detection holds.
@@ -1016,7 +1049,7 @@ Limits: reproduction needs the training records, so with `RETENTION_DAYS` shorte
 3. **PostgreSQL TLS**: the driver (libpq) reads the standard `PGSSLMODE` and `PGSSLROOTCERT` environment variables. Set `PGSSLMODE=verify-full` and `PGSSLROOTCERT` to the server's CA file to require an encrypted, verified connection.
 4. **Least privilege**: give each service its own database login with one of the roles from `roles.sql` (`protego-cps roles`; the compose stack does this in `db-init`), run them with `DB_AUTO_MIGRATE=false`, and apply migrations separately (see "Database roles").
 5. **Network isolation**: keep Kafka, PostgreSQL and the status endpoints on private networks.
-6. **Who can write to the topics**: ingestion takes each record's `source_id` from the message, so a producer allowed to write to a topic can write records for any source, diluting or impersonating it (see "Adversarial evaluation"; #83). Grant write access to the sensor, network and application topics only to the producers or gateways that need it, with Kafka ACLs.
+6. **Who can write to the topics**: ingestion takes each record's `source_id` from the message, so a producer allowed to write to a topic can write records for any source, diluting or impersonating it (see "Adversarial evaluation"). Give each producer or gateway its own authenticated principal and topics, grant Write on them with Kafka ACLs to that principal only, and bind the sources to the topics with `SOURCE_TOPICS_FILE` (see "Binding sources to producers").
 7. **Container image**: the image runs as an unprivileged user (uid 10001), contains only the installed application with hash-pinned dependencies, and its `HEALTHCHECK` runs `protego-cps-health --service`. `make docker` builds it and verifies these properties.
 8. **Model files and keys**: only the trainer should be able to write `MODEL_DIR` or read the private signing key; the detection service needs read access to `MODEL_DIR` and the public keys only (the compose stack mounts both read-only). Run the trainer on another host or as another user where you can.
 

@@ -3,6 +3,7 @@ Kafka client construction shared by the consumers and the test data producer.
 """
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
@@ -37,16 +38,19 @@ def connection_options(kafka: dict[str, Any] | None = None) -> dict[str, Any]:
     return options
 
 
-def create_consumer(topic: str, kafka: dict[str, Any] | None = None) -> AIOKafkaConsumer:
+def create_consumer(
+    topic: str | Sequence[str], kafka: dict[str, Any] | None = None
+) -> AIOKafkaConsumer:
     """
-    Create a consumer for one topic in the configured consumer group.
+    Create a consumer for a topic, or several, in the configured consumer group.
 
     Auto-commit is disabled: the ingestion loop commits offsets itself after
     each batch has been stored, so a crash never skips unstored records.
     """
     kafka = KAFKA if kafka is None else kafka
+    topics = [topic] if isinstance(topic, str) else list(topic)
     return AIOKafkaConsumer(
-        topic,
+        *topics,
         group_id=kafka["group_id"],
         auto_offset_reset="earliest",
         enable_auto_commit=False,
