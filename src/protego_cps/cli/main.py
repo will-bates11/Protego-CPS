@@ -171,7 +171,13 @@ def _utcnow():
 
 
 def train_models(
-    storage, signer, now=None, model_dir=None, screen=True, accept_threshold_change=False
+    storage,
+    signer,
+    now=None,
+    model_dir=None,
+    screen=True,
+    accept_threshold_change=False,
+    export_dir=None,
 ):
     """
     Train every layer on the records stored in the last TRAIN_WINDOW_HOURS.
@@ -196,6 +202,8 @@ def train_models(
     :param model_dir: Where to write the models; MODEL_DIR by default.
     :param screen: Screen the training records with the models in service.
     :param accept_threshold_change: Save models even if their threshold rose.
+    :param export_dir: Also write each model's training records there (see
+        protego_cps.provenance.write_training_data); None writes none.
     :return: Mapping of layer to the saved shared bundle.
     :raises TrainingDataError: If a layer has fewer than TRAIN_MIN_RECORDS records,
         before or after screening.
@@ -273,7 +281,7 @@ def train_models(
         (layer, None, frame) for layer, frame in frames.items()
     ]
     jobs += [(layer, cls, subset) for (layer, cls), subset in class_frames.items()]
-    fitted: list[tuple[str, dict[str, Any], str, str | None]] = []
+    fitted: list[tuple[str, dict[str, Any], str, str | None, Any]] = []
     refused: list[str] = []
     for layer, model_class, frame in jobs:
         path = model_path(model_dir, layer, model_class)
@@ -319,7 +327,7 @@ def train_models(
                 logger.warning("%s; accepted (--accept-threshold-change)", message)
             else:
                 refused.append(message)
-        fitted.append((path, bundle, layer, model_class))
+        fitted.append((path, bundle, layer, model_class, frame))
     if refused:
         raise ThresholdRiseError(
             "Refusing to replace models whose threshold rose more than "
@@ -331,8 +339,16 @@ def train_models(
 
     os.makedirs(model_dir, exist_ok=True)
     bundles: dict[str, dict[str, Any]] = {}
-    for path, bundle, layer, model_class in fitted:
+    for path, bundle, layer, model_class, frame in fitted:
         save_bundle(bundle, path, signer)
+        if export_dir is not None:
+            exported = provenance.export_path(export_dir, path)
+            fields = list(FEATURES[layer].fields)
+            digest = provenance.write_training_data(exported, frame, fields)
+            # The export is what the signed digest covers, or it is useless.
+            if digest != bundle["provenance"]["data"]["sha256"]:
+                raise RuntimeError(f"{exported} does not match its model's data digest")
+            logger.info("Exported the training records of %s to %s", path, exported)
         if model_class is None:
             bundles[layer] = bundle
         else:
@@ -432,7 +448,9 @@ def cmd_verify_model(args):
     bundle, failure = _checked_bundle(path, verification_keys(args.trusted_keys))
     if failure is not None:
         return _report(failure)
-    check = provenance.check_training_data(get_storage(), bundle, DEVICE_CLASSES)
+    # With an export the database is not needed, nor opened.
+    storage = None if args.training_data else get_storage()
+    check = provenance.check_training_data(storage, bundle, DEVICE_CLASSES, args.training_data)
     return _report({**_summary(path, bundle), "status": check.status, "detail": check.detail})
 
 
@@ -441,13 +459,26 @@ def cmd_reproduce(args):
     bundle, failure = _checked_bundle(path, verification_keys(signer=args.signer))
     if failure is not None:
         return _report(failure)
-    report = provenance.reproduce(get_storage(), bundle, DEVICE_CLASSES)
+    storage = None if args.training_data else get_storage()
+    report = provenance.reproduce(storage, bundle, DEVICE_CLASSES, args.training_data)
     return _report({**_summary(path, bundle), **report})
 
 
 def cmd_train(args):
+    if args.training_data and not args.reproduce:
+        raise ConfigError("--training-data needs --reproduce MANIFEST")
     if args.reproduce:
         return cmd_reproduce(args)
+    export_dir = args.export_training_data
+    if export_dir is not None:
+        export = os.path.realpath(export_dir)
+        models = os.path.realpath(MODEL_DIR)
+        # The detection service reads MODEL_DIR; plant data does not belong there.
+        if export == models or export.startswith(models + os.sep):
+            raise ConfigError(
+                "--export-training-data must be outside MODEL_DIR, which the detection "
+                "service can read"
+            )
     if LEGACY_HMAC_KEY:
         logger.warning(
             "MODEL_SIGNING_KEY is set but no longer used to sign models; remove it once "
@@ -460,6 +491,7 @@ def cmd_train(args):
             args.signer,
             screen=not args.no_screen,
             accept_threshold_change=args.accept_threshold_change,
+            export_dir=export_dir,
         )
     except TrainingDataError as e:
         logger.error("%s", e)
@@ -991,12 +1023,31 @@ def parse_args(argv=None):
         "and report whether it scores identically (exit 0 identical, 1 different, "
         "3 cannot check)",
     )
+    train.add_argument(
+        "--export-training-data",
+        metavar="DIR",
+        help="also write each model's training records to DIR (mode 0600), so it can be "
+        "verified and reproduced after RETENTION_DAYS prunes them; holds plant data, so "
+        "keep DIR as protected as the database, and outside MODEL_DIR",
+    )
+    train.add_argument(
+        "--training-data",
+        metavar="FILE",
+        help="with --reproduce: train again from this export (see --export-training-data) "
+        "instead of the database, after checking it against the model's signed digest",
+    )
     verify = commands.add_parser(
         "verify-model",
         help="check a model's signature and whether its training records are unchanged "
         "(exit 0 unchanged, 1 changed or invalid, 3 cannot check)",
     )
     verify.add_argument("path", help="the model file or its manifest")
+    verify.add_argument(
+        "--training-data",
+        metavar="FILE",
+        help="check this export of the training records (see train --export-training-data) "
+        "against the model's signed digest instead of querying the database",
+    )
     verify.add_argument(
         "--trusted-keys",
         metavar="FILE",
