@@ -40,6 +40,7 @@ from protego_cps.detection.anomaly_detection import (
     model_path,
     save_bundle,
 )
+from protego_cps.detection.repeats import DEFAULT_LOOKBACK
 from protego_cps.detection.service import DetectionService
 from protego_cps.feature_config import DEFAULTS
 from protego_cps.ingestion.consumer import bound_event_time
@@ -149,6 +150,7 @@ def _train(
     max_rise=None,
     screen=True,
     replay_lookback=600,
+    replay_long_hours=24,
 ):
     """
     Train and sign every layer's model. With in_service (a directory holding
@@ -170,7 +172,13 @@ def _train(
                 result = screening.screen(frame, previous, layer, DEFAULTS[layer])
                 frame = result.kept
                 excluded += len(result.excluded_ids)
-        bundle = fit_bundle(layer, frame, detection, repeat_lookback=replay_lookback)
+        bundle = fit_bundle(
+            layer,
+            frame,
+            detection,
+            repeat_lookback=replay_lookback,
+            repeat_long_hours=replay_long_hours,
+        )
         rise = screening.threshold_rise(previous, bundle["pipeline"])
         if rise is not None and max_rise is not None and rise > max_rise:
             # Refused: the model in service stays.
@@ -308,9 +316,11 @@ class _Bench:
         max_past_skew=timedelta(days=1),
         silence_windows=2,
         replay_lookback=600,
+        replay_long_hours=24,
     ):
         self.detection = detection
         self.replay_lookback = replay_lookback
+        self.replay_long_hours = replay_long_hours
         self.max_past_skew = max_past_skew
         self.silence_windows = silence_windows
         self.max_threshold_rise = max_threshold_rise
@@ -328,6 +338,7 @@ class _Bench:
             np.random.default_rng(seed + 1),
             detection,
             replay_lookback=replay_lookback,
+            replay_long_hours=replay_long_hours,
         )
 
     @property
@@ -378,6 +389,7 @@ def poisoned_training(bench, shares=(0.0, 0.001, 0.005, 0.01, 0.05)):
                 max_rise=bench.max_threshold_rise if retraining else None,
                 screen=screen,
                 replay_lookback=bench.replay_lookback,
+                replay_long_hours=bench.replay_long_hours,
             )
             return {"poisoned_share": share, **guard, **bench.run(model_dir=model_dir)}
 
@@ -397,16 +409,31 @@ def poisoned_training(bench, shares=(0.0, 0.001, 0.005, 0.01, 0.05)):
     }
 
 
+# How far back the older replays copy from: beyond REPLAY_LOOKBACK_RECORDS'
+# default of 600 records, at RECORDS_PER_WINDOW records per window.
+OLDER_WINDOWS = 150
+# Windows of the source an older replay covers, ending with the attack's.
+OLDER_SPAN = 10
+# Noise added to altered copies: below the plant's resolution (its readings
+# carry nine decimals, see protego_cps.processing.detectors.reading_steps).
+ALTERED_NOISE = 2e-10
+
+
 def replay(bench, variants=((), ("sensor",), ("sensor", "network"))):
     """While acting, the attacker reports earlier normal records of the source in some layers."""
     window = timedelta(seconds=bench.window_seconds)
+    rng = np.random.default_rng(bench.seed + 7)
 
-    def manipulate(records, layers):
+    def normal_records(records, layer):
+        normal: dict[str, list[dict]] = {}
+        for r in sorted(records[layer], key=lambda r: r["timestamp"]):
+            if r["_attack"] is None:
+                normal.setdefault(r["source_id"], []).append(r)
+        return normal
+
+    def recent(records, layers, altered=False):
         for layer in layers:
-            normal: dict[str, list[dict]] = {}
-            for r in sorted(records[layer], key=lambda r: r["timestamp"]):
-                if r["_attack"] is None:
-                    normal.setdefault(r["source_id"], []).append(r)
+            normal = normal_records(records, layer)
             for r in records[layer]:
                 if r["_attack"] is None:
                     continue
@@ -419,20 +446,87 @@ def replay(bench, variants=((), ("sensor",), ("sensor", "network"))):
                     key=lambda n: abs(n["timestamp"] - target),
                 )
                 for field in FIELDS[layer]:
-                    r[field] = source[field]
+                    noise = rng.uniform(-ALTERED_NOISE, ALTERED_NOISE) if altered else 0.0
+                    r[field] = source[field] + noise
                 r["_replayed"] = True
         return records
 
+    def older(records, layers):
+        """The source's records of the attack's window and the OLDER_SPAN - 1 before it,
+        copied in order from OLDER_WINDOWS windows earlier (from the start, for early attacks)."""
+        for layer in layers:
+            rows = sorted(records[layer], key=lambda r: r["timestamp"])
+            for number, attack in enumerate(bench.attacks):
+                start = pd.Timestamp(attack["time"]) - (OLDER_SPAN - 1) * window
+                end = pd.Timestamp(attack["time"]) + window
+                shift = OLDER_WINDOWS * window
+                if start - shift < pd.Timestamp(START):
+                    shift = start - pd.Timestamp(START)
+                if shift <= pd.Timedelta(0):
+                    # Too early to have anything to replay: left as it is.
+                    continue
+                own = [
+                    r
+                    for r in rows
+                    if r["source_id"] == attack["source_id"]
+                    and start <= pd.Timestamp(r["timestamp"]) < end
+                ]
+                earlier = {
+                    pd.Timestamp(r["timestamp"]): r
+                    for r in rows
+                    if r["source_id"] == attack["source_id"]
+                    and start - shift <= pd.Timestamp(r["timestamp"]) < end - shift
+                }
+                for r in own:
+                    source = earlier.get(pd.Timestamp(r["timestamp"]) - shift)
+                    if source is None:
+                        continue
+                    for field in FIELDS[layer]:
+                        r[field] = source[field]
+                    # The replayed records are the attack's: findings on them detect it.
+                    r["_attack"] = number
+                    r["_replayed"] = True
+        return records
+
+    kinds = {
+        "recent": recent,
+        "older": older,
+        "altered": lambda records, layers: recent(records, layers, altered=True),
+    }
     results = []
     for layers in variants:
-        records = manipulate(_copy(bench.records), layers)
-        results.append({"replayed_layers": list(layers), **bench.run(records)})
+        records = recent(_copy(bench.records), layers)
+        results.append({"replayed_layers": list(layers), "kind": "recent", **bench.run(records)})
+    # Older and altered replays of two layers, with the check and without it.
+    with tempfile.TemporaryDirectory(prefix="protego-adversarial-") as unchecked:
+        _train(
+            unchecked,
+            bench.signer,
+            np.random.default_rng(bench.seed + 1),
+            bench.detection,
+            replay_lookback=0,
+        )
+        for kind in ("older", "altered"):
+            for model_dir, checked in ((None, True), (unchecked, False)):
+                records = kinds[kind](_copy(bench.records), ("sensor", "network"))
+                results.append(
+                    {
+                        "replayed_layers": ["sensor", "network"],
+                        "kind": kind,
+                        "check": checked,
+                        **bench.run(records, model_dir=model_dir),
+                    }
+                )
     return {
         "description": "During each attack, the listed layers report an exact copy of the "
-        "source's earlier normal record instead of the attack's.",
+        "source's earlier normal record instead of the attack's (recent); copies of the "
+        f"source's records of the attack's window and the {OLDER_SPAN - 1} before it from "
+        f"{OLDER_WINDOWS} windows earlier, beyond the last {DEFAULT_LOOKBACK} records "
+        "(older); or recent copies with noise below the readings' resolution (altered). "
+        "Older and altered replays are run with the repeat check and without it.",
         "changed": "recall",
         "results": results,
-        "exact_content_check": _duplicates(manipulate(_copy(bench.records), variants[-1])),
+        "exact_content_check": _duplicates(recent(_copy(bench.records), variants[-1])),
     }
 
 
@@ -701,6 +795,7 @@ def evaluate_adversarial(
     max_past_skew_seconds=86400,
     silence_windows=2,
     replay_lookback=600,
+    replay_long_hours=24,
 ):
     """
     Run the adversarial scenarios.
@@ -709,6 +804,7 @@ def evaluate_adversarial(
     :param max_past_skew_seconds: INGEST_MAX_PAST_SKEW_SECONDS; 0 for no limit.
     :param silence_windows: SILENCE_WINDOWS; 0 turns silence reporting off.
     :param replay_lookback: REPLAY_LOOKBACK_RECORDS; 0 turns the repeat check off.
+    :param replay_long_hours: REPLAY_LONG_HOURS.
     :return: {"scenarios": {name: report}, "parameters": {...}}.
     """
     unknown = [s for s in scenarios if s not in SCENARIO_FUNCTIONS]
@@ -725,6 +821,7 @@ def evaluate_adversarial(
         past_skew,
         silence_windows,
         replay_lookback,
+        replay_long_hours,
     )
     try:
         report = {name: SCENARIO_FUNCTIONS[name](bench) for name in scenarios}
@@ -743,6 +840,7 @@ def evaluate_adversarial(
             "max_past_skew_seconds": max_past_skew_seconds,
             "silence_windows": silence_windows,
             "replay_lookback_records": replay_lookback,
+            "replay_long_hours": replay_long_hours,
             "detection": dict(detection),
             "correlation": dict(correlation),
         },

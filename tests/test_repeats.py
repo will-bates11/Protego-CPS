@@ -49,10 +49,33 @@ def test_keys_are_equal_exactly_when_the_readings_are():
 
 
 def test_a_reading_held_steady_is_not_a_repeat_but_a_return_is():
-    assert repeats.repeat_flags([1, 1, 1, 2, 1], 10).tolist() == [False] * 4 + [True]
+    times = range(5)
+    assert repeats.repeat_flags([1, 1, 1, 2, 1], times, 10).tolist() == [False] * 4 + [True]
     # Beyond the lookback it is not compared.
-    assert repeats.repeat_flags([1, 2, 3, 1], 2).tolist() == [False] * 4
-    assert repeats.repeat_flags([1, 2, 3, 1], 3).tolist() == [False] * 3 + [True]
+    assert repeats.repeat_flags([1, 2, 3, 1], times[:4], 2).tolist() == [False] * 4
+    assert repeats.repeat_flags([1, 2, 3, 1], times[:4], 3).tolist() == [False] * 3 + [True]
+
+
+def test_a_record_at_its_original_time_is_not_a_repeat():
+    # Delivered twice, or a dataset overlapping itself: same event time.
+    assert repeats.repeat_flags([1, 2, 1], [5, 6, 5], 10).tolist() == [False] * 3
+
+
+def test_older_records_are_compared_within_the_long_horizon():
+    hour = 3600 * 10**9
+    keys, times = [1, 2, 3, 1], [0, 1, 2, 5 * hour]
+    assert repeats.repeat_flags(keys, times, 2, long_hours=6).tolist() == [False] * 3 + [True]
+    assert not repeats.repeat_flags(keys, times, 2, long_hours=4).any()
+
+
+def test_readings_are_compared_at_the_resolution_seen_in_training():
+    train = frame([[1.25, 10.0], [2.5, 20.0], [3.75, 30.0]] * 40)
+    assert repeats.resolution(train, ["f0", "f1"]) == [0.01, 1.0]
+    keys = repeats.record_keys(
+        frame([[1.25, 10.0], [1.2500001, 10.3], [1.26, 10.0]]), ["f0", "f1"], [0.01, 1.0]
+    )
+    # Changes below half a step vanish; a whole step does not.
+    assert keys[0] == keys[1] != keys[2]
 
 
 # Learning at training time
@@ -71,9 +94,13 @@ def test_sources_whose_readings_never_return_are_judged():
             frame(noisy(repeats.MIN_RECORDS - 1, 1), "short", start=400),
         ]
     )
-    learned = repeats.learn(records, ["f0", "f1"], 50)
-    assert learned == {"lookback": 50, "sources": ["noisy"]}
+    learned = repeats.learn(records, ["f0", "f1"], 50, long_hours=1)
+    assert learned["sources"] == ["noisy"]
+    assert (learned["lookback"], learned["long_hours"]) == (50, 1)
+    assert len(learned["steps"]) == 2
     assert repeats.valid(learned)
+    # A model trained before #87 carries only the lookback and the sources.
+    assert repeats.valid({"lookback": 50, "sources": ["noisy"]})
 
 
 def test_judged_sources_are_bounded(monkeypatch):
@@ -97,6 +124,13 @@ def test_judged_sources_are_bounded(monkeypatch):
         {"lookback": 10.0, "sources": []},
         {"lookback": 10, "sources": "a"},
         {"lookback": 10, "sources": [1]},
+        {"lookback": 10, "long_hours": 1, "steps": [0.1], "sources": [], "extra": 1},
+        {"lookback": 10, "long_hours": -1, "steps": [], "sources": []},
+        {"lookback": 10, "long_hours": repeats.MAX_LONG_HOURS + 1, "steps": [], "sources": []},
+        {"lookback": 10, "long_hours": 1, "steps": "0.1", "sources": []},
+        {"lookback": 10, "long_hours": 1, "steps": [-0.1], "sources": []},
+        {"lookback": 10, "long_hours": 1, "steps": [True], "sources": []},
+        {"lookback": 10, "long_hours": 1, "sources": []},
     ],
 )
 def test_malformed_repeat_checks_are_invalid(saved):
@@ -142,7 +176,9 @@ def training(rows=300):
 
 def test_models_carry_their_repeat_check(tmp_path):
     bundle = fit_bundle("sensor", training(), DETECTION, repeat_lookback=50)
-    assert bundle["repeats"] == {"lookback": 50, "sources": ["plc-1"]}
+    assert bundle["repeats"]["sources"] == ["plc-1"]
+    assert bundle["repeats"]["lookback"] == 50
+    assert bundle["repeats"]["long_hours"] == repeats.DEFAULT_LONG_HOURS
     assert "repeats" not in fit_bundle("sensor", training(), DETECTION, repeat_lookback=0)
     path = model_path(str(tmp_path), "sensor")
     save_bundle(bundle, path, SIGNER)
@@ -231,3 +267,38 @@ def test_service_remembers_recent_records_across_a_restart(storage, tmp_path):
     copy_of(storage, first, T0 + timedelta(minutes=12))
     service_at(storage, model_dir, 20).run_until_caught_up()
     assert metrics.RECORDS_REPEATED.value(layer="sensor") == 1
+
+
+def test_tracker_flags_older_and_altered_copies_but_not_duplicates():
+    saved = {"lookback": 3, "long_hours": 24, "steps": [0.01, 0.01], "sources": ["a"]}
+    rng = np.random.default_rng(3)
+    values = np.round(rng.uniform(0, 100, size=(400, 2)), 2)
+    tracker = repeats.RepeatTracker()
+    history = frame(values, "a")
+    tracker.check("sensor", history, ["f0", "f1"], saved)
+    # Replays from long ago: each original kept with probability 1/16, so of
+    # 400 copies some are caught, none by the last 3 records alone.
+    later = frame(values + 0.001, "a", start=1000)
+    later["timestamp"] = later["timestamp"] + pd.Timedelta(hours=2)
+    flags = tracker.check("sensor", later, ["f0", "f1"], saved)
+    expected = repeats.record_keys(frame(values), ["f0", "f1"], [0.01, 0.01]) % 16 == 0
+    assert flags.tolist() == expected.tolist() and flags.any()
+    # The same records again, at their own times: duplicates, not replays.
+    fresh = repeats.RepeatTracker()
+    fresh.check("sensor", history, ["f0", "f1"], saved)
+    again = history.assign(id=history["id"] + 5000)
+    assert not fresh.check("sensor", again, ["f0", "f1"], saved).any()
+
+
+def test_memories_are_bounded(monkeypatch):
+    monkeypatch.setattr(repeats, "MAX_LONG_ENTRIES", 100)
+    memory = repeats._Memory(5, 24, 0)
+    for i in range(5000):
+        memory.add(i * repeats.LONG_SAMPLE, i)
+    assert memory.long_size <= 100 and len(memory.long_keys) <= 100
+    # Entries older than the horizon go.
+    short = repeats._Memory(5, 1, 0)
+    hour = 3600 * 10**9
+    for i in range(300):
+        short.add(i * repeats.LONG_SAMPLE, i * hour // 100)
+    assert short.long_times[: short.long_size].min() >= 299 * hour // 100 - hour

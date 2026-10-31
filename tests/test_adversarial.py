@@ -74,6 +74,12 @@ def test_replayed_readings_are_flagged_so_replaying_two_layers_does_not_hide_the
     # The exact copies are flagged as repeats (#82); without that, 0.
     assert results[1]["recall"] >= 0.8
     assert results[1]["false_alarms"] == 0
+    # Older copies, and copies altered below the resolution (#87).
+    variants = {(r["kind"], r.get("check")): r for r in results[2:]}
+    for kind in ("older", "altered"):
+        assert variants[(kind, True)]["recall"] >= 0.8, kind
+        assert variants[(kind, True)]["false_alarms"] == 0, kind
+    assert variants[("altered", False)]["recall"] == 0.0
     check = report["exact_content_check"]
     assert check["replayed_records"] > 0
     assert check["replayed_records_repeating_an_earlier_record"] == check["replayed_records"]
