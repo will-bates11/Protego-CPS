@@ -53,6 +53,7 @@ from protego_cps.detection.correlation import (
     window_totals,
 )
 from protego_cps.detection.outside_share import OutsideShare
+from protego_cps.detection.repeats import RepeatTracker
 from protego_cps.detection.silence import SilenceTracker
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import DEFAULTS
@@ -188,6 +189,8 @@ class DetectionService:
             layer: OutsideShare(training_range_warn_minutes * 60.0, training_range_warn_share)
             for layer in LAYERS
         }
+        # Each judged source's recent records, to flag replayed readings.
+        self._repeats = RepeatTracker()
         # Sources that stop sending in a layer; None when SILENCE_WINDOWS is 0.
         self._silence = (
             SilenceTracker(
@@ -394,6 +397,7 @@ class DetectionService:
             scored = score_records(bundle["pipeline"], records)
             scored["device_class"] = None
             self._mark_outside(scored, records, bundle)
+            self._mark_repeated(layer, scored, records, bundle)
             return scored
         if "source_id" in records:
             sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
@@ -411,6 +415,7 @@ class DetectionService:
             part = score_records(bundle["pipeline"], records[rows.to_numpy()])
             part["device_class"] = device_class
             self._mark_outside(part, records[rows.to_numpy()], bundle)
+            self._mark_repeated(layer, part, records[rows.to_numpy()], bundle)
             parts.append(part)
         return pd.concat(parts).sort_index()
 
@@ -451,6 +456,7 @@ class DetectionService:
         if count:
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
+            self._report_repeated(layer, scored)
             self._report_rounding(layer, scored)
             self._report_outside(layer, scored)
         # Only counted; correlation and the checkpoint never see them.
@@ -514,6 +520,31 @@ class DetectionService:
             fields[i] = tuple(names[outside[i]])
         scored["outside_training"] = flagged
         scored["outside_fields"] = fields
+
+    def _mark_repeated(self, layer, scored, records, bundle):
+        """
+        Add "repeated" to scored records: a judged source's record that repeats
+        one of its recent records, within the training range (see
+        protego_cps.detection.repeats). Such a record is anomalous, whatever
+        its score.
+        """
+        fields = list(self.features[layer].fields)
+        flags = self._repeats.check(layer, records, fields, bundle.get("repeats"))
+        scored["repeated"] = flags & ~scored["outside_training"].to_numpy(dtype=bool)
+        scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | scored["repeated"]
+
+    def _report_repeated(self, layer, scored):
+        repeated = scored[scored["repeated"]] if "repeated" in scored else scored.iloc[:0]
+        if repeated.empty:
+            return
+        metrics.RECORDS_REPEATED.inc(len(repeated), layer=layer)
+        sources = repeated["source_id"].astype(str) if "source_id" in repeated else None
+        logger.warning(
+            "%d %s records repeat an earlier record of their source exactly (replayed readings?)%s",
+            len(repeated),
+            layer,
+            "" if sources is None else f"; sources: {', '.join(sorted(set(sources))[:10])}",
+        )
 
     def _report_outside(self, layer, scored):
         """
@@ -671,6 +702,7 @@ class DetectionService:
         since = horizon + pd.Timedelta(seconds=self.hop) if horizon is not None else None
         if since is not None:
             self._rebuild_history(since)
+            self._rebuild_repeats(since)
         rebuilt = 0
         for layer in LAYERS:
             after = self._trained_until[layer]
@@ -707,6 +739,43 @@ class DetectionService:
             for layer, count in silent.items():
                 metrics.SOURCES_SILENT.set(count, layer=layer)
             logger.info("Resumed silence tracking: sources silent now %s", silent)
+
+    def _rebuild_repeats(self, before):
+        """
+        Restore each judged source's recent records for the repeat check after a
+        restart (see protego_cps.detection.repeats), as for history features:
+        the latest records before the open windows, which are scored again next.
+        """
+        for layer in LAYERS:
+            models = [self.bundles.get(layer)] + [
+                bundle for (lyr, _), bundle in self.class_bundles.items() if lyr == layer
+            ]
+            lookback = max(
+                ((b.get("repeats") or {}).get("lookback", 0) for b in models if b), default=0
+            )
+            if not lookback:
+                continue
+            records = self.storage.fetch_latest_per_source(
+                layer,
+                lookback,
+                after_id=self._trained_until[layer],
+                max_id=self.watermarks[layer],
+                before=before.to_pydatetime(),
+                max_sources=MAX_HISTORY_SOURCES,
+            )
+            if records.empty:
+                continue
+            fields = list(self.features[layer].fields)
+            sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
+            classes = self._model_classes(layer, sources)
+            for device_class in pd.unique(classes):
+                rows = classes.isna() if device_class is None else classes == device_class
+                bundle = (
+                    self.bundles[layer]
+                    if device_class is None
+                    else self.class_bundles[(layer, device_class)]
+                )
+                self._repeats.check(layer, records[rows.to_numpy()], fields, bundle.get("repeats"))
 
     def _rebuild_history(self, before):
         """

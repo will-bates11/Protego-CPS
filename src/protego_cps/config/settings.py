@@ -347,6 +347,10 @@ def _service(env):
         # keep arriving from elsewhere, to be reported silent; 0 turns it off
         # (see protego_cps.detection.silence).
         "silence_windows": _int(env, "SILENCE_WINDOWS", 2, 0, 1000),
+        # Records of each source that training learns, and detection compares, a
+        # record with to flag replayed readings; 0 turns it off (see
+        # protego_cps.detection.repeats).
+        "replay_lookback_records": _int(env, "REPLAY_LOOKBACK_RECORDS", 600, 0, 10_000),
     }
 
 

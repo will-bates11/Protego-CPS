@@ -14,6 +14,7 @@ from sklearn.ensemble import IsolationForest
 from sklearn.pipeline import Pipeline
 from sklearn.svm import OneClassSVM
 
+from protego_cps.detection import repeats
 from protego_cps.device_classes import CLASS_NAME
 from protego_cps.feature_config import DEFAULTS, LayerFeatures
 from protego_cps.layers import LAYERS, check_layer
@@ -213,7 +214,8 @@ class ModelMismatchError(Exception):
 # keeps only the pipeline in the model file (skops) and the rest in the manifest.
 # Format 3 bundles may carry "training_range" (see training_range); bundles
 # saved before it was recorded have none, and their models report no readings
-# outside it.
+# outside it. They may also carry "repeats", the sources whose replayed
+# readings are flagged (see protego_cps.detection.repeats); without it none are.
 BUNDLE_FORMAT = 3
 MODEL_SUFFIX = ".skops"
 # Model files of earlier versions: pickles, converted by `protego-cps models convert`.
@@ -288,6 +290,7 @@ def train_layer(
     device_class: str | None = None,
     features: LayerFeatures | None = None,
     provenance: dict[str, Any] | None = None,
+    repeat_lookback: int = repeats.DEFAULT_LOOKBACK,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
@@ -301,6 +304,7 @@ def train_layer(
         device_class=device_class,
         features=features,
         provenance=provenance,
+        repeat_lookback=repeat_lookback,
     )
     save_bundle(bundle, model_path, signer)
     return bundle
@@ -319,6 +323,7 @@ def fit_bundle(
     device_class: str | None = None,
     features: LayerFeatures | None = None,
     provenance: dict[str, Any] | None = None,
+    repeat_lookback: int = repeats.DEFAULT_LOOKBACK,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline, without saving it.
@@ -326,6 +331,8 @@ def fit_bundle(
     :param provenance: Where the model came from (see protego_cps.provenance),
         signed with it; None leaves it out, as for models trained outside
         `protego-cps train`.
+    :param repeat_lookback: Records of each source a record is compared with to
+        flag replayed readings (see protego_cps.detection.repeats); 0 flags none.
     :param records: Stored records for the layer (id, timestamp and fields).
     :param detection: DETECTION settings dict.
     :param device_class: The device class the records belong to, or None for
@@ -358,6 +365,8 @@ def fit_bundle(
         "train_end": _iso(records["timestamp"].max()) if "timestamp" in records else None,
         "sklearn_version": sklearn.__version__,
     }
+    if repeat_lookback:
+        bundle["repeats"] = repeats.learn(records, list(features.fields), repeat_lookback)
     if provenance is not None:
         bundle["provenance"] = provenance
     return bundle
@@ -386,6 +395,8 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
         )
     if "training_range" in found and not _valid_range(found["training_range"], found):
         raise ModelMismatchError(f"{path} has a malformed training range; retrain", reason)
+    if "repeats" in found and not repeats.valid(found["repeats"]):
+        raise ModelMismatchError(f"{path} has a malformed repeat check; retrain", reason)
     trained = found.get("feature_names")
     if trained != expected:
         raise ModelMismatchError(

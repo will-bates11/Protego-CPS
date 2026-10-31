@@ -319,13 +319,14 @@ def reproduce(
     saving anything, and compare the result with the model.
 
     The comparison scores the training records (a probe set fixed by the
-    provenance) with both pipelines, and compares the calibration and training
-    range. Identical results need the same records, code and library versions;
+    provenance) with both pipelines, and compares the calibration, training
+    range and repeat check. Identical results need the same records, code and library versions;
     the report lists the versions that differ.
     :param bundle: The model, as load_signed_bundle returns it.
     :return: A report with "status": "identical", "different", or the data
         check's "changed" or "unavailable".
     """
+    from protego_cps.detection import repeats
     from protego_cps.feature_config import LayerFeatures
     from protego_cps.processing.features import fit_layer, training_range
 
@@ -353,6 +354,10 @@ def reproduce(
     same_range = "training_range" not in bundle or (
         training_range(layer, records, features) == bundle["training_range"]
     )
+    same_repeats = "repeats" not in bundle or (
+        repeats.learn(records, list(features.fields), bundle["repeats"]["lookback"])
+        == bundle["repeats"]
+    )
     report.update(
         {
             "records": int(len(records)),
@@ -360,8 +365,9 @@ def reproduce(
             "max_score_difference": difference,
             "calibration_identical": same_calibration,
             "training_range_identical": same_range,
+            "repeats_identical": same_repeats,
         }
     )
-    identical = same_scores and same_calibration and same_range
+    identical = same_scores and same_calibration and same_range and same_repeats
     report["status"] = "identical" if identical else "different"
     return report
