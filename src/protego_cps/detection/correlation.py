@@ -38,6 +38,13 @@ once (see FindingMerger).
 Single-layer findings are kept at low severity, since a spoofed sensor or a
 quiet network intrusion may only show in one layer.
 
+An attack whose layers fall in different windows, spread over time or
+stamped into different windows, would never correlate. With
+CORRELATION_LOOKBACK_WINDOWS (see FindingLinker), the layers significant in a
+source's findings up to that many windows before or after a finding count
+towards its correlation and severity too (linked_layers), each finding
+keeping its own window.
+
 With tumbling windows, related anomalies either side of a window boundary
 land in different windows. Sliding windows avoid that, at the cost of more
 correlated false alarms when windows are busy, since unrelated anomalies
@@ -51,7 +58,7 @@ from typing import Any
 import pandas as pd
 from scipy.stats import binom
 
-from protego_cps.findings import MAX_RECORD_IDS
+from protego_cps.findings import MAX_RECORD_IDS, finding_id, finding_severity
 from protego_cps.findings import severity as _severity
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 
@@ -301,6 +308,7 @@ def correlate(
     totals: Mapping[str, Mapping[tuple[str, pd.Timestamp], int]] | None = None,
     source_calibration: Mapping[str, Mapping[str, Mapping[str, float]]] | None = None,
     hop_seconds: float | None = None,
+    lookback_windows: int = 0,
 ) -> list[dict[str, Any]]:
     """
     Correlate anomalies across layers by time window.
@@ -321,6 +329,8 @@ def correlate(
     :param hop_seconds: Distance between window starts; defaults to window_seconds
         (tumbling windows). A smaller hop gives sliding windows; of overlapping
         windows only the best are reported (see FindingMerger).
+    :param lookback_windows: Link each source's findings this many windows
+        apart (see FindingLinker); 0 links none.
     :return: List of findings ordered by window start and source. Each finding
         has source_id, window_start and window_end (ISO strings), layers, layer_count,
         correlated, severity, and per_layer {layer: {count, records, min_score,
@@ -339,9 +349,143 @@ def correlate(
     merger = FindingMerger(window_seconds, hop_seconds)
     merged = merger.add(findings) + merger.flush()
     merged.sort(key=lambda f: (f["window_start"], f["source_id"]))
+    hop, _ = _hop(window_seconds, hop_seconds)
+    linker = FindingLinker(
+        window_seconds,
+        lookback_windows,
+        min_layers,
+        "sliding" if hop < window_seconds else "tumbling",
+    )
+    merged = linker.link(merged)
     correlated = sum(f["correlated"] for f in merged)
     logger.info("Correlation: %d windows with findings, %d correlated", len(merged), correlated)
     return merged
+
+
+class FindingLinker:
+    """
+    Link a source's findings across nearby windows.
+
+    Each finding is compared with the source's findings whose windows start
+    at most lookback_windows windows before or after its own, among those
+    linked so far (later findings, as of late records, link back to earlier
+    ones and earlier ones forward). Their significant layers that the finding
+    lacks become its linked_layers, with their finding ids in
+    linked_findings; together with its own layers they count towards
+    `correlated` (at least min_layers) and severity. Only findings with a
+    significant layer of their own are linked: one that only reports a
+    silence (see protego_cps.detection.silence) is not. Findings are kept for
+    lookback_windows windows behind the latest, for at most max_sources
+    sources, those seen longest ago dropped first.
+    """
+
+    def __init__(
+        self,
+        window_seconds: float,
+        lookback_windows: int,
+        min_layers: int,
+        mode: str = "tumbling",
+        max_sources: int = 10_000,
+    ):
+        self.window = pd.Timedelta(seconds=window_seconds)
+        self.lookback = lookback_windows
+        self.min_layers = min_layers
+        self.mode = mode
+        self.max_sources = max_sources
+        # Per source: [window_start (ISO), window_end (ISO), [layers]].
+        self._recent: dict[str, list[list[Any]]] = {}
+
+    def link(self, findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Add linked_layers and linked_findings to findings, and update correlated and severity."""
+        if not self.lookback:
+            return findings
+        span = self.lookback * self.window
+        for f in sorted(findings, key=lambda f: f["window_start"]):
+            if not f["layers"]:
+                continue
+            source = f["source_id"]
+            start = pd.Timestamp(f["window_start"])
+            recent = self._recent.setdefault(source, [])
+            own = set(f["layers"])
+            linked: set[str] = set(f.get("linked_layers") or ())
+            ids = list(f.get("linked_findings") or ())
+            for other_start, other_end, layers in recent:
+                if other_start == f["window_start"]:
+                    continue
+                if abs(pd.Timestamp(other_start) - start) > span:
+                    continue
+                extra = set(layers) - own
+                if extra:
+                    linked |= extra
+                    other = finding_id(source, other_start, other_end, self.mode)
+                    if other not in ids:
+                        ids.append(other)
+            if linked:
+                f["linked_layers"] = [layer for layer in LAYERS if layer in linked]
+                f["linked_findings"] = ids
+                f["correlated"] = bool(f["correlated"]) or len(own | linked) >= self.min_layers
+                f["severity"] = finding_severity(f)
+            recent.append([f["window_start"], f["window_end"], list(f["layers"])])
+        self._prune()
+        return findings
+
+    def _prune(self):
+        latest = max(
+            (pd.Timestamp(r[0]) for recent in self._recent.values() for r in recent),
+            default=None,
+        )
+        if latest is None:
+            return
+        horizon = latest - self.lookback * self.window
+        for source in list(self._recent):
+            kept = [r for r in self._recent[source] if pd.Timestamp(r[0]) >= horizon]
+            if kept:
+                self._recent[source] = kept
+            else:
+                del self._recent[source]
+        if len(self._recent) > self.max_sources:
+            newest = {s: max(r[0] for r in recent) for s, recent in self._recent.items()}
+            for source in sorted(newest, key=newest.__getitem__)[
+                : len(self._recent) - self.max_sources
+            ]:
+                del self._recent[source]
+
+    def state(self) -> dict[str, Any]:
+        """The findings kept, JSON-serializable, for the detection checkpoint."""
+        return {"lookback": self.lookback, "recent": self._recent}
+
+    def restore(self, saved: Any) -> bool:
+        """
+        Continue from state(); a state saved with another lookback, or malformed,
+        is not used. :return: Whether it was used.
+        """
+        if not isinstance(saved, Mapping) or saved.get("lookback") != self.lookback:
+            return False
+        recent = saved.get("recent")
+        if not isinstance(recent, Mapping):
+            return False
+        restored: dict[str, list[list[Any]]] = {}
+        for source, entries in recent.items():
+            if not isinstance(entries, list):
+                return False
+            for entry in entries:
+                valid = (
+                    isinstance(entry, list)
+                    and len(entry) == 3
+                    and all(isinstance(x, str) for x in entry[:2])
+                    and isinstance(entry[2], list)
+                    and all(layer in LAYERS for layer in entry[2])
+                )
+                if not valid:
+                    return False
+                try:
+                    pd.Timestamp(entry[0])
+                except (ValueError, TypeError):
+                    return False
+            restored[str(source)] = [list(e) for e in entries]
+        self._recent = restored
+        self._prune()
+        return True
 
 
 def hop_seconds(correlation: Mapping[str, Any]) -> float:

@@ -108,6 +108,7 @@ def evaluate(
         calibration=calibration,
         alpha=correlation["alpha"],
         hop_seconds=hop_seconds(correlation),
+        lookback_windows=correlation.get("lookback_windows", 0),
     )
     window_starts = [start + pd.Timedelta(seconds=w * window_seconds) for w in range(windows)]
     coordinated = {
@@ -229,6 +230,7 @@ def evaluate_device_classes(
             alpha=correlation["alpha"],
             source_calibration=source_calibration,
             hop_seconds=hop_seconds(correlation),
+            lookback_windows=correlation.get("lookback_windows", 0),
         )
         flagged = {
             (f["source_id"], pd.Timestamp(f["window_start"])) for f in findings if f["correlated"]
@@ -444,6 +446,7 @@ def evaluate_windowing(
                 calibration=calibration,
                 alpha=correlation["alpha"],
                 hop_seconds=hop,
+                lookback_windows=correlation.get("lookback_windows", 0),
             )
 
         aligned_findings = run(scored_aligned)

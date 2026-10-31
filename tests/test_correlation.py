@@ -1,9 +1,11 @@
+import json
 from datetime import datetime, timedelta
 
 import pandas as pd
 import pytest
 
-from protego_cps.detection.correlation import MAX_RECORD_IDS, correlate
+from protego_cps.detection.correlation import MAX_RECORD_IDS, FindingLinker, correlate
+from protego_cps.findings import finding_id, merge_findings
 
 T0 = datetime(2026, 1, 1, 12, 0, 0)
 
@@ -241,3 +243,135 @@ def test_record_counts_are_per_source():
     frame = pd.concat([busy, quiet], ignore_index=True)
     findings = correlate({"sensor": frame}, calibration={"sensor": CAL})
     assert [f["source_id"] for f in findings] == ["plc-7"]
+
+
+# Linking findings across windows (#81)
+
+
+def test_layers_in_nearby_windows_are_linked_with_a_lookback():
+    layers = {"sensor": scored((10, True, -0.2)), "network": scored((130, True, -0.2))}
+    findings = correlate(layers, lookback_windows=2)
+    first, second = findings
+    assert first["layers"] == ["sensor"] and "linked_layers" not in first
+    assert second["layers"] == ["network"]
+    assert second["linked_layers"] == ["sensor"]
+    assert second["linked_findings"] == [
+        finding_id("unknown", first["window_start"], first["window_end"], "tumbling")
+    ]
+    assert second["correlated"] is True
+    assert second["severity"] == "medium"
+    # Too far apart for one window back.
+    assert all(not f["correlated"] for f in correlate(layers, lookback_windows=1))
+
+
+def test_links_are_per_source_and_never_add_a_layer_twice():
+    def frame(rows, source):
+        return scored(*rows).assign(source_id=source)
+
+    findings = correlate(
+        {
+            "sensor": pd.concat(
+                [frame([(10, True, -0.2)], "a"), frame([(70, True, -0.2, 2)], "a")]
+            ),
+            "network": frame([(70, True, -0.2)], "b"),
+        },
+        lookback_windows=2,
+    )
+    by_source = {(f["source_id"], f["window_start"]): f for f in findings}
+    assert not by_source[("b", "2026-01-01T12:01:00")]["correlated"]
+    # The same layer in a nearby window links nothing.
+    assert "linked_layers" not in by_source[("a", "2026-01-01T12:01:00")]
+
+
+def test_linker_links_late_findings_to_later_ones_and_keeps_bounded_state():
+    linker = FindingLinker(60, 2, 2)
+
+    def finding(minute, layers, source="a"):
+        start = T0 + timedelta(minutes=minute)
+        return {
+            "source_id": source,
+            "window_start": start.isoformat(),
+            "window_end": (start + timedelta(minutes=1)).isoformat(),
+            "layers": layers,
+            "correlated": False,
+            "severity": "low",
+        }
+
+    linker.link([finding(5, ["network"])])
+    # A late finding for an earlier window links forward.
+    late = linker.link([finding(4, ["sensor"])])[0]
+    assert late["linked_layers"] == ["network"] and late["correlated"]
+    # Findings more than the lookback behind the latest are dropped.
+    linker.link([finding(20, ["application"], source="b")])
+    assert set(linker.state()["recent"]) == {"b"}
+    bounded = FindingLinker(60, 2, 2, max_sources=2)
+    bounded.link([finding(1, ["sensor"], s) for s in "abc"])
+    assert len(bounded.state()["recent"]) == 2
+
+
+def test_linker_state_restores_and_rejects_others():
+    linker = FindingLinker(60, 2, 2)
+    linker.link(
+        [
+            {
+                "source_id": "a",
+                "window_start": T0.isoformat(),
+                "window_end": (T0 + timedelta(minutes=1)).isoformat(),
+                "layers": ["sensor"],
+                "correlated": False,
+                "severity": "low",
+            }
+        ]
+    )
+    saved = json.loads(json.dumps(linker.state()))
+    restored = FindingLinker(60, 2, 2)
+    assert restored.restore(saved) and restored.state() == linker.state()
+    assert not FindingLinker(60, 3, 2).restore(saved)
+    for bad in (
+        None,
+        {"lookback": 2},
+        {"lookback": 2, "recent": []},
+        {"lookback": 2, "recent": {"a": "x"}},
+        {"lookback": 2, "recent": {"a": [["t", "u"]]}},
+        {"lookback": 2, "recent": {"a": [[T0.isoformat(), "u", ["bogus"]]]}},
+        {"lookback": 2, "recent": {"a": [["not a time", "u", ["sensor"]]]}},
+    ):
+        assert not FindingLinker(60, 2, 2).restore(bad)
+
+
+def test_merging_keeps_links():
+    stored = {
+        "layers": ["network"],
+        "per_layer": {"network": {"count": 1, "strong": True, "record_ids": [1]}},
+        "correlated": False,
+        "severity": "low",
+        "revision": 1,
+    }
+    new = {**stored, "linked_layers": ["sensor"], "linked_findings": ["x"]}
+    merged = merge_findings(stored, new, 2, "now")
+    assert merged["linked_layers"] == ["sensor"] and merged["linked_findings"] == ["x"]
+    assert merged["correlated"] is True and merged["severity"] == "medium"
+    assert merge_findings(merged, new, 2, "now") is None
+
+
+def test_a_finding_without_significant_layers_is_not_linked():
+    linker = FindingLinker(60, 2, 2)
+    attack = {
+        "source_id": "a",
+        "window_start": T0.isoformat(),
+        "window_end": (T0 + timedelta(minutes=1)).isoformat(),
+        "layers": ["sensor", "network"],
+        "correlated": True,
+        "severity": "medium",
+    }
+    silence = {
+        **attack,
+        "window_start": (T0 + timedelta(minutes=1)).isoformat(),
+        "window_end": (T0 + timedelta(minutes=2)).isoformat(),
+        "layers": [],
+        "correlated": False,
+        "severity": "low",
+        "silent_layers": ["application"],
+    }
+    linked = linker.link([attack, silence])[1]
+    assert "linked_layers" not in linked and linked["correlated"] is False

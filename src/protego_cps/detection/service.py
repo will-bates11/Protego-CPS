@@ -46,6 +46,7 @@ from protego_cps.detection.anomaly_detection import (
     model_path,
 )
 from protego_cps.detection.correlation import (
+    FindingLinker,
     FindingMerger,
     hop_seconds,
     window_findings,
@@ -57,7 +58,7 @@ from protego_cps.detection.repeats import RepeatTracker
 from protego_cps.detection.silence import SilenceTracker
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import DEFAULTS
-from protego_cps.findings import escalated, finding_id, merge_findings, severity
+from protego_cps.findings import escalated, finding_id, finding_severity, merge_findings
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.processing.features import add_history, outside_training, score_records
 
@@ -135,6 +136,13 @@ class DetectionService:
         self.hop = hop_seconds(correlation)
         self._steps = round(self.window_seconds / self.hop)
         self._merger = FindingMerger(self.window_seconds, self.hop)
+        # Links a source's findings across nearby windows (CORRELATION_LOOKBACK_WINDOWS).
+        self._linker = FindingLinker(
+            self.window_seconds,
+            correlation.get("lookback_windows", 0),
+            self.min_layers,
+            self.mode,
+        )
         # Findings this close to an incident join it instead of alerting again
         # (see protego_cps.incidents); None alerts on every finding.
         self.incident_gap_seconds = (
@@ -616,6 +624,8 @@ class DetectionService:
         }
         if self._silence is not None:
             state["silence"] = self._silence.state()
+        if self._linker.lookback:
+            state["linked"] = self._linker.state()
         return {
             "watermarks": dict(self.watermarks),
             "horizon": self._horizon.isoformat() if self._horizon is not None else None,
@@ -698,6 +708,12 @@ class DetectionService:
                 horizon = horizon.floor(pd.Timedelta(seconds=self.hop))
         self._horizon = horizon
         self._restore_silence(state)
+        if self._linker.lookback and same_windows and "linked" in state:
+            if not self._linker.restore(state["linked"]):
+                logger.warning(
+                    "Saved finding links are of another lookback or malformed; findings "
+                    "before the restart are not linked"
+                )
 
         since = horizon + pd.Timedelta(seconds=self.hop) if horizon is not None else None
         if since is not None:
@@ -939,6 +955,7 @@ class DetectionService:
                 findings += late_merger.add(late_windows) + late_merger.flush()
 
         findings = self._with_silences(findings, totals, horizon)
+        findings = self._linker.link(findings)
 
         # Drop buckets whose windows are all final.
         for layer in LAYERS:
@@ -1041,7 +1058,7 @@ class DetectionService:
                 f["source_id"], pd.Timestamp(f["window_start"]), pd.Timestamp(f["window_end"])
             )
             f["silent_layers"] = [layer for layer in LAYERS if layer in silent]
-            f["severity"] = severity(len(set(f["layers"]) | set(f["silent_layers"])))
+            f["severity"] = finding_severity(f)
         findings.sort(key=lambda f: (f["window_start"], f["source_id"]))
         return findings
 
@@ -1107,6 +1124,8 @@ class DetectionService:
                 if bundle is not None
             }
             f.setdefault("silent_layers", [])
+            f.setdefault("linked_layers", [])
+            f.setdefault("linked_findings", [])
             f["correlation_mode"] = self.mode
             f["min_layers"] = self.min_layers
             f["finding_id"] = finding_id(
