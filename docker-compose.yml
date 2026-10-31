@@ -55,6 +55,14 @@ x-app-environment: &app-environment
   ALERT_MIN_SEVERITY: ${ALERT_MIN_SEVERITY:-medium}
   ALERT_MAX_AGE_HOURS: ${ALERT_MAX_AGE_HOURS:-24}
   ALERT_INCIDENT_GAP_WINDOWS: ${ALERT_INCIDENT_GAP_WINDOWS:-1}
+  # Syslog and STIX export are off unless set; certificate, token and directory
+  # settings need files mounted into protego-cps (see DEPLOYMENT.md, "Alerts").
+  ALERT_SYSLOG_URL: ${ALERT_SYSLOG_URL:-}
+  ALERT_SYSLOG_FORMAT: ${ALERT_SYSLOG_FORMAT:-cef}
+  ALERT_SYSLOG_FACILITY: ${ALERT_SYSLOG_FACILITY:-local4}
+  ALERT_SYSLOG_HOSTNAME: ${ALERT_SYSLOG_HOSTNAME:-}
+  ALERT_TAXII_URL: ${ALERT_TAXII_URL:-}
+  ALERT_STIX_IDENTITY: ${ALERT_STIX_IDENTITY:-}
   TRAINING_RANGE_WARN_SHARE: ${TRAINING_RANGE_WARN_SHARE:-0.5}
   TRAINING_RANGE_WARN_MINUTES: ${TRAINING_RANGE_WARN_MINUTES:-60}
   # Retention is the pruner's job (profile "retention"); the other roles cannot delete.

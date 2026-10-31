@@ -277,6 +277,18 @@ class MockStorage:
             chosen, key=lambda i: (pd.Timestamp(i["first_window_start"]), i["incident_id"])
         )
 
+    def incident_alerts(self, incident_id: str) -> list[dict[str, Any]]:
+        """See PostgresStorage.incident_alerts."""
+        with self._lock:
+            entries = [
+                e
+                for e in self.anomalies
+                if e["alert_revision"] is not None
+                and e["anomaly_details"].get("incident_id") == incident_id
+            ]
+            entries.sort(key=lambda e: (e["alert_at"], e["id"]))
+            return [json.loads(json.dumps(e["anomaly_details"])) for e in entries]
+
     # Alert outbox (see PostgresStorage)
 
     def _pending_entries(self, exporter, severities):

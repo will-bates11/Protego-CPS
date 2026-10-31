@@ -353,6 +353,8 @@ def test_status_and_alert_defaults():
         "min_severity": "medium",
         "max_age_hours": 24.0,
         "incident_gap_windows": 1,
+        "syslog": None,
+        "stix": None,
     }
 
 
@@ -371,6 +373,8 @@ def test_status_and_alert_overrides():
         "min_severity": "high",
         "max_age_hours": 0.0,
         "incident_gap_windows": 3,
+        "syslog": None,
+        "stix": None,
     }
     assert (
         load(DB_MOCK="true", ALERT_INCIDENT_GAP_WINDOWS=" Off ").alerts["incident_gap_windows"]

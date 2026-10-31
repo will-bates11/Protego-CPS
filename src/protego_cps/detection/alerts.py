@@ -133,48 +133,91 @@ def _utcnow():
 _sleep = asyncio.sleep
 
 
-class AlertPublisher:
+class OutboxExporter:
     """
-    Deliver findings from storage to a Kafka topic, at least once.
+    Deliver alerts from the alert outbox (cps_data.anomalies) to one
+    destination, at least once.
 
-    Findings are stored first; this publisher sends every finding whose
-    alertable revision it has not delivered (see protego_cps.findings), oldest
-    first, and records the delivery only after the broker acknowledged it. A
-    crash or outage therefore delays alerts but does not lose them, and an
-    alert acknowledged but not yet recorded may be sent once more with the
-    same finding_id and revision, which consumers deduplicate on.
+    Findings are stored first; an exporter sends every finding whose alertable
+    revision it has not delivered (see protego_cps.findings), oldest first,
+    and records the delivery only once the destination accepted it. A crash or
+    outage therefore delays alerts but does not lose them, and an alert
+    accepted but not yet recorded may be sent once more with the same
+    finding_id and revision. Each exporter has its own name and delivery
+    records, so a slow destination never holds back another, or detection.
+
+    Subclasses set `exporter` and `destination` (for logs), implement
+    _send(finding, alert) and may override _deliver_batch.
     """
 
-    exporter = "kafka"
+    exporter = ""
+    # Errors caused by the alert itself: it is marked failed instead of retried.
+    message_errors: tuple[type[BaseException], ...] = (TypeError, ValueError)
 
-    def __init__(
-        self, topic, min_severity, producer_factory=None, max_age_hours=24.0, clock=_utcnow
-    ):
-        self.topic = topic
+    def __init__(self, min_severity, max_age_hours=24.0, clock=_utcnow):
         self.min_severity = min_severity
         self.severities = severities_at_least(min_severity)
         self.max_age = timedelta(hours=max_age_hours) if max_age_hours else None
         self.clock = clock
-        if producer_factory is None:
-            from protego_cps.kafka_client import create_producer
 
-            producer_factory = create_producer
-        self._producer = producer_factory()
+    @property
+    def destination(self) -> str:
+        return self.exporter
 
     async def start(self):
-        await self._producer.start()
-        logger.info("Publishing %s+ findings to Kafka topic %s", self.min_severity, self.topic)
+        logger.info("Delivering %s+ findings to %s", self.min_severity, self.destination)
 
     async def stop(self):
-        await self._producer.stop()
+        pass
 
-    async def _send(self, alert):
-        await self._producer.send_and_wait(
-            self.topic,
-            alert,
-            key=str(alert["source_id"]).encode("utf-8"),
-            headers=[("finding_id", str(alert["finding_id"] or "").encode("ascii"))],
+    async def _send(self, finding, alert):
+        raise NotImplementedError
+
+    def _delivered(self, count=1):
+        metrics.ALERTS_DELIVERED.inc(count, exporter=self.exporter)
+
+    def _errored(self):
+        metrics.ALERT_DELIVERY_ERRORS.inc(exporter=self.exporter)
+
+    async def _mark(self, storage, finding, status="published"):
+        revision = int(finding.get("alert_revision", finding.get("revision", 1)))
+        await asyncio.to_thread(
+            storage.mark_alert_delivered, self.exporter, finding["finding_id"], revision, status
         )
+
+    async def _fail(self, storage, finding, error):
+        metrics.ALERTS_FAILED.inc(exporter=self.exporter)
+        logger.error(
+            "%s rejected the alert for finding %s (%s); it will not be retried",
+            self.destination,
+            finding.get("finding_id"),
+            error,
+        )
+        await self._mark(storage, finding, "failed")
+
+    async def _deliver_batch(self, storage, batch) -> int:
+        """
+        Send a batch of pending findings, one alert each, recording each delivery.
+        :return: Number of alerts sent.
+        """
+        sent = 0
+        for finding in batch:
+            alert = build_alert(finding)
+            try:
+                await self._send(finding, alert)
+            except self.message_errors as e:
+                await self._fail(storage, finding, e)
+                continue
+            except Exception:
+                self._errored()
+                raise
+            await self._mark(storage, finding)
+            self._delivered()
+            sent += 1
+        return sent
+
+    async def _before_batch(self, storage):
+        """Called before each batch is read; see SyslogExporter."""
 
     async def deliver(self, storage) -> int:
         """
@@ -190,42 +233,17 @@ class AlertPublisher:
             if expired:
                 metrics.ALERTS_EXPIRED.inc(expired, exporter=self.exporter)
                 logger.warning(
-                    "Dropped %d alerts older than ALERT_MAX_AGE_HOURS without sending them",
+                    "Dropped %d alerts older than ALERT_MAX_AGE_HOURS without sending them to %s",
                     expired,
+                    self.destination,
                 )
         sent = 0
         while True:
+            await self._before_batch(storage)
             batch = await asyncio.to_thread(
                 storage.pending_alerts, self.exporter, self.severities, DELIVERY_BATCH
             )
-            for finding in batch:
-                revision = int(finding.get("alert_revision", finding.get("revision", 1)))
-                alert = build_alert(finding)
-                try:
-                    await self._send(alert)
-                except MESSAGE_ERRORS as e:
-                    metrics.ALERTS_FAILED.inc(exporter=self.exporter)
-                    logger.error(
-                        "Kafka rejected the alert for finding %s (%s); it will not be retried",
-                        alert["finding_id"],
-                        e,
-                    )
-                    await asyncio.to_thread(
-                        storage.mark_alert_delivered,
-                        self.exporter,
-                        finding["finding_id"],
-                        revision,
-                        "failed",
-                    )
-                    continue
-                except Exception:
-                    metrics.ALERT_ERRORS.inc()
-                    raise
-                await asyncio.to_thread(
-                    storage.mark_alert_delivered, self.exporter, finding["finding_id"], revision
-                )
-                metrics.ALERTS_PUBLISHED.inc()
-                sent += 1
+            sent += await self._deliver_batch(storage, batch)
             if len(batch) < DELIVERY_BATCH:
                 return sent
 
@@ -253,8 +271,8 @@ class AlertPublisher:
         """
         backoff = 1.0
         while True:
-            # Measured before delivering too: a send to an unreachable broker can
-            # block for the producer's request timeout.
+            # Measured before delivering too: a send to an unreachable destination
+            # can block for its timeout.
             await self._measure(storage)
             try:
                 await self.deliver(storage)
@@ -263,7 +281,7 @@ class AlertPublisher:
                 failed = True
                 logger.warning(
                     "Alert delivery to %s paused: %s: %s; retrying in %.0fs",
-                    self.topic,
+                    self.destination,
                     type(e).__name__,
                     e,
                     backoff,
@@ -279,3 +297,53 @@ class AlertPublisher:
             except TimeoutError:
                 pass
             wake.clear()
+
+
+class AlertPublisher(OutboxExporter):
+    """
+    Deliver findings from storage to a Kafka topic, at least once (see
+    OutboxExporter). An alert acknowledged by the broker but not yet recorded
+    may be sent once more with the same finding_id and revision, which
+    consumers deduplicate on.
+    """
+
+    exporter = "kafka"
+    message_errors = MESSAGE_ERRORS
+
+    def __init__(
+        self, topic, min_severity, producer_factory=None, max_age_hours=24.0, clock=_utcnow
+    ):
+        super().__init__(min_severity, max_age_hours, clock)
+        self.topic = topic
+        if producer_factory is None:
+            from protego_cps.kafka_client import create_producer
+
+            producer_factory = create_producer
+        self._producer = producer_factory()
+
+    @property
+    def destination(self) -> str:
+        return f"Kafka topic {self.topic}"
+
+    async def start(self):
+        await self._producer.start()
+        logger.info("Publishing %s+ findings to Kafka topic %s", self.min_severity, self.topic)
+
+    async def stop(self):
+        await self._producer.stop()
+
+    def _delivered(self, count=1):
+        super()._delivered(count)
+        metrics.ALERTS_PUBLISHED.inc(count)
+
+    def _errored(self):
+        super()._errored()
+        metrics.ALERT_ERRORS.inc()
+
+    async def _send(self, finding, alert):
+        await self._producer.send_and_wait(
+            self.topic,
+            alert,
+            key=str(alert["source_id"]).encode("utf-8"),
+            headers=[("finding_id", str(alert["finding_id"] or "").encode("ascii"))],
+        )

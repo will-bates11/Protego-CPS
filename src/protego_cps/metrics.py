@@ -245,6 +245,16 @@ LAST_CYCLE = gauge(
 
 # Alerts
 ALERTS_PUBLISHED = counter("protego_alerts_published_total", "Alerts published to Kafka.")
+ALERTS_DELIVERED = counter(
+    "protego_alerts_delivered_total",
+    "Alerts a destination accepted (kafka, syslog or stix).",
+    ["exporter"],
+)
+ALERT_DELIVERY_ERRORS = counter(
+    "protego_alert_delivery_errors_total",
+    "Failed attempts to deliver alerts, per destination; they are retried.",
+    ["exporter"],
+)
 ALERTS_PENDING = gauge(
     "protego_alerts_pending", "Alerts stored but not yet delivered.", ["exporter"]
 )

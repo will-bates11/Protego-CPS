@@ -617,7 +617,9 @@ def test_train_refuses_a_permissive_private_key(trainer_keys, capsys):
 def test_detect_starts_with_public_keys_only(detector_keys, monkeypatch):
     started = {}
 
-    async def run(storage, ingest=True, service=None, publisher=None, trusted_keys=None):
+    async def run(
+        storage, ingest=True, service=None, publisher=None, trusted_keys=None, exporters=()
+    ):
         started["keys"] = set(trusted_keys.keys)
 
     monkeypatch.setitem(main.STATUS, "port", 0)
