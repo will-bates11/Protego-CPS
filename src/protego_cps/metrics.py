@@ -205,7 +205,7 @@ RECORD_ANOMALIES = counter(
 FINDINGS = counter("protego_findings_total", "Findings stored.", ["severity", "correlated"])
 RECORDS_REPEATED = counter(
     "protego_records_repeated_total",
-    "Records repeating an earlier record of their source exactly (replayed readings).",
+    "Records repeating earlier records of their source: replayed readings.",
     ["layer"],
 )
 SOURCES_SILENT = gauge(

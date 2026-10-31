@@ -649,7 +649,7 @@ class DetectionService:
         metrics.RECORDS_REPEATED.inc(len(repeated), layer=layer)
         sources = repeated["source_id"].astype(str) if "source_id" in repeated else None
         logger.warning(
-            "%d %s records repeat an earlier record of their source exactly (replayed readings?)%s",
+            "%d %s records repeat earlier records of their source (replayed readings?)%s",
             len(repeated),
             layer,
             "" if sources is None else f"; sources: {', '.join(sorted(set(sources))[:10])}",

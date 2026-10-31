@@ -242,7 +242,7 @@ def test_service_flags_a_replayed_record(storage, tmp_path, caplog):
     assert flagged[0]["per_layer"]["sensor"]["strong"] is True
     assert flagged[0]["window_start"] == (T0 + timedelta(minutes=2)).isoformat()
     assert metrics.RECORDS_REPEATED.value(layer="sensor") == 1
-    assert "repeat an earlier record of their source exactly" in caplog.text
+    assert "repeat earlier records of their source (replayed readings?)" in caplog.text
 
 
 def test_service_ignores_repeats_outside_the_training_range(storage, tmp_path):

@@ -35,6 +35,26 @@ Memory is bounded: each judged source keeps the hashes and times of its last
 `lookback` records and of its kept records of the last `long_hours` hours
 (16 bytes each, at most MAX_LONG_ENTRIES of the latter), for at most
 MAX_SOURCES sources per layer, the longest unseen dropped first.
+
+Runs (issue #88). Two replays escape the rule above: one of a source whose
+readings repeat by nature (it is not judged), and one whose copies are
+altered by a step or more of the resolution (no reading repeats). Both copy
+a stretch of the source's records in order, so they are caught as a run:
+consecutive records each matching the record a fixed number of records
+earlier (the offset, 1 to `lookback`), on every field, exactly or within
+`tolerance` resolution steps. A run's score is how many of its records
+change from the one before; records that hold steady add nothing, so a
+source sitting still does not score. The highest score a source's training
+records reach, per offset and either way of matching, is its ceiling; in
+detection a run scoring more than twice it, and at least RUN_MARGIN more,
+is a replay, flagged like a repeat. The margin allows for detection seeing
+far more pairs of records than training did, so chance runs a little
+longer than training's. A
+source is run-judged with at least MIN_RECORDS training records and a
+ceiling of at most MAX_CEILING. Records with the same event time never
+match (a record delivered twice keeps its time). Each run-judged source
+keeps its last `lookback` records' readings on the resolution grid (8 bytes
+a field), for at most RUN_MAX_SOURCES sources per layer.
 """
 
 from collections.abc import Mapping, Sequence
@@ -58,6 +78,22 @@ MAX_LONG_ENTRIES = 50_000
 MIN_RECORDS = 100
 # As history features keep (see protego_cps.processing.features).
 MAX_SOURCES = 10_000
+# Runs: matching within this many resolution steps (REPLAY_TOLERANCE_STEPS) and exactly.
+DEFAULT_TOLERANCE = 4
+MAX_TOLERANCE = 1000
+# A source whose training runs score more than this is not run-judged.
+MAX_CEILING = 50
+# Sources per layer whose last `lookback` readings are kept for the run check.
+RUN_MAX_SOURCES = 1000
+# A run flags when it scores more than twice its ceiling and at least this much more.
+RUN_MARGIN = 2
+
+
+def exceeds(score: int, ceiling: int | None) -> bool:
+    """Whether a run's score marks a replay, against its source's ceiling (see above)."""
+    return ceiling is not None and score > max(2 * ceiling, ceiling + RUN_MARGIN)
+
+
 # A field's resolution: the finest grid step of this share of its readings.
 RESOLUTION_QUANTILE = 0.001
 _HOUR_NS = 3600 * 10**9
@@ -125,6 +161,51 @@ def repeat_flags(keys, times, lookback: int, long_hours: int = 0) -> np.ndarray:
     return np.asarray(flags, dtype=bool)
 
 
+def grid(records: pd.DataFrame, fields: Sequence[str], steps: Sequence[float]) -> np.ndarray:
+    """Readings on the resolution grid, as floats; a missing reading never matches."""
+    rows = np.empty((len(records), len(fields)), dtype=float)
+    for i, f in enumerate(fields):
+        values = (
+            pd.to_numeric(records[f], errors="coerce").to_numpy(dtype=float)
+            if f in records
+            else np.full(len(records), np.nan)
+        )
+        step = steps[i] if i < len(steps) else 0.0
+        rows[:, i] = np.round(values / step) if step > 0 else values
+    return rows
+
+
+def _changes(rows: np.ndarray) -> np.ndarray:
+    """Per record, 1 when it differs from the one before (the first counts as a change)."""
+    change = np.ones(len(rows), dtype=np.int64)
+    if len(rows) > 1:
+        with np.errstate(invalid="ignore"):
+            change[1:] = ~(rows[1:] == rows[:-1]).all(axis=1)
+    return change
+
+
+def run_ceilings(
+    rows: np.ndarray, times: np.ndarray, lookback: int, tolerance: float
+) -> tuple[int, int]:
+    """
+    The highest run score in one source's records, in order, exactly and within
+    `tolerance` grid steps (see the module docstring).
+    """
+    n = len(rows)
+    change = _changes(rows)
+    best = [0, 0]
+    for offset in range(1, min(lookback, n - 1) + 1):
+        with np.errstate(invalid="ignore"):
+            gap = np.abs(rows[offset:] - rows[:-offset]).max(axis=1)
+        other_time = times[offset:] != times[:-offset]
+        for k, limit in enumerate((0.0, tolerance)):
+            match = (gap <= limit) & other_time
+            scored = np.cumsum(change[offset:] * match)
+            score = scored - np.maximum.accumulate(np.where(match, 0, scored))
+            best[k] = max(best[k], int(score.max(initial=0)))
+    return best[0], best[1]
+
+
 def _ordered(records: pd.DataFrame) -> pd.DataFrame:
     columns = [c for c in ("timestamp", "id") if c in records]
     return records.sort_values(columns, kind="stable") if columns else records
@@ -141,33 +222,51 @@ def learn(
     fields: Sequence[str],
     lookback: int,
     long_hours: int = DEFAULT_LONG_HOURS,
+    tolerance: float | None = DEFAULT_TOLERANCE,
 ) -> dict[str, Any]:
     """
     The repeat check, from a model's training records (see the module docstring).
     :return: {"lookback", "long_hours", "steps" (per field), "sources" (sorted
-        judged source ids, at most MAX_SOURCES, those last seen most recently)}.
+        judged source ids, at most MAX_SOURCES, those last seen most recently),
+        "runs": {"tolerance", "ceilings": {source: [exactly, within tolerance],
+        None where it scores above MAX_CEILING}}, for at most RUN_MAX_SOURCES
+        sources; no "runs" when tolerance is None, as before #88}.
     """
     ordered = _ordered(records)
     steps = resolution(ordered, fields)
     keys = record_keys(ordered, fields, steps)
     times = _times(ordered)
     sources = _sources(ordered).to_numpy()
+    readings = grid(ordered, fields, steps)
     judged = []
+    ceilings: dict[str, list[int | None]] = {}
     for source in pd.unique(sources):
         rows = sources == source
         if rows.sum() < MIN_RECORDS:
             continue
         if not repeat_flags(keys[rows], times[rows], lookback, long_hours).any():
             judged.append(str(source))
-    if len(judged) > MAX_SOURCES and "timestamp" in ordered:
+        if tolerance is None:
+            continue
+        found = run_ceilings(readings[rows], times[rows], lookback, tolerance)
+        if any(c <= MAX_CEILING for c in found):
+            ceilings[str(source)] = [c if c <= MAX_CEILING else None for c in found]
+    if "timestamp" in ordered and (len(judged) > MAX_SOURCES or len(ceilings) > RUN_MAX_SOURCES):
         latest = ordered.assign(_source=sources).groupby("_source")["timestamp"].max()
-        judged = list(latest.loc[judged].nlargest(MAX_SOURCES).index)
-    return {
+        if len(judged) > MAX_SOURCES:
+            judged = list(latest.loc[judged].nlargest(MAX_SOURCES).index)
+        if len(ceilings) > RUN_MAX_SOURCES:
+            kept = set(latest.loc[list(ceilings)].nlargest(RUN_MAX_SOURCES).index)
+            ceilings = {s: c for s, c in ceilings.items() if s in kept}
+    learned: dict[str, Any] = {
         "lookback": int(lookback),
         "long_hours": int(long_hours),
         "steps": steps,
         "sources": sorted(judged),
     }
+    if tolerance is not None:
+        learned["runs"] = {"tolerance": tolerance, "ceilings": dict(sorted(ceilings.items()))}
+    return learned
 
 
 def _count(value: Any, low: int, high: int) -> bool:
@@ -178,11 +277,16 @@ def valid(saved: Any) -> bool:
     """
     Whether a model's saved repeat check (see learn) is well formed. Models
     trained before #87 carry only "lookback" and "sources": exact readings,
-    no long horizon.
+    no long horizon; models trained before #88 carry no "runs".
     """
     if not isinstance(saved, Mapping):
         return False
-    if set(saved) not in ({"lookback", "sources"}, {"lookback", "long_hours", "steps", "sources"}):
+    shapes = (
+        {"lookback", "sources"},
+        {"lookback", "long_hours", "steps", "sources"},
+        {"lookback", "long_hours", "steps", "sources", "runs"},
+    )
+    if set(saved) not in shapes or ("runs" in saved and not _valid_runs(saved["runs"])):
         return False
     sources = saved["sources"]
     steps = saved.get("steps", [])
@@ -198,6 +302,71 @@ def valid(saved: Any) -> bool:
             isinstance(s, int | float) and not isinstance(s, bool) and 0 <= s < 1e12 for s in steps
         )
     )
+
+
+def _valid_runs(runs: Any) -> bool:
+    if not isinstance(runs, Mapping) or set(runs) != {"tolerance", "ceilings"}:
+        return False
+    tolerance, ceilings = runs["tolerance"], runs["ceilings"]
+    return (
+        isinstance(tolerance, int | float)
+        and not isinstance(tolerance, bool)
+        and 0 <= tolerance <= MAX_TOLERANCE
+        and isinstance(ceilings, Mapping)
+        and len(ceilings) <= RUN_MAX_SOURCES
+        and all(
+            isinstance(source, str)
+            and isinstance(pair, list)
+            and len(pair) == 2
+            and all(c is None or _count(c, 0, MAX_CEILING) for c in pair)
+            for source, pair in ceilings.items()
+        )
+    )
+
+
+class _Runs:
+    """One source's last `lookback` readings on the grid, and the current run on each offset."""
+
+    __slots__ = ("rows", "times", "size", "position", "previous", "scores", "seen")
+
+    def __init__(self, lookback: int, fields: int, seen: int):
+        self.rows = np.zeros((lookback, fields), dtype=float)
+        self.times = np.zeros(lookback, dtype=np.int64)
+        self.size = 0
+        self.position = 0
+        self.previous: np.ndarray | None = None
+        # Per offset (1 to lookback), the score of the run ending at the last record,
+        # exactly and within the tolerance.
+        self.scores = np.zeros((2, lookback), dtype=np.int64)
+        self.seen = seen
+
+    def add(self, row: np.ndarray, time: int, tolerance: float) -> tuple[int, int]:
+        """Add a record; :return: the highest run score now, exactly and within tolerance."""
+        lookback = len(self.times)
+        change = 1
+        if self.previous is not None:
+            with np.errstate(invalid="ignore"):
+                change = int(not (row == self.previous).all())
+        offsets = np.arange(1, self.size + 1)
+        earlier = (self.position - offsets) % lookback
+        with np.errstate(invalid="ignore"):
+            gap = np.abs(self.rows[earlier] - row).max(axis=1) if self.size else np.zeros(0)
+        other_time = self.times[earlier] != time
+        best = [0, 0]
+        for k, limit in enumerate((0.0, tolerance)):
+            match = (gap <= limit) & other_time
+            # A run on offset d pairs each record with the one d earlier, so the
+            # new record continues the run its predecessor had on the same offset.
+            current = np.where(match, self.scores[k, : self.size] + change, 0)
+            self.scores[k, : self.size] = current
+            self.scores[k, self.size :] = 0
+            best[k] = int(current.max(initial=0))
+        self.rows[self.position] = row
+        self.times[self.position] = time
+        self.position = (self.position + 1) % lookback
+        self.size = min(self.size + 1, lookback)
+        self.previous = row.copy()
+        return best[0], best[1]
 
 
 class _Memory:
@@ -272,9 +441,11 @@ class _Memory:
 class RepeatTracker:
     """The recent records of each judged source, per layer, to flag repeats."""
 
-    def __init__(self, max_sources: int = MAX_SOURCES):
+    def __init__(self, max_sources: int = MAX_SOURCES, run_max_sources: int = RUN_MAX_SOURCES):
         self.max_sources = max_sources
+        self.run_max_sources = run_max_sources
         self._rings: dict[str, dict[str, _Memory]] = {}
+        self._runs: dict[str, dict[str, _Runs]] = {}
         self._clock = 0
 
     def check(
@@ -292,6 +463,10 @@ class RepeatTracker:
         flags = np.zeros(len(records), dtype=bool)
         if saved is None or records.empty:
             return flags
+        runs = saved.get("runs")
+        in_runs = np.zeros(len(records), dtype=bool)
+        if runs and runs["ceilings"] and saved.get("steps") and len(saved["steps"]) == len(fields):
+            in_runs = self._check_runs(layer, records, fields, saved, runs)
         judged = set(saved["sources"])
         lookback = int(saved["lookback"])
         long_hours = int(saved.get("long_hours", 0))
@@ -325,4 +500,43 @@ class RepeatTracker:
                 : len(rings) - self.max_sources
             ]:
                 del rings[source]
+        return flags | in_runs
+
+    def _check_runs(self, layer, records, fields, saved, runs) -> np.ndarray:
+        """Flag records that end a run scoring above their source's ceilings."""
+        flags = np.zeros(len(records), dtype=bool)
+        ceilings = runs["ceilings"]
+        tolerance = float(runs["tolerance"])
+        lookback = int(saved["lookback"])
+        readings = grid(records, fields, saved["steps"])
+        times = _times(records)
+        sources = _sources(records).to_numpy()
+        memories = self._runs.setdefault(layer, {})
+        order = np.argsort(
+            records["id"].to_numpy() if "id" in records else np.arange(len(records)),
+            kind="stable",
+        )
+        for i in order:
+            source = str(sources[i])
+            limits = ceilings.get(source)
+            if limits is None:
+                continue
+            memory = memories.get(source)
+            if (
+                memory is None
+                or len(memory.times) != lookback
+                or memory.rows.shape[1] != len(fields)
+            ):
+                memory = memories[source] = _Runs(lookback, len(fields), self._clock)
+            self._clock += 1
+            memory.seen = self._clock
+            scores = memory.add(readings[i], int(times[i]), tolerance)
+            flags[i] = any(
+                exceeds(score, limit) for score, limit in zip(scores, limits, strict=True)
+            )
+        if len(memories) > self.run_max_sources:
+            for source in sorted(memories, key=lambda s: memories[s].seen)[
+                : len(memories) - self.run_max_sources
+            ]:
+                del memories[source]
         return flags
