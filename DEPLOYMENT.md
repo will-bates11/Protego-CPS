@@ -235,6 +235,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `TRAIN_MAX_THRESHOLD_RISE` | How many times further from normal a retrained deviation model's threshold may lie than the model's in service before `protego-cps train` refuses it (see "Training"; `--accept-threshold-change` overrides it once) | 10 |
 | `TRAINING_RANGE_WARN_SHARE` | Share of a source's records outside the model's training range, over `TRAINING_RANGE_WARN_MINUTES`, at which the detection service warns about the source (0.01-1); see "Outside the training range" | 0.5 |
 | `TRAINING_RANGE_WARN_MINUTES` | The period of a source's event time that share is measured over (1-10080) | 60 |
+| `REPLAY_LOOKBACK_RECORDS` | How many of a source's previous records `protego-cps train` learns from, and the detection service compares a record with, to flag replayed readings (0-10000; 0 turns it off for models trained with it); see "Replayed readings" | 600 |
 | `SILENCE_WINDOWS` | Correlation windows a source must send nothing in a layer, while records keep arriving from other sources or its other layers, to be reported silent (0-1000; 0 turns it off); see "Sources that go silent" | 2 |
 | `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service); 0 keeps everything | 0 |
 | `STATUS_BIND` | Address for the status endpoints | 127.0.0.1 |
@@ -336,6 +337,7 @@ Metrics (all prefixed `protego_`):
 | `messages_consumed_total`, `records_stored_total` | layer | Ingestion throughput |
 | `records_duplicate_total` | layer | Redelivered messages already stored |
 | `event_times_replaced_total` | layer, reason | Records stored at the ingest time because their event time was more than `INGEST_MAX_PAST_SKEW_SECONDS` before it (`past`) or five minutes after it (`future`): check the producers' clocks |
+| `records_repeated_total` | layer | Records repeating an earlier record of their source exactly (see "Replayed readings"): investigate the sources the warning names |
 | `records_late_total` | layer | Records kept with an event time more than one correlation window before ingestion |
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
@@ -389,7 +391,7 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "window_end": "2026-01-01T12:01:00",
   "layers": ["sensor", "network", "application"],
   "silent_layers": [],
-  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "record_ids": [1042]}},
+  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "record_ids": [1042]}},
   "model_versions": {"sensor": "2026-01-01T00:00:05"},
   "model_runs": {"sensor": "3f6c1e..."},
   "incident_id": "9a40d2...",
@@ -492,7 +494,7 @@ Calibration holds out the last 20% of each source's training records in time, no
 
 Use one feature definition per group of tags that belong together. With relations, a group can be a whole plant whose stages are coupled: on HAI, one relation model with lag features over all four stages' tags detected more attacks than one per stage, at about half the false alarms (see "What this shows" under "Evaluation on public datasets"), because a tag is often best predicted from another stage's. Its cost grows with the square of the number of tags and their earlier values, and a definition holds at most 128 fields. For plant tags, relations with lag features (see "With earlier values (dynamics)") and `DETECTOR_CONTAMINATION=0.00003` were the most dependable across the public datasets, including held-out ones: they detected the most, or nearly the most, at one to three false alarm episodes a day, and did not fail where values alone worked. Keep their default check of the training regime (see "Outside the training regime"). Judging each tag by its own range alone (no `relations`) is simpler but detected far fewer attacks on HAI 22.04 and 23.05 and flagged 9% of normal Tennessee Eastman readings. Whatever the model, check the share of records it flags on recent normal data from the plant before relying on it. One deviation model over every tag of a plant with history features can fail: on HAI it detected nothing, because one tag that varies more in the held-out period than before sets the threshold for all. Stages with different tags currently need separate feature definitions, that is separate deployments (#53).
 
-The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did. Without history features a record's score depends only on that record; with them, also on its source's earlier records. The signed manifest next to it records the layer, device class (none for shared models), feature definition and names, detector settings, calibration, the range of each field in training (see "Outside the training range"), and the id and time range of the training records. Loading a model for the wrong layer, or one trained with a different feature definition, is refused with a message listing both feature sets and asking to retrain.
+The whole pipeline is fitted at training time and saved together, so detection transforms new records exactly as training did. Without history features a record's score depends only on that record; with them, also on its source's earlier records. The signed manifest next to it records the layer, device class (none for shared models), feature definition and names, detector settings, calibration, the range of each field in training (see "Outside the training range"), the sources whose replayed readings are flagged (see "Replayed readings"), and the id and time range of the training records. Loading a model for the wrong layer, or one trained with a different feature definition, is refused with a message listing both feature sets and asking to retrain.
 
 ### Outside the training range
 
@@ -514,6 +516,21 @@ A warned source may be an attack that drives readings out of range, or the plant
 Relation models check their own regime on the records their relations were fitted on (the first 80% of training in time, for the deviation detector), including the earlier values of lag features, so they can judge more records by their values than this count suggests: on HAI 21.03's stage P2, 13% of normal readings against 0.4% outside the training range. This is deliberate (#73). Computing the regime on all training records and on the fields only brings P2 down to 0.4%, and with `dynamics` detected more attacks on HAI 20.07 (66% against 53%), HAI 21.03 (94% against 84%) and BATADAL (5 of 7 against 4), the same on HAI 22.04 and Tennessee Eastman; but it halved detection on HAI 23.05 (21% against 42%), with more false alarm episodes there and on HAI 20.07. On HAI 23.05 under 1% of normal readings are judged by their values either way: the check on earlier values pays off during attacks, when it is what sends attacked records to be judged by their values.
 
 Models trained before the range was recorded keep working and report nothing outside it; the service logs once that retraining enables the count. `protego-cps evaluate --dataset` reports the share of normal test readings outside the training range as `normal_outside_training`.
+
+### Replayed readings
+
+An attacker who reports an earlier normal record of a source, copied, instead of what is happening, is invisible to every model in that layer: the copy looks normal. Readings of most sources carry measurement noise, so once anything has changed they never repeat exactly; a source with few, quantised or discrete readings (valve states, setpoints) repeats them as a matter of course.
+
+So `protego-cps train` learns, per model, which sources to judge: those with at least 100 training records of which none repeats one of the source's previous `REPLAY_LOOKBACK_RECORDS` (default 600) records after its readings changed. The judged sources (at most 10,000) and the lookback are signed with the model. The detection service then flags a record of a judged source as repeated when its readings (the layer's fields, exactly) equal one of the source's previous 600 records but not the record just before it (a reading that holds steady is not a replay), and lie within the model's training range: a replayed record is a copy of normal operation, and operation the model never saw is reported as outside the training range instead. A repeated record is a strong anomaly in its layer, so it makes the layer significant in its window; the finding's per-layer `repeated` counts such records. `protego_records_repeated_total{layer}` counts them, and each detection cycle with any logs one warning naming the sources.
+
+Measured on the public datasets (each process stage a source, judged on its training data, the test data compared after it): the stages with continuous readings were judged and none of HAI 20.07 to 23.05's normal test readings, nor Tennessee Eastman's or SKAB's, was flagged; HAI's stage P3 and two of HAI 23.05's three extra stages (two or three tags each), and BATADAL's valve stage, repeat in training and are not judged. BATADAL's pump stage (15 tags, hourly) flagged 6 normal readings in 174 days. SKAB's test runs repeat often, but outside its training range, where they are not flagged.
+
+Limits:
+
+- Only exact copies of one of the last 600 records are flagged. A replay of older records, or one shifted or rescaled slightly, is not; nor is a source that is not judged, including one first seen after training (retrain to judge it).
+- Each judged source keeps the hashes of its last records, 8 bytes each (4.8 KB at the default), for at most 10,000 sources per layer. After a restart they are loaded again from the stored records, as history features are.
+- A model trained before this check, or with `REPLAY_LOOKBACK_RECORDS=0`, judges no source.
+- A producer that sends a record again as a new message, after other records of its source, makes it a repeat. Kafka's own redelivery is not, since it keeps the message's coordinates and is stored once (see "Ingestion and storage").
 
 ## Measurement fields and features
 
@@ -643,7 +660,7 @@ services:
 Records are grouped into windows of `CORRELATION_WINDOW_SECONDS`, aligned to the Unix epoch, by event time; windows are fixed unless `CORRELATION_MODE=sliding` (see "Tumbling and sliding windows" below). Within a window, a layer is significant when either:
 
 - **Its anomaly count is unlikely for its record count.** The binomial probability of seeing that many false positives among the window's records is at most `CORRELATION_ALPHA`. The layer's false positive rate is measured when the model is trained, on the last 20% of the training data in time, held out from fitting. With the deviation detector's defaults (0.0003 of records flagged, `CORRELATION_ALPHA` 1e-9) a window of 60 records needs five anomalous records, and a window of 5 or 12 records three or four: a finding needs a deviation that persists over several readings, or one strong anomaly. With `auto` (the Isolation Forest default) the count must be at least as surprising as a single false positive: one anomalous record in a sparse window is enough, and a window of 60 records needs about four.
-- **One record is a strong anomaly.** For the deviation detector, it deviates twice as far as any held-out training record; for the other detectors, its score is at or below the `DETECTOR_STRONG_QUANTILE` quantile of the training scores. A single severe anomaly is not lost in a busy window.
+- **One record is a strong anomaly.** For the deviation detector, it deviates twice as far as any held-out training record; for the other detectors, its score is at or below the `DETECTOR_STRONG_QUANTILE` quantile of the training scores. A single severe anomaly is not lost in a busy window. A record flagged as a replayed reading counts as one too (see "Replayed readings").
 
 Each window with a significant layer becomes a finding with the layers involved and, per layer, the anomaly count, record count, lowest score, tail probability, strong flag and up to 100 record ids. Severity is `high` when all three layers are significant, `medium` for two, and `low` for one; layers in which the source has gone silent count too (see "Sources that go silent"). A finding is `correlated` when at least `CORRELATION_MIN_LAYERS` layers are significant. Windows whose anomalies are consistent with ordinary false positives produce no finding.
 
@@ -880,7 +897,7 @@ Every scenario runs the detection service itself, on an in-memory store, over a 
 |---|---|---|---|
 | none | | 16, two windows after the attack began (median) | |
 | `poisoned_training` | the attack's records make up 0.1%, 0.5%, 1% and 5% of the training records: retraining with a clean model in service, as `protego-cps train` does; retraining with `--no-screen`; a first training | 16 each (every attack record screened out); 16 each (the threshold check refused the new models); 16, 0, 0, 0 | #80 (done) |
-| `replay` | the attacked source reports exact copies of its earlier normal records in the sensor layer; in the sensor and network layers | 16; 0 | #82 |
+| `replay` | the attacked source reports exact copies of its earlier normal records in the sensor layer; in the sensor and network layers | 16; 16, the copies flagged as repeats (0 without that) | #82 (done) |
 | `timestamp_manipulation` | attack records held back 5 windows and stamped with their real time; each layer's record stamped one window apart; stamped 30 days earlier | 16, four windows later; 0; 16, stored at their arrival (with `INGEST_MAX_PAST_SKEW_SECONDS=0`, in windows a month ago) | #81, #85 (done) |
 | `source_spoofing` | extra normal records written under the attacked source's id, 1, 4 and 16 times its own: against the standard attack; against a sustained moderate one (every record anomalous at 0.07 of the standard distance from normal; 13 without dilution) | 16, 16, 16; 7, 3, 3 | #83 |
 | `low_and_slow` | each layer's anomaly 0.5, 0.75, 1 and 2 windows after the previous one, tumbling windows; sliding windows; anomalies scaled to 0.25, 0.1 and 0.05 of the standard attack | 16, 8, 0, 0; 16, 16, 0, 0; 16, 10, 0 | #81 |
@@ -892,6 +909,7 @@ What is defended:
 - Redelivered and duplicated messages, and records that arrive out of order or late: late records are correlated into the stored finding as revisions (see "Finding identity and revisions"), so holding an attack's records back delays its detection without hiding it.
 - Strong anomalies cannot be diluted: one is significant in its window however many records the window holds.
 - One layer is enough to lose: two layers carry a correlated finding.
+- Exact copies of a source's recent records: since #82 they are flagged as repeats and count as strong anomalies (see "Replayed readings"), so replaying two layers no longer hides the attack. No other scenario flagged a repeat, duplicated records included, since each duplicate follows its original directly.
 - A source that stops sending in a layer, or altogether, while the pipeline keeps delivering: since #84 the silence is reported and raises the severity of the source's findings (see "Sources that go silent"). It was reported for every attack on a source learned before the attack: for 7 of the 16. The other 9 are on the three sources first attacked within their first 30 windows, which learned that three-window gap as normal and are reported only for silences of six windows or more. No other scenario reported a silence.
 - Event times far from the ingest time: since #85 they are replaced with it, so a backdated attack is reported now, in a current window (see "Ingestion and storage").
 
@@ -899,7 +917,7 @@ What is not:
 
 - A first training on a window with a few attack records blinds the model to that attack: the threshold is set by the most extreme held-out training record. Retraining is guarded since #80 (see "Training"), but the first training is not: train it on data known to be clean.
 - An attack whose layers fall in different windows, by spreading it over time or by stamping each layer into a different window, is never correlated (#81); sliding windows help up to about three quarters of a window.
-- Replayed readings look normal (#82); exact repeats are easy to recognise on this plant, but real readings repeat legitimately more often.
+- Replays other than exact copies of a source's recent records: older ones, slightly altered ones, or from a source whose readings repeat by nature (see "Replayed readings").
 - `source_id` comes from the message, so any producer allowed on a topic can dilute or impersonate any source (#83). Restrict who can write to the topics.
 - Within `INGEST_MAX_PAST_SKEW_SECONDS`, event times are trusted: records stamped up to a day back are correlated in those windows, as late records with revisions.
 

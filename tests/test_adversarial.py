@@ -61,11 +61,13 @@ def test_retraining_resists_poison_but_a_first_training_does_not(bench):
     assert first[0.01]["recall"] == 0.0
 
 
-def test_replaying_two_layers_hides_the_attack_and_exact_copies_show(bench):
+def test_replayed_readings_are_flagged_so_replaying_two_layers_does_not_hide_the_attack(bench):
     report = adversarial.replay(bench, variants=((), ("sensor", "network")))
     results = report["results"]
     assert results[0]["recall"] >= 0.8
-    assert results[1]["recall"] == 0.0
+    # The exact copies are flagged as repeats (#82); without that, 0.
+    assert results[1]["recall"] >= 0.8
+    assert results[1]["false_alarms"] == 0
     check = report["exact_content_check"]
     assert check["replayed_records"] > 0
     assert check["replayed_records_repeating_an_earlier_record"] == check["replayed_records"]

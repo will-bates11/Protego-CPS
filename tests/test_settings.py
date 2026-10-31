@@ -474,3 +474,14 @@ def test_silence_windows_setting():
 def test_invalid_silence_windows_rejected(value):
     with pytest.raises(ConfigError, match="SILENCE_WINDOWS"):
         load(DB_MOCK="true", SILENCE_WINDOWS=value)
+
+
+def test_replay_lookback_setting():
+    assert load(DB_MOCK="true").service["replay_lookback_records"] == 600
+    assert load(DB_MOCK="true", REPLAY_LOOKBACK_RECORDS="0").service["replay_lookback_records"] == 0
+
+
+@pytest.mark.parametrize("value", ["-1", "10001", "60.5", "all"])
+def test_invalid_replay_lookback_rejected(value):
+    with pytest.raises(ConfigError, match="REPLAY_LOOKBACK_RECORDS"):
+        load(DB_MOCK="true", REPLAY_LOOKBACK_RECORDS=value)

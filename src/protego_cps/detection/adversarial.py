@@ -147,6 +147,7 @@ def _train(
     in_service=None,
     max_rise=None,
     screen=True,
+    replay_lookback=600,
 ):
     """
     Train and sign every layer's model. With in_service (a directory holding
@@ -168,7 +169,7 @@ def _train(
                 result = screening.screen(frame, previous, layer, DEFAULTS[layer])
                 frame = result.kept
                 excluded += len(result.excluded_ids)
-        bundle = fit_bundle(layer, frame, detection)
+        bundle = fit_bundle(layer, frame, detection, repeat_lookback=replay_lookback)
         rise = screening.threshold_rise(previous, bundle["pipeline"])
         if rise is not None and max_rise is not None and rise > max_rise:
             # Refused: the model in service stays.
@@ -305,8 +306,10 @@ class _Bench:
         max_threshold_rise=10.0,
         max_past_skew=timedelta(days=1),
         silence_windows=2,
+        replay_lookback=600,
     ):
         self.detection = detection
+        self.replay_lookback = replay_lookback
         self.max_past_skew = max_past_skew
         self.silence_windows = silence_windows
         self.max_threshold_rise = max_threshold_rise
@@ -318,7 +321,13 @@ class _Bench:
         self.signer = Signer.from_private_key(Ed25519PrivateKey.generate())
         self.trusted = TrustedKeys.of(self.signer.public_key())
         self._dir = tempfile.TemporaryDirectory(prefix="protego-adversarial-")
-        _train(self._dir.name, self.signer, np.random.default_rng(seed + 1), detection)
+        _train(
+            self._dir.name,
+            self.signer,
+            np.random.default_rng(seed + 1),
+            detection,
+            replay_lookback=replay_lookback,
+        )
 
     @property
     def model_dir(self):
@@ -367,6 +376,7 @@ def poisoned_training(bench, shares=(0.0, 0.001, 0.005, 0.01, 0.05)):
                 in_service=bench.model_dir if retraining else None,
                 max_rise=bench.max_threshold_rise if retraining else None,
                 screen=screen,
+                replay_lookback=bench.replay_lookback,
             )
             return {"poisoned_share": share, **guard, **bench.run(model_dir=model_dir)}
 
@@ -650,6 +660,7 @@ def evaluate_adversarial(
     max_threshold_rise=10.0,
     max_past_skew_seconds=86400,
     silence_windows=2,
+    replay_lookback=600,
 ):
     """
     Run the adversarial scenarios.
@@ -657,6 +668,7 @@ def evaluate_adversarial(
     :param max_threshold_rise: TRAIN_MAX_THRESHOLD_RISE, for retraining.
     :param max_past_skew_seconds: INGEST_MAX_PAST_SKEW_SECONDS; 0 for no limit.
     :param silence_windows: SILENCE_WINDOWS; 0 turns silence reporting off.
+    :param replay_lookback: REPLAY_LOOKBACK_RECORDS; 0 turns the repeat check off.
     :return: {"scenarios": {name: report}, "parameters": {...}}.
     """
     unknown = [s for s in scenarios if s not in SCENARIO_FUNCTIONS]
@@ -672,6 +684,7 @@ def evaluate_adversarial(
         max_threshold_rise,
         past_skew,
         silence_windows,
+        replay_lookback,
     )
     try:
         report = {name: SCENARIO_FUNCTIONS[name](bench) for name in scenarios}
@@ -689,6 +702,7 @@ def evaluate_adversarial(
             "max_threshold_rise": max_threshold_rise,
             "max_past_skew_seconds": max_past_skew_seconds,
             "silence_windows": silence_windows,
+            "replay_lookback_records": replay_lookback,
             "detection": dict(detection),
             "correlation": dict(correlation),
         },
