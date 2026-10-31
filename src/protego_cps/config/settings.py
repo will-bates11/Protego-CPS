@@ -361,6 +361,9 @@ def _service(env):
         # Hours of each source's records, one in 16 kept, that a record is also
         # compared with; 0 compares the last REPLAY_LOOKBACK_RECORDS only.
         "replay_long_hours": _int(env, "REPLAY_LONG_HOURS", 24, 0, 168),
+        # Resolution steps within which a run of records matching an earlier run
+        # of its source counts as a replay; 0 matches exactly only.
+        "replay_tolerance_steps": _float(env, "REPLAY_TOLERANCE_STEPS", 4.0, 0.0, 1000.0),
     }
 
 

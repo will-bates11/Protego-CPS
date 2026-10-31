@@ -292,6 +292,7 @@ def train_layer(
     provenance: dict[str, Any] | None = None,
     repeat_lookback: int = repeats.DEFAULT_LOOKBACK,
     repeat_long_hours: int = repeats.DEFAULT_LONG_HOURS,
+    repeat_tolerance: float | None = repeats.DEFAULT_TOLERANCE,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
@@ -307,6 +308,7 @@ def train_layer(
         provenance=provenance,
         repeat_lookback=repeat_lookback,
         repeat_long_hours=repeat_long_hours,
+        repeat_tolerance=repeat_tolerance,
     )
     save_bundle(bundle, model_path, signer)
     return bundle
@@ -327,6 +329,7 @@ def fit_bundle(
     provenance: dict[str, Any] | None = None,
     repeat_lookback: int = repeats.DEFAULT_LOOKBACK,
     repeat_long_hours: int = repeats.DEFAULT_LONG_HOURS,
+    repeat_tolerance: float | None = repeats.DEFAULT_TOLERANCE,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline, without saving it.
@@ -338,6 +341,8 @@ def fit_bundle(
         flag replayed readings (see protego_cps.detection.repeats); 0 flags none.
     :param repeat_long_hours: Hours of each source's records, sampled, it is
         also compared with; 0 compares the last repeat_lookback records only.
+    :param repeat_tolerance: Resolution steps within which runs of records match
+        an earlier run (see protego_cps.detection.repeats); None leaves runs out.
     :param records: Stored records for the layer (id, timestamp and fields).
     :param detection: DETECTION settings dict.
     :param device_class: The device class the records belong to, or None for
@@ -372,7 +377,7 @@ def fit_bundle(
     }
     if repeat_lookback:
         bundle["repeats"] = repeats.learn(
-            records, list(features.fields), repeat_lookback, repeat_long_hours
+            records, list(features.fields), repeat_lookback, repeat_long_hours, repeat_tolerance
         )
     if provenance is not None:
         bundle["provenance"] = provenance

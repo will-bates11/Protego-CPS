@@ -80,6 +80,14 @@ def test_replayed_readings_are_flagged_so_replaying_two_layers_does_not_hide_the
         assert variants[(kind, True)]["recall"] >= 0.8, kind
         assert variants[(kind, True)]["false_alarms"] == 0, kind
     assert variants[("altered", False)]["recall"] == 0.0
+    # Copies moved by a few resolution steps, and replays of a plant whose readings
+    # repeat by nature: caught by runs (#88). In this short plant, early attacks copy
+    # from near its start, where copies can include anomalies, so the check before
+    # runs finds some; over 240 windows it finds few (DEPLOYMENT.md).
+    for kind in ("altered_steps", "repetitive"):
+        assert variants[(kind, True)]["recall"] >= 0.8, kind
+        assert variants[(kind, True)]["false_alarms"] == 0, kind
+        assert variants[(kind, True)]["recall"] > variants[(kind, False)]["recall"], kind
     check = report["exact_content_check"]
     assert check["replayed_records"] > 0
     assert check["replayed_records_repeating_an_earlier_record"] == check["replayed_records"]

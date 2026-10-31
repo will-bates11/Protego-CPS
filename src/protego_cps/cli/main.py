@@ -368,6 +368,7 @@ def train_models(
             provenance=origin(layer, frame, skipped, model_class, screened),
             repeat_lookback=SERVICE["replay_lookback_records"],
             repeat_long_hours=SERVICE["replay_long_hours"],
+            repeat_tolerance=SERVICE["replay_tolerance_steps"],
         )
         rise = screening.threshold_rise(previous, bundle["pipeline"])
         if rise is not None and rise > SERVICE["train_max_threshold_rise"]:

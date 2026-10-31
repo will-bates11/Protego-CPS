@@ -509,6 +509,21 @@ def test_replay_long_hours_setting():
     assert load(DB_MOCK="true", REPLAY_LONG_HOURS="0").service["replay_long_hours"] == 0
 
 
+def test_replay_tolerance_setting():
+    def tolerance(**env):
+        return load(DB_MOCK="true", **env).service["replay_tolerance_steps"]
+
+    assert tolerance() == 4.0
+    assert tolerance(REPLAY_TOLERANCE_STEPS="0") == 0
+    assert tolerance(REPLAY_TOLERANCE_STEPS="2.5") == 2.5
+
+
+@pytest.mark.parametrize("value", ["-1", "1001", "nan", "steps"])
+def test_invalid_replay_tolerance_rejected(value):
+    with pytest.raises(ConfigError, match="REPLAY_TOLERANCE_STEPS"):
+        load(DB_MOCK="true", REPLAY_TOLERANCE_STEPS=value)
+
+
 @pytest.mark.parametrize("value", ["-1", "169", "1.5", "day"])
 def test_invalid_replay_long_hours_rejected(value):
     with pytest.raises(ConfigError, match="REPLAY_LONG_HOURS"):

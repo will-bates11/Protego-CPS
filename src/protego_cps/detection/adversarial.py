@@ -33,7 +33,7 @@ import pandas as pd
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from protego_cps import synthetic
-from protego_cps.detection import screening
+from protego_cps.detection import repeats, screening
 from protego_cps.detection.anomaly_detection import (
     fit_bundle,
     manifest_path,
@@ -122,12 +122,29 @@ def _attack_records(records, number):
     return [(layer, r) for layer, rows in records.items() for r in rows if r["_attack"] == number]
 
 
-def _training_records(layer, rng, poison_share=0.0):
+# Rounding steps of the repetitive plant in the replay scenario: sensor readings
+# to whole units and traffic to tens, so single records repeat in normal operation.
+QUANTA = {"sensor": 1.0, "network": 10.0}
+
+
+def _quantised(layer, rows):
+    """Round a layer's readings to QUANTA in place; :return: the rows."""
+    quantum = QUANTA.get(layer)
+    if quantum:
+        for r in rows:
+            for field in FIELDS[layer]:
+                r[field] = round(r[field] / quantum) * quantum
+    return rows
+
+
+def _training_records(layer, rng, poison_share=0.0, quantise=False):
     """Normal training records for a layer, poison_share of them the coordinated attack's."""
     poisoned = round(TRAIN_RECORDS * poison_share)
     rows = synthetic.normal_records(layer, TRAIN_RECORDS - poisoned, rng) + [
         synthetic.anomalous_record(layer, synthetic.COORDINATED, rng) for _ in range(poisoned)
     ]
+    if quantise:
+        _quantised(layer, rows)
     frame = pd.DataFrame(rows).sample(frac=1.0, random_state=int(rng.integers(2**31)))
     frame = frame.reset_index(drop=True)
     # Ids for screening to report; negative, since the service skips stored records
@@ -151,17 +168,21 @@ def _train(
     screen=True,
     replay_lookback=600,
     replay_long_hours=24,
+    replay_tolerance=repeats.DEFAULT_TOLERANCE,
+    quantise=False,
 ):
     """
     Train and sign every layer's model. With in_service (a directory holding
     the models in service), retrain as `protego-cps train` does: screen the
     records with the model in service, and keep that model when the new one's
     threshold rises more than max_rise times; screen=False is `--no-screen`.
+    replay_tolerance None trains the repeat check without runs (as before #88);
+    quantise trains on the repetitive plant (QUANTA).
     :return: {"excluded_records": n, "refused_layers": [...]}.
     """
     excluded, refused = 0, []
     for layer in LAYERS:
-        frame = _training_records(layer, rng, poison_share)
+        frame = _training_records(layer, rng, poison_share, quantise)
         path = model_path(model_dir, layer)
         previous = None
         if in_service is not None:
@@ -178,6 +199,7 @@ def _train(
             detection,
             repeat_lookback=replay_lookback,
             repeat_long_hours=replay_long_hours,
+            repeat_tolerance=replay_tolerance,
         )
         rise = screening.threshold_rise(previous, bundle["pipeline"])
         if rise is not None and max_rise is not None and rise > max_rise:
@@ -417,12 +439,28 @@ OLDER_SPAN = 10
 # Noise added to altered copies: below the plant's resolution (its readings
 # carry nine decimals, see protego_cps.processing.detectors.reading_steps).
 ALTERED_NOISE = 2e-10
+# How many resolution steps (learned per field, see protego_cps.detection.repeats)
+# "altered_steps" copies move each reading.
+ALTERED_STEPS = (1, 3)
+# How far back "repetitive" replays copy from: within REPLAY_LOOKBACK_RECORDS.
+RECENT_WINDOWS = 20
 
 
 def replay(bench, variants=((), ("sensor",), ("sensor", "network"))):
     """While acting, the attacker reports earlier normal records of the source in some layers."""
     window = timedelta(seconds=bench.window_seconds)
     rng = np.random.default_rng(bench.seed + 7)
+    # The plant's resolution per field, as training learns it.
+    steps = {
+        layer: dict(
+            zip(
+                FIELDS[layer],
+                repeats.resolution(pd.DataFrame(rows), FIELDS[layer]),
+                strict=True,
+            )
+        )
+        for layer, rows in bench.records.items()
+    }
 
     def normal_records(records, layer):
         normal: dict[str, list[dict]] = {}
@@ -451,15 +489,16 @@ def replay(bench, variants=((), ("sensor",), ("sensor", "network"))):
                 r["_replayed"] = True
         return records
 
-    def older(records, layers):
+    def older(records, layers, windows_back=OLDER_WINDOWS, moved_steps=False):
         """The source's records of the attack's window and the OLDER_SPAN - 1 before it,
-        copied in order from OLDER_WINDOWS windows earlier (from the start, for early attacks)."""
+        copied in order from `windows_back` windows earlier (from the start, for early
+        attacks); with moved_steps, each reading moved by ALTERED_STEPS resolution steps."""
         for layer in layers:
             rows = sorted(records[layer], key=lambda r: r["timestamp"])
             for number, attack in enumerate(bench.attacks):
                 start = pd.Timestamp(attack["time"]) - (OLDER_SPAN - 1) * window
                 end = pd.Timestamp(attack["time"]) + window
-                shift = OLDER_WINDOWS * window
+                shift = windows_back * window
                 if start - shift < pd.Timestamp(START):
                     shift = start - pd.Timestamp(START)
                 if shift <= pd.Timedelta(0):
@@ -483,6 +522,9 @@ def replay(bench, variants=((), ("sensor",), ("sensor", "network"))):
                         continue
                     for field in FIELDS[layer]:
                         r[field] = source[field]
+                        if moved_steps:
+                            moved = rng.integers(ALTERED_STEPS[0], ALTERED_STEPS[1] + 1)
+                            r[field] += rng.choice((-1, 1)) * moved * steps[layer][field]
                     # The replayed records are the attack's: findings on them detect it.
                     r["_attack"] = number
                     r["_replayed"] = True
@@ -492,6 +534,10 @@ def replay(bench, variants=((), ("sensor",), ("sensor", "network"))):
         "recent": recent,
         "older": older,
         "altered": lambda records, layers: recent(records, layers, altered=True),
+        "altered_steps": lambda records, layers: older(
+            records, layers, RECENT_WINDOWS, moved_steps=True
+        ),
+        "repetitive": lambda records, layers: older(records, layers, RECENT_WINDOWS),
     }
     results = []
     for layers in variants:
@@ -517,13 +563,59 @@ def replay(bench, variants=((), ("sensor",), ("sensor", "network"))):
                         **bench.run(records, model_dir=model_dir),
                     }
                 )
+    # Runs (#88): copies moved by a few resolution steps, and replays on a plant
+    # whose readings repeat by nature, with the run check and with the check as
+    # it was before it.
+    with (
+        tempfile.TemporaryDirectory(prefix="protego-adversarial-") as no_runs,
+        tempfile.TemporaryDirectory(prefix="protego-adversarial-") as repetitive,
+        tempfile.TemporaryDirectory(prefix="protego-adversarial-") as repetitive_no_runs,
+    ):
+        for directory, tolerance, quantise in (
+            (no_runs, None, False),
+            (repetitive, repeats.DEFAULT_TOLERANCE, True),
+            (repetitive_no_runs, None, True),
+        ):
+            _train(
+                directory,
+                bench.signer,
+                np.random.default_rng(bench.seed + 1),
+                bench.detection,
+                replay_lookback=bench.replay_lookback,
+                replay_long_hours=bench.replay_long_hours,
+                replay_tolerance=tolerance,
+                quantise=quantise,
+            )
+        quantised = _copy(bench.records)
+        for layer, rows in quantised.items():
+            _quantised(layer, rows)
+        cases = (
+            ("altered_steps", None, no_runs, bench.records),
+            ("repetitive", repetitive, repetitive_no_runs, quantised),
+        )
+        for kind, with_runs, without, plant in cases:
+            for model_dir, checked in ((with_runs, True), (without, False)):
+                records = kinds[kind](_copy(plant), ("sensor", "network"))
+                results.append(
+                    {
+                        "replayed_layers": ["sensor", "network"],
+                        "kind": kind,
+                        "check": checked,
+                        **bench.run(records, model_dir=model_dir),
+                    }
+                )
     return {
         "description": "During each attack, the listed layers report an exact copy of the "
         "source's earlier normal record instead of the attack's (recent); copies of the "
         f"source's records of the attack's window and the {OLDER_SPAN - 1} before it from "
         f"{OLDER_WINDOWS} windows earlier, beyond the last {DEFAULT_LOOKBACK} records "
         "(older); or recent copies with noise below the readings' resolution (altered). "
-        "Older and altered replays are run with the repeat check and without it.",
+        "Older and altered replays are run with the repeat check and without it. Copies of "
+        f"the attack's window and the {OLDER_SPAN - 1} before it from {RECENT_WINDOWS} "
+        f"windows earlier, moved by {ALTERED_STEPS[0]} to {ALTERED_STEPS[1]} resolution "
+        "steps (altered_steps), or unchanged on a plant whose sensor and traffic readings "
+        "repeat by nature (repetitive: rounded to whole units and to tens), are run with "
+        "the run check (check true) and with the check as it was before it (false).",
         "changed": "recall",
         "results": results,
         "exact_content_check": _duplicates(recent(_copy(bench.records), variants[-1])),

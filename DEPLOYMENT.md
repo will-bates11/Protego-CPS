@@ -239,6 +239,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `TRAINING_RANGE_WARN_MINUTES` | The period of a source's event time that share is measured over (1-10080) | 60 |
 | `REPLAY_LOOKBACK_RECORDS` | How many of a source's previous records `protego-cps train` learns from, and the detection service compares a record with, to flag replayed readings (0-10000; 0 turns it off for models trained with it); see "Replayed readings" | 600 |
 | `REPLAY_LONG_HOURS` | Hours of each source's records, one in 16 kept, that a record is also compared with to flag older replays (0-168; 0 compares the last `REPLAY_LOOKBACK_RECORDS` only); learned by `protego-cps train` with the model. See "Replayed readings" | 24 |
+| `REPLAY_TOLERANCE_STEPS` | Resolution steps within which a run of records matching an earlier run of its source counts as a replayed copy (0-1000; 0 matches exactly only); learned by `protego-cps train` with the model. See "Replayed readings" | 4 |
 | `SILENCE_WINDOWS` | Correlation windows a source must send nothing in a layer, while records keep arriving from other sources or its other layers, to be reported silent (0-1000; 0 turns it off); see "Sources that go silent" | 2 |
 | `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service); 0 keeps everything | 0 |
 | `STATUS_BIND` | Address for the status endpoints | 127.0.0.1 |
@@ -352,7 +353,7 @@ Metrics (all prefixed `protego_`):
 | `messages_consumed_total`, `records_stored_total` | layer | Ingestion throughput |
 | `records_duplicate_total` | layer | Redelivered messages already stored |
 | `event_times_replaced_total` | layer, reason | Records stored at the ingest time because their event time was more than `INGEST_MAX_PAST_SKEW_SECONDS` before it (`past`) or five minutes after it (`future`): check the producers' clocks |
-| `records_repeated_total` | layer | Records repeating an earlier record of their source exactly (see "Replayed readings"): investigate the sources the warning names |
+| `records_repeated_total` | layer | Records repeating earlier records of their source, singly or as a run (see "Replayed readings"): investigate the sources the warning names |
 | `records_late_total` | layer | Records kept with an event time more than one correlation window before ingestion |
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
@@ -641,10 +642,34 @@ Measured on the public datasets (each process stage a source, judged on its trai
 
 Limits:
 
-- A replay of records older than `REPLAY_LONG_HOURS`, or altered by more than half the source's resolution, is not flagged; nor is a short replay from beyond the last 600 records, unless one of its records was kept (one in 16); nor is a source that is not judged, including one first seen after training (retrain to judge it).
+- A replay of records older than `REPLAY_LONG_HOURS` is not flagged; nor is a short replay from beyond the last 600 records, unless one of its records was kept (one in 16); nor is a source that is not judged, including one first seen after training (retrain to judge it). Copies altered by more than half the source's resolution, and replays of sources that repeat by nature, are caught only as runs (below).
 - Each judged source keeps 16 bytes for each of its last 600 records (9.6 KB) and for each record kept from the last day, one in 16 (at one record a second, 5,400 records and 86 KB; at most 50,000 per source), for at most 10,000 sources per layer: at one record a second and the bound, about 1 GB per layer. Lower `REPLAY_LONG_HOURS`, or set it to 0, where that is too much. After a restart the memory is loaded again from the stored records of the horizon, at most 1,000,000 records per layer.
 - A model trained before this check, or with `REPLAY_LOOKBACK_RECORDS=0`, judges no source; one trained when only exact copies of the last 600 records were compared (before #87) keeps that behaviour until retrained.
 - A producer that sends a record again as a new message with a new timestamp, after other records of its source, makes it a repeat. With its original timestamp it is not, and Kafka's own redelivery is stored once (see "Ingestion and storage").
+
+#### Runs: repetitive sources and altered copies
+
+Two replays escape the rule above: one of a source whose readings repeat by nature (it is not judged), and one whose copies are altered by a step of the resolution or more (no reading repeats). Both copy a stretch of the source's records in order, so they are caught as a run: consecutive records each matching the record a fixed number of records earlier (1 to `REPLAY_LOOKBACK_RECORDS`), on every field, exactly or within `REPLAY_TOLERANCE_STEPS` (default 4) resolution steps. A run's score is how many of its records change from the one before, so a source holding steady scores nothing however long it holds.
+
+`protego-cps train` learns, per source with at least 100 training records, the highest score its training records reach either way (its ceiling), and signs the ceilings with the model; a source whose runs score more than 50 in training (a strictly periodic one) is not run-judged that way. The detection service flags a record ending a run that scores more than twice the ceiling and at least 2 more, as a repeat: a strong anomaly, counted in `repeated`. The margin allows for the detection service seeing many more pairs of records than training did, and so chance runs a little longer than training's.
+
+Measured with the defaults, through the check as implemented (each process stage one source, learned on the first 200,000 training records, the whole test split followed in order), and with 20 replays per stage of 300 normal test records by a copy of those 300 to 600 records earlier, unchanged or with every reading moved by 1 to 3 resolution steps:
+
+| Dataset | Normal readings flagged | Replays caught, unchanged | Replays caught, moved 1 to 3 steps |
+|---------|-------------------------|---------------------------|-------------------------------------|
+| HAI 20.07, 21.03, 22.04, 23.05 (4 to 7 stages; 273,016 to 427,073 normal readings each) | none | 20 of 20 in every stage, P3 and 23.05's x1001 and x1003 included (before: those 0), except x1002, below | 20 of 20 in every stage (before: 0) |
+| BATADAL (4 stages, 3,685 normal readings each) | 6 in the pump stage, in 2 windows, all by the single-record rule as before; none by runs | 20 of 20 in every stage, the valve included (before: valve 0) | 20 of 20 in every stage (before: 0) |
+| Tennessee Eastman (4,320 normal readings) | none | too little attack-free test data to place replays | |
+
+Without the margin, the same rule flagged a few normal readings of HAI's stage P3 within 4 steps (38 of 349,170 on 22.04, 11 of 273,016 on 23.05); with it, none. A source that holds one value nearly throughout, such as HAI 23.05's x1002, has next to nothing to copy: an unchanged replay of it is not detectable, by this check or any other.
+
+Limits of runs:
+
+- A replay of scattered single records, each altered beyond the resolution, forms no run and is not flagged; neither is a copy moved by more than `REPLAY_TOLERANCE_STEPS` steps in any field.
+- A field that is often exactly 0 gets the finest step, since 0 lies on every decimal grid, so it is compared exactly, and copies moved in that field are not matched within the tolerance.
+- Cost: learning compares each training record with each of the previous `REPLAY_LOOKBACK_RECORDS` of its source, which took 30 seconds for HAI's 30-tag stage on 200,000 records. Following a record costs about 140 microseconds (HAI, 30 tags), against about 5 for the single-record rule: fine at a record a second per source, and about 7,000 records a second per layer when catching up on a backlog.
+- Memory: each run-judged source keeps its last `REPLAY_LOOKBACK_RECORDS` readings, 8 bytes a field plus 24 bytes a record (about 158 KB at 600 records and 30 fields), for at most 1,000 sources per layer, those seen most recently.
+- Models trained before runs carry no ceilings and flag as before until retrained.
 
 ## Measurement fields and features
 
@@ -1064,7 +1089,7 @@ What is defended:
 - Strong anomalies cannot be diluted: one is significant in its window however many records the window holds.
 - One layer is enough to lose: two layers carry a correlated finding.
 - An attack whose layers fall in different windows, up to two apart, spread over time or stamped into different windows: since #81 a source's findings in nearby windows are linked (see "Across windows"). Spreads of 0.5 to 2 windows and the split timestamps were all detected, with tumbling or sliding windows, and no scenario gained a false alarm.
-- Copies of a source's earlier records: since #82 and #87 they are flagged as repeats and count as strong anomalies (see "Replayed readings"), so replaying two layers no longer hides the attack, whether the copies are recent, from further back or altered below the readings' resolution. No other scenario flagged a repeat, duplicated records included, since each duplicate follows its original directly.
+- Copies of a source's earlier records: since #82 and #87 they are flagged as repeats and count as strong anomalies (see "Replayed readings"), so replaying two layers no longer hides the attack, whether the copies are recent, from further back or altered below the readings' resolution. Since #88 copied stretches are caught as runs too: over seeds 0 to 2, copies of the attack's window and the 9 before it moved by 1 to 3 resolution steps were detected for 44 of 44 attacks (6 without runs), and the same copies on a plant whose sensor and traffic readings repeat by nature (rounded to whole units and tens) for 44 of 44 (3 without), with no false alarm. No other scenario flagged a repeat, duplicated records included, since each duplicate follows its original directly.
 - A source that stops sending in a layer, or altogether, while the pipeline keeps delivering: since #84 the silence is reported and raises the severity of the source's findings (see "Sources that go silent"). It was reported for every attack on a source learned before the attack: for 7 of the 16. The other 9 are on the three sources first attacked within their first 30 windows, which learned that three-window gap as normal and are reported only for silences of six windows or more. No other scenario reported a silence.
 - Event times far from the ingest time: since #85 they are replaced with it, so a backdated attack is reported now, in a current window (see "Ingestion and storage").
 
@@ -1073,7 +1098,7 @@ What is not:
 - A first training on a window with a few attack records blinds the model to that attack: the threshold is set by the most extreme held-out training record. Retraining is guarded since #80 (see "Training"), but the first training is not: train it on data known to be clean.
 - An attack whose layers fall more than `CORRELATION_LOOKBACK_WINDOWS` (default 2) windows apart, by spreading it over time or stamping its layers further apart; a larger lookback links more unrelated anomalies too (see "Across windows").
 - Anomalies too weak to be significant in any window, however they are spread.
-- Replays from beyond `REPLAY_LONG_HOURS`, altered by more than the source's resolution, or of a source whose readings repeat by nature (see "Replayed readings").
+- Replays from beyond `REPLAY_LONG_HOURS`, and replays of scattered single records altered by more than the source's resolution (see "Replayed readings"). Copied stretches, altered by a few steps or of a source whose readings repeat by nature, are caught as runs.
 - Without `SOURCE_TOPICS_FILE` and Kafka ACLs, any producer allowed on a topic can dilute or impersonate any source (#83). With them, a producer can still do so for the sources allowed on its own topics (see "Binding sources to producers").
 - Within `INGEST_MAX_PAST_SKEW_SECONDS`, event times are trusted: records stamped up to a day back are correlated in those windows, as late records with revisions.
 

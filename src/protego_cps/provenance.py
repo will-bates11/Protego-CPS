@@ -498,6 +498,15 @@ def check_training_data(
     return DataCheck("unchanged", f"all {expected_used} training records are unchanged", used)
 
 
+def _learn_again(repeats, records, fields, saved):
+    """The repeat check learned again with the saved settings; without runs before #88."""
+    if "runs" not in saved:
+        return repeats.learn(records, fields, saved["lookback"], saved["long_hours"], None)
+    return repeats.learn(
+        records, fields, saved["lookback"], saved["long_hours"], saved["runs"]["tolerance"]
+    )
+
+
 def reproduce(
     storage,
     bundle: dict[str, Any],
@@ -551,13 +560,7 @@ def reproduce(
     same_repeats = (
         saved_repeats is None
         or "steps" not in saved_repeats
-        or repeats.learn(
-            records,
-            list(features.fields),
-            saved_repeats["lookback"],
-            saved_repeats["long_hours"],
-        )
-        == saved_repeats
+        or _learn_again(repeats, records, list(features.fields), saved_repeats) == saved_repeats
     )
     report.update(
         {
