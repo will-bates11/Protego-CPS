@@ -183,7 +183,7 @@ On Windows the private key file's permissions are not checked; restrict it to th
 
 ## Environment Variables
 
-Configuration is validated at startup. Invalid or missing values stop the process with a one-line error that names the variable (exit status 2); secret values are never printed.
+Configuration is validated at startup. Invalid or missing values stop the process with a one-line error that names the variable (exit status 2); secret values are never printed. A one-shot command (`migrate`, `roles`, `train`, `prune`, `verify-model` and the others that run once) that cannot reach or use the database prints one line, `Database error: cannot use the database '...' at HOST:PORT as 'USER': ...` with the driver's reason, and exits with status 4; the password is never printed. `detect` and `ingest` instead log the failure and exit 1, so that a supervisor restarts them.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
@@ -1039,8 +1039,9 @@ Records stored after training have higher ids than `max_id`, so running the reco
 | 1 | `changed` | A training record was changed, or the query now selects different records |
 | 1 | `invalid` | The model failed verification (signature, key, hash, metadata) |
 | 3 | `unavailable` | The check could not be made: some training records are no longer stored (`RETENTION_DAYS` prunes them), the model predates provenance, or `DEVICE_CLASSES_FILE` changed since a class model was trained |
+| 4 | | The database could not be reached or used: one line on stderr names the database, host, port and user (never the password), and no report is printed |
 
-`protego-cps train --reproduce MANIFEST`, where the trainer runs, trains the model again from the recorded records with the manifest's own detection settings and feature definition, without saving anything, and compares it with the signed model: the scores of every training record, the calibration and the training range. It exits 0 when they are identical, 1 when they differ or the data changed, and 3 when the check cannot be made, as above. Identical results need identical library versions as well as data; the report lists the versions that differ from the ones recorded (`environment_differences`).
+`protego-cps train --reproduce MANIFEST`, where the trainer runs, trains the model again from the recorded records with the manifest's own detection settings and feature definition, without saving anything, and compares it with the signed model: the scores of every training record, the calibration and the training range. It exits 0 when they are identical, 1 when they differ or the data changed, 3 when the check cannot be made, as above, and 4 when the database cannot be reached. Identical results need identical library versions as well as data; the report lists the versions that differ from the ones recorded (`environment_differences`).
 
 Limits: reproduction needs the training records, so with `RETENTION_DAYS` shorter than the training window's age it reports `unavailable`; export or back up the database if models must stay reproducible for longer. Models trained before provenance was recorded have none, and neither do the models `protego-cps evaluate` fits, which are never saved.
 

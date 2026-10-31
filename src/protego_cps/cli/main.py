@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import numpy as np
+import psycopg2
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from protego_cps import metrics, provenance, synthetic
@@ -83,6 +84,27 @@ EXIT_FAILURE = 1
 EXIT_CONFIG = 2
 # verify-model and train --reproduce: the check could not be made.
 EXIT_UNVERIFIED = 3
+# A one-shot command could not reach or use the database.
+EXIT_DATABASE = 4
+# These run until stopped and report database failures themselves, exiting 1
+# so that a supervisor restarts them.
+LONG_RUNNING = ("detect", "ingest")
+
+
+def _database_error(error: Exception) -> str:
+    """
+    One line saying which database could not be used and why: psycopg2's first
+    line, which names the host and port but not the password, with the
+    password removed all the same should a driver ever echo it.
+    """
+    detail = (str(error).strip().splitlines() or [type(error).__name__])[0]
+    password = DATABASE.get("password")
+    if password:
+        detail = detail.replace(password, "***")
+    return (
+        f"cannot use the database {DATABASE['db_name']!r} at "
+        f"{DATABASE['host']}:{DATABASE['port']} as {DATABASE['user']!r}: {detail}"
+    )
 
 
 class TrainingDataError(Exception):
@@ -1130,6 +1152,13 @@ def main(argv=None):
     except ConfigError as e:
         print(f"Configuration error: {e}", file=sys.stderr)
         return EXIT_CONFIG
+    except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+        # Connection and server failures, not programming errors, which keep
+        # their tracebacks.
+        if args.command in LONG_RUNNING:
+            raise
+        print(f"Database error: {_database_error(e)}", file=sys.stderr)
+        return EXIT_DATABASE
 
 
 def run():
