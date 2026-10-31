@@ -165,7 +165,7 @@ protego-cps-generate   # requires Kafka
 
 ## Message Format
 
-Each Kafka message value must be a UTF-8 JSON object with numeric fields for its layer, and may name the device, host or service that produced it. Other fields are ignored. The required fields below are the built-in ones; `FEATURES_FILE` can define others per layer (see "Measurement fields and features" in [DEPLOYMENT.md](DEPLOYMENT.md)).
+Each Kafka message value must be a UTF-8 JSON object with numeric fields for its layer, and may name the device, host or service that produced it. Other fields are ignored. The required fields below are the built-in ones; `FEATURES_FILE` can define others per layer (see "Measurement fields and features" in [DEPLOYMENT.md](DEPLOYMENT.md)), and `DEVICE_CLASSES_FILE` others for the sources of a device class (see "Classes with their own fields").
 
 | Topic (default) | Required fields (built-in) |
 |-----------------|-----------------|
@@ -190,7 +190,7 @@ The application is configured through environment variables. With docker compose
 - `MODEL_SIGNING_KEY_FILE` - The trainer's Ed25519 private key, created with `protego-cps keygen`; required by `train`
 - `MODEL_TRUSTED_KEYS_FILE` - The public keys models must be signed with; required by `detect`, which refuses to hold a private key. See "Model integrity" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `MODEL_DIR` - Directory for trained models (default `models`, relative to the working directory)
-- `DEVICE_CLASSES_FILE` - Optional JSON file that gives groups of devices their own models; see "Device classes" in [DEPLOYMENT.md](DEPLOYMENT.md)
+- `DEVICE_CLASSES_FILE` - Optional JSON file that gives groups of devices their own models, and optionally their own fields; see "Device classes" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `FEATURES_FILE` - Optional JSON file defining each layer's fields and history features; see "Measurement fields and features" in [DEPLOYMENT.md](DEPLOYMENT.md)
 - `LOG_FILE` - Log file path (default `logs/cps_detection.log`); set it to an empty value to log to stderr only. Logs are always written to stderr.
 - See [DEPLOYMENT.md](DEPLOYMENT.md) for all configuration options

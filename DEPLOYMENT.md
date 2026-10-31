@@ -216,7 +216,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `MODEL_DIR` | Directory for trained models | models |
 | `FEATURES_FILE` | JSON file defining each layer's measurement fields and history features; see "Measurement fields and features". Unset: the built-in fields and features. | none |
 | `SOURCE_TOPICS_FILE` | JSON file binding each layer's sources to the topics allowed to carry them; records of other sources are rejected. See "Binding sources to producers". Unset: each layer is consumed from its `KAFKA_TOPIC_*` topic with any source allowed. | none |
-| `DEVICE_CLASSES_FILE` | JSON file assigning sources to device classes that get their own models; see "Device classes". Unset: one shared model per layer. | none |
+| `DEVICE_CLASSES_FILE` | JSON file assigning sources to device classes that get their own models, and optionally their own fields; see "Device classes". Unset: one shared model per layer. | none |
 | `DETECTOR` | `deviation`, `isolation_forest` or `one_class_svm`; see "Detection models" | deviation |
 | `DETECTOR_CONTAMINATION` | Target share of normal records flagged (0.000001-0.5; 0.00003 is recommended with relations and lag features). Deviation: set on held-out training records. Isolation Forest: share of training records treated as anomalous, or `auto` | 0.0003 for deviation, 0.01 otherwise |
 | `DETECTOR_N_ESTIMATORS` | Isolation Forest: number of trees | 200 |
@@ -670,18 +670,50 @@ Set `DEVICE_CLASSES_FILE` to a JSON file mapping each class to the `source_id`s 
 - Class names are 1 to 64 lowercase letters, digits, `_` or `-`, starting with a letter or digit; they appear in model file names.
 - Patterns are exact `source_id`s or shell-style globs (`*`, `?`, `[...]`), matched case-sensitively. An exact `source_id` takes precedence over any glob; among globs, the first class in the file wins. A `source_id` listed exactly in two classes is rejected at startup.
 - Sources that match no class, including `unknown`, use the shared model.
-- The file is validated at startup like the other settings (at most 1 MiB, 100 classes and 10,000 patterns). Give the trainer and the detection service the same file.
+- The file is validated at startup like the other settings (at most 1 MiB, 100 classes and 10,000 patterns). Give the trainer, the detection service and ingestion the same file.
 
-`protego-cps train` still trains the shared model for every layer, on all records. It then trains `<layer>__<class>_model.skops` for each layer and class with at least `TRAIN_MIN_RECORDS` records in the training window. A class with fewer records is logged, and any earlier model for it is removed, so its sources use the shared model rather than a stale class model; the same happens to models of classes no longer in the file, and to all class models when the trainer runs without `DEVICE_CLASSES_FILE`. Class models are signed and verified like shared models, and a class model file cannot be renamed to serve another class or layer.
+`protego-cps train` trains the shared model for every layer, on all records (but see "Classes with their own fields" below). It then trains `<layer>__<class>_model.skops` for each layer and class with at least `TRAIN_MIN_RECORDS` records in the training window. A class with fewer records is logged, and any earlier model for it is removed, so its sources use the shared model rather than a stale class model; the same happens to models of classes no longer in the file, and to all class models when the trainer runs without `DEVICE_CLASSES_FILE`. Class models are signed and verified like shared models, and a class model file cannot be renamed to serve another class or layer.
 
-The detection service scores each record with its class's model when one is loaded, and otherwise with the shared model. Correlation uses the false positive rate and strong-anomaly threshold of the model that scored the record. Readiness requires the shared models only. `protego_class_model_loaded{layer, device_class}` shows which class models are in use, and each finding records the source's `device_class`.
+The detection service scores each record with its class's model when one is loaded, and otherwise with the shared model. Correlation uses the false positive rate and strong-anomaly threshold of the model that scored the record. Readiness requires the shared models only, except in layers with classes that have their own fields (below). `protego_class_model_loaded{layer, device_class}` shows which class models are in use, and each finding records the source's `device_class`.
 
 `protego-cps evaluate --device-classes` compares the two approaches on synthetic data from a pump and a boiler (six times larger), where the attack gives the pump values that are normal for a boiler. On the default settings the shared model detects none of these attacks and per-class models detect all of them, at a similar false positive rate.
 
-With compose, mount the file (readable by uid 10001) into the detection service and the trainer, for example in a `docker-compose.override.yml` (`FEATURES_FILE` is mounted the same way):
+### Classes with their own fields
+
+A layer has one set of fields (`FEATURES_FILE`, or the built-in ones), but real plants have equipment with different tags: on HAI, the boiler stage has 30 varying tags, the turbine stage 10, and they share none. A class can instead be an object with its patterns under `sources` and its own fields per layer under `features`, each layer defined as in `FEATURES_FILE` ("Measurement fields and features") with `fields` required:
+
+```json
+{
+  "pump": ["pump-*"],
+  "boiler": {
+    "sources": ["boiler-*"],
+    "features": {
+      "sensor": {
+        "fields": ["steam_pressure", "drum_level", "feedwater_flow"],
+        "history": [{"type": "rolling_mean", "records": 20}, {"type": "rolling_std", "records": 20}]
+      }
+    }
+  }
+}
+```
+
+- **Ingestion** checks each message against the fields of its source's class in that layer: a `boiler-*` sensor message must carry the boiler's fields, not the layer's, and is rejected (`missing_field`) without them. Sources outside such classes, and every layer the class does not define, use the layer's fields. Records are stored as they are, so no migration is needed; give ingestion the file too.
+- **Training**: the class's model in that layer is trained on its fields, history and relations. A class whose fields there differ from the layer's is left out of the layer's shared model (the shared model's provenance lists it under `separate_classes`, so `verify-model` selects the same records later), and its sources have no fallback. A class with the layer's fields and, say, other history is kept in the shared model and falls back to it.
+- **Without enough records**: a class with its own fields and fewer than `TRAIN_MIN_RECORDS` records keeps its model in service, since it has no fallback; without one, its records are not scored. Its model is removed only when the class no longer has its own fields there, or leaves the file. In a layer with such classes, a shared model is trained only when the other sources have enough records; otherwise the one in service, if any, stays. Training fails only when a layer ends up with no model at all.
+- **Detection**: the layer is ready once its shared model or the model of one class with its own fields is loaded. Records no loaded model can score (a class with its own fields but no model, or other sources while the layer has no shared model) are counted in `protego_records_unscored_total{layer}` and named in a warning once per class; they are not scored, so they raise no finding. History features continue per class.
+- A class model trained with other fields than the file now gives it is refused, as for `FEATURES_FILE`; retrain after changing a class's fields.
+
+On HAI, with each process stage a class with its own fields and history, one deployment detects what separate deployments per stage did (`device_classes` in "Evaluation on public datasets").
+
+With compose, mount the file (readable by uid 10001) into ingestion, the detection service and the trainer, for example in a `docker-compose.override.yml`. `FEATURES_FILE` is mounted the same way, and ingestion needs it as well, since it checks each message's fields:
 
 ```yaml
 services:
+  ingest:
+    environment:
+      DEVICE_CLASSES_FILE: /etc/protego/device-classes.json
+    volumes:
+      - ./device-classes.json:/etc/protego/device-classes.json:ro
   protego-cps:
     environment:
       DEVICE_CLASSES_FILE: /etc/protego/device-classes.json
@@ -757,11 +789,12 @@ Records that arrive after every window containing them has been reported are cor
 - **records**: precision, recall and false positive rate per reading; with several models, a reading is flagged when any model flagged it. `normal_outside_training` is the share of normal readings outside the training range of the model scoring them (see "Outside the training range"). `etapr` is the enhanced time-series aware precision and recall that HAI's benchmark reports (Hwang et al., ACM SAC 2022), over the flagged readings in test order, with θp 0.5, θr 0.1 and δ 0, the reference implementation's defaults; `attacks_detected` there is the share of attacks with at least θr of their readings flagged (see "eTaPR").
 - **events**: the share of attacks with a finding while the attack ran or within one window after it; the time from an attack's start to the end of that first window, when the finding can be stored; and findings outside any attack per day of test data. `detection_rate_by_chance` is the share of attacks the same false alarms would hit at random times, so a detection rate is only meaningful well above it.
 
-Seven configurations are compared, all with every tag that varies during training (constant tags carry nothing):
+Eight configurations are compared, all with every tag that varies during training (constant tags carry nothing):
 
 - **per_record**: one model over all tags, each reading on its own.
 - **history**: the same, plus each tag's mean and standard deviation over the last 20 readings.
-- **per_stage**: one model per process stage, over that stage's tags, with history. The stages have different tags, and device classes share their layer's fields, so stages are separate feature definitions, as separate deployments would be (#53).
+- **per_stage**: one model per process stage, over that stage's tags, with history, each stage a separate feature definition, as separate deployments would be.
+- **device_classes**: the same within one deployment: each stage is a device class with its own fields and history (see "Classes with their own fields"), from a `DEVICE_CLASSES_FILE` parsed and matched to the stage's source as the service does. On HAI 20.07, 21.03, 22.04 and 23.05 it trained the same models as `per_stage` and its reports were identical (21.03: 88% of attacks detected, 3.9 false alarm episodes a day; 22.04: 33%, 5.5; 20.07: 53%, 3.5; 23.05: 12%, 7), so the tables below show `per_stage` only: one deployment with device classes now detects what separate deployments per stage did.
 - **relations**: one model per stage, each tag replaced by how far it is from what the stage's other tags imply (`"relations": "linear"`, no history; see "Relations between tags").
 - **dynamics**: the same, with every tag's values 1, 5 and 30 records earlier as further predictors (`lag` history features; see "With earlier values (dynamics)").
 - **dynamics_unchecked**: the same, with relations judging every record (`"relation_envelope": false`; see "Outside the training regime").
@@ -1038,7 +1071,7 @@ Records stored after training have higher ids than `max_id`, so running the reco
 | 0 | `unchanged` | Every training record is as it was |
 | 1 | `changed` | A training record was changed, or the query now selects different records |
 | 1 | `invalid` | The model failed verification (signature, key, hash, metadata), or a `--training-data` export is not its training data (see below) |
-| 3 | `unavailable` | The check could not be made: some training records are no longer stored (`RETENTION_DAYS` prunes them), the model predates provenance, or `DEVICE_CLASSES_FILE` changed since a class model was trained |
+| 3 | `unavailable` | The check could not be made: some training records are no longer stored (`RETENTION_DAYS` prunes them), the model predates provenance, `DEVICE_CLASSES_FILE` changed since a class model (or a shared model that left out classes with their own fields) was trained, or the model's fields are no longer configured |
 | 4 | | The database could not be reached or used: one line on stderr names the database, host, port and user (never the password), and no report is printed |
 
 `protego-cps train --reproduce MANIFEST`, where the trainer runs, trains the model again from the recorded records with the manifest's own detection settings and feature definition, without saving anything, and compares it with the signed model: the scores of every training record, the calibration and the training range. It exits 0 when they are identical, 1 when they differ or the data changed, 3 when the check cannot be made, as above, and 4 when the database cannot be reached. Identical results need identical library versions as well as data; the report lists the versions that differ from the ones recorded (`environment_differences`).

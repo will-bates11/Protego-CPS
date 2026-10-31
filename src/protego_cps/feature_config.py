@@ -153,7 +153,8 @@ DEFAULTS: dict[str, LayerFeatures] = {
 }
 
 
-def _layer(layer: str, data: Any) -> LayerFeatures:
+def layer_definition(layer: str, data: Any) -> LayerFeatures:
+    """Validate one layer's definition. :raises ValueError: Saying why it is invalid."""
     if not isinstance(data, dict):
         raise ValueError(f'{layer} must be an object with "fields", "history" or "relations"')
     unknown = set(data) - {"fields", "history", "relations", "relation_envelope"}
@@ -247,7 +248,8 @@ def parse_features(text: str) -> dict[str, LayerFeatures]:
     if unknown:
         raise ValueError(f"unknown layers: {', '.join(sorted(unknown)[:5])}")
     return {
-        layer: _layer(layer, data[layer]) if layer in data else DEFAULTS[layer] for layer in LAYERS
+        layer: layer_definition(layer, data[layer]) if layer in data else DEFAULTS[layer]
+        for layer in LAYERS
     }
 
 
@@ -273,3 +275,49 @@ def load_features(path: str) -> dict[str, LayerFeatures]:
 def custom_field_layers(features: Mapping[str, LayerFeatures]) -> list[str]:
     """Layers whose fields differ from the built-in ones."""
     return [layer for layer in LAYERS if features[layer].fields != FIELDS[layer]]
+
+
+def model_features(
+    features: Mapping[str, LayerFeatures],
+    class_features: Mapping[str, Mapping[str, LayerFeatures]],
+    layer: str,
+    device_class: str | None,
+) -> LayerFeatures:
+    """
+    The feature definition of a layer's model for a device class (None for the
+    shared model): the class's own in that layer (DEVICE_CLASSES_FILE), or the layer's.
+    """
+    own = class_features.get(device_class, {}) if device_class is not None else {}
+    return own.get(layer, features[layer])
+
+
+def separate_classes(
+    features: Mapping[str, LayerFeatures],
+    class_features: Mapping[str, Mapping[str, LayerFeatures]],
+    layer: str,
+) -> tuple[str, ...]:
+    """
+    The classes whose own fields in a layer differ from the layer's. Their
+    sources carry other fields, so the shared model neither trains on nor
+    scores them; only their class model does.
+    """
+    return tuple(
+        name
+        for name, layers in class_features.items()
+        if layer in layers and layers[layer].fields != features[layer].fields
+    )
+
+
+def stored_fields(
+    features: Mapping[str, LayerFeatures],
+    class_features: Mapping[str, Mapping[str, LayerFeatures]],
+) -> dict[str, tuple[str, ...]]:
+    """Per layer, every field a record may carry: the layer's, then the classes' own."""
+    result = {}
+    for layer in LAYERS:
+        names = dict.fromkeys(features[layer].fields)
+        for layers in class_features.values():
+            if layer in layers:
+                names.update(dict.fromkeys(layers[layer].fields))
+        result[layer] = tuple(names)
+    return result

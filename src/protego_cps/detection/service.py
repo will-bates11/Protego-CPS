@@ -9,7 +9,11 @@ model's last training record id.
 When device classes are configured (DEVICE_CLASSES_FILE), a record whose
 source belongs to a class with a verified model is scored by that model and
 correlated with its calibration; every other record uses the shared layer
-model. The shared models are required; class models are optional.
+model. The shared models are required; class models are optional. A class
+with its own fields in a layer is different: its records carry other fields,
+so only its own model can score them; without one they are counted as
+unscored. A layer where such classes exist can do without a shared model,
+once one of its class models is loaded; its other sources are then unscored.
 
 Progress is saved in a checkpoint (last scored record id per layer, the
 start of the last evaluated window, sliding-window findings still held
@@ -57,7 +61,7 @@ from protego_cps.detection.outside_share import OutsideShare
 from protego_cps.detection.repeats import RepeatTracker
 from protego_cps.detection.silence import SilenceTracker
 from protego_cps.device_classes import DeviceClassifier
-from protego_cps.feature_config import DEFAULTS
+from protego_cps.feature_config import DEFAULTS, model_features, separate_classes
 from protego_cps.findings import escalated, finding_id, finding_severity, merge_findings
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.processing.features import add_history, outside_training, score_records
@@ -86,6 +90,8 @@ CHECKPOINT_SCOPE = "default"
 
 # Sources whose latest records are kept to continue history features.
 MAX_HISTORY_SOURCES = 10_000
+# Marks a record no loaded model can score; never a class name (see device_classes).
+UNSCORED = ""
 
 
 def _latest_per_source(frame, depth):
@@ -99,6 +105,11 @@ def _latest_per_source(frame, depth):
         recent = tail.groupby("_source")["timestamp"].max().nlargest(MAX_HISTORY_SOURCES).index
         tail = tail[tail["_source"].isin(recent)]
     return tail.drop(columns="_source").reset_index(drop=True)
+
+
+def _classes(values):
+    """The distinct device classes in a Series, None (not NaN) for no class."""
+    return [None if pd.isna(value) else value for value in pd.unique(values)]
 
 
 def _incident_note(outcome):
@@ -122,6 +133,7 @@ class DetectionService:
         clock=_utcnow,
         device_classes=None,
         features=None,
+        class_features=None,
         backlog_max_seconds=600.0,
         monotonic=time.monotonic,
         incident_gap_windows=1,
@@ -159,8 +171,21 @@ class DetectionService:
         self.classifier = DeviceClassifier(device_classes)
         # Layer -> LayerFeatures; models trained with another definition are refused.
         self.features = dict(features or DEFAULTS)
-        # Per layer, each source's latest records, to continue history features.
-        self._tails: dict[str, pd.DataFrame] = {}
+        # Class -> layer -> LayerFeatures, for device classes with their own fields.
+        self.class_features = {
+            name: dict(layers)
+            for name, layers in (class_features or {}).items()
+            if name in self.classifier.classes
+        }
+        # Per layer, the classes whose fields differ: only their own models score them.
+        self._separate = {
+            layer: separate_classes(self.features, self.class_features, layer) for layer in LAYERS
+        }
+        # Per (layer, class with its own features there, or None), each source's
+        # latest records, to continue history features.
+        self._tails: dict[tuple[str, str | None], pd.DataFrame] = {}
+        # (layer, class or None) whose records were reported as not scored.
+        self._unscored_warned: set[tuple[str, str | None]] = set()
         self.bundles = {}
         # (layer, device class) -> bundle, for classes with a verified model.
         self.class_bundles: dict[tuple[str, str], dict[str, Any]] = {}
@@ -242,9 +267,9 @@ class DetectionService:
         for layer in LAYERS:
             for device_class in self.classifier.classes:
                 self._load_class_model(layer, device_class)
-        ready = all(layer in self.bundles for layer in LAYERS)
+        missing = [layer for layer in LAYERS if not self._layer_ready(layer)]
+        ready = not missing
         if not ready and not self._waiting_logged:
-            missing = [layer for layer in LAYERS if layer not in self.bundles]
             logger.warning(
                 "Waiting for models (%s); run `protego-cps train`. Ingestion continues.",
                 ", ".join(missing),
@@ -253,6 +278,15 @@ class DetectionService:
         if ready:
             self._waiting_logged = False
         return ready
+
+    def _layer_ready(self, layer):
+        """
+        A layer can be scored with its shared model, or, where classes have
+        their own fields, with one of their models.
+        """
+        return layer in self.bundles or any(
+            (layer, name) in self.class_bundles for name in self._separate[layer]
+        )
 
     def _revoke_untrusted(self):
         """Stop using models whose signing key is no longer trusted; re-verify all models."""
@@ -302,7 +336,7 @@ class DetectionService:
                 path,
                 trusted_keys=self.trusted_keys,
                 device_class=device_class,
-                features=self.features[layer],
+                features=model_features(self.features, self.class_features, layer, device_class),
             )
         except FileNotFoundError as e:
             logger.error("Not using %s model: %s", name, e)
@@ -373,12 +407,30 @@ class DetectionService:
     # Detection
 
     def _model_classes(self, layer, sources):
-        """:return: Per record, the device class whose model scores it, or None for shared."""
+        """
+        :return: Per record, the device class whose model scores it, None for the
+            shared model, or UNSCORED when no loaded model can.
+        """
         classes = self.classifier.classify_all(sources)
-        has_model = classes.map(lambda c: c is not None and (layer, c) in self.class_bundles)
-        return classes.where(has_model.astype(bool), None)
+        separate = self._separate[layer]
+        shared = layer in self.bundles
 
-    def _with_history(self, layer, records):
+        def model(device_class):
+            if device_class is not None and (layer, device_class) in self.class_bundles:
+                return device_class
+            if device_class in separate or not shared:
+                return UNSCORED
+            return None
+
+        return classes.map(model).astype(object)
+
+    def _history_group(self, layer, device_class):
+        """The class whose own features a record's history follows, or None for the layer's."""
+        if device_class is not None and layer in self.class_features.get(device_class, {}):
+            return device_class
+        return None
+
+    def _with_history(self, layer, records, group=None):
         """
         Add history features, continuing each source's history from earlier batches.
 
@@ -386,11 +438,13 @@ class DetectionService:
         kept between cycles for at most MAX_HISTORY_SOURCES sources, and restored
         from stored records after a restart. A source seen again after being
         dropped starts its history afresh, and the missing values are imputed.
+        :param group: The device class whose own features the records follow,
+            or None for the layer's.
         """
-        features = self.features[layer]
+        features = model_features(self.features, self.class_features, layer, group)
         if not features.history:
             return records
-        tail = self._tails.get(layer)
+        tail = self._tails.get((layer, group))
         frame = pd.concat(
             [tail, records] if tail is not None and not tail.empty else [records],
             ignore_index=True,
@@ -398,38 +452,76 @@ class DetectionService:
         enriched = add_history(frame, layer, features)
         result = enriched.iloc[len(frame) - len(records) :].copy()
         result.index = records.index
-        self._tails[layer] = _latest_per_source(frame, features.history_depth())
+        self._tails[(layer, group)] = _latest_per_source(frame, features.history_depth())
         return result
 
     def _score(self, layer, records):
-        """Score records with their class models, falling back to the shared model."""
-        records = self._with_history(layer, records)
-        if not self.class_bundles:
-            bundle = self.bundles[layer]
-            scored = score_records(bundle["pipeline"], records)
-            scored["device_class"] = None
-            self._mark_outside(scored, records, bundle)
-            self._mark_repeated(layer, scored, records, bundle)
-            return scored
+        """
+        Score records with their class models, falling back to the shared model.
+        Records no loaded model can score are left out (see _report_unscored).
+        """
         if "source_id" in records:
             sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
         else:
             sources = pd.Series(DEFAULT_SOURCE_ID, index=records.index)
         model_classes = self._model_classes(layer, sources)
+        unscored = (model_classes == UNSCORED).to_numpy(dtype=bool)
+        if unscored.any():
+            self._report_unscored(layer, records[unscored], sources[unscored])
+        groups = model_classes.map(
+            lambda c: None if c == UNSCORED else self._history_group(layer, c)
+        )
         parts = []
-        for device_class in pd.unique(model_classes):
-            if device_class is None:
-                rows = model_classes.isna()
-                bundle = self.bundles[layer]
-            else:
-                rows = model_classes == device_class
-                bundle = self.class_bundles[(layer, device_class)]
-            part = score_records(bundle["pipeline"], records[rows.to_numpy()])
-            part["device_class"] = device_class
-            self._mark_outside(part, records[rows.to_numpy()], bundle)
-            self._mark_repeated(layer, part, records[rows.to_numpy()], bundle)
-            parts.append(part)
+        for group in _classes(groups[~unscored]):
+            in_group = (groups.isna() if group is None else groups == group).to_numpy(dtype=bool)
+            in_group = in_group & ~unscored
+            enriched = self._with_history(layer, records[in_group], group)
+            classes = model_classes[in_group]
+            for device_class in _classes(classes):
+                if device_class is None:
+                    rows = classes.isna()
+                    bundle = self.bundles[layer]
+                else:
+                    rows = classes == device_class
+                    bundle = self.class_bundles[(layer, device_class)]
+                subset = enriched[rows.to_numpy(dtype=bool)]
+                part = score_records(bundle["pipeline"], subset)
+                part["device_class"] = device_class
+                self._mark_outside(part, subset, bundle)
+                self._mark_repeated(layer, part, subset, bundle)
+                parts.append(part)
+        if not parts:
+            empty = score_records(None, records.iloc[:0])
+            empty["device_class"] = pd.Series(dtype=object)
+            self._mark_outside(empty, records.iloc[:0], {})
+            empty["repeated"] = pd.Series(dtype=bool)
+            return empty
         return pd.concat(parts).sort_index()
+
+    def _report_unscored(self, layer, records, sources):
+        """Count records no loaded model can score, and say why once per class."""
+        metrics.RECORDS_UNSCORED.inc(len(records), layer=layer)
+        classes = self.classifier.classify_all(sources)
+        for device_class in _classes(classes):
+            key = (layer, device_class)
+            if key in self._unscored_warned:
+                continue
+            self._unscored_warned.add(key)
+            if device_class is not None and device_class in self._separate[layer]:
+                logger.warning(
+                    "%s records of device class %s are not scored: the class has its own "
+                    "fields and no model of its own yet; run `protego-cps train` once it "
+                    "has TRAIN_MIN_RECORDS records",
+                    layer,
+                    device_class,
+                )
+            else:
+                logger.warning(
+                    "%s records of sources outside the device classes with their own fields "
+                    "are not scored: the layer has no shared model; run `protego-cps train` "
+                    "once they have TRAIN_MIN_RECORDS records",
+                    layer,
+                )
 
     def _score_new_records(self):
         """Score records past each watermark. :return: True if any layer hit the batch limit."""
@@ -540,10 +632,15 @@ class DetectionService:
         protego_cps.detection.repeats). Such a record is anomalous, whatever
         its score.
         """
-        fields = list(self.features[layer].fields)
+        fields = self._model_fields(layer, bundle)
         flags = self._repeats.check(layer, records, fields, bundle.get("repeats"))
         scored["repeated"] = flags & ~scored["outside_training"].to_numpy(dtype=bool)
         scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | scored["repeated"]
+
+    def _model_fields(self, layer, bundle):
+        """The fields a model was trained on (a class's own, or the layer's)."""
+        spec = bundle.get("features")
+        return list(spec["fields"]) if isinstance(spec, dict) else list(self.features[layer].fields)
 
     def _report_repeated(self, layer, scored):
         repeated = scored[scored["repeated"]] if "repeated" in scored else scored.iloc[:0]
@@ -835,16 +932,18 @@ class DetectionService:
         """Add records to the repeat check's memory, per the model that scores each source."""
         if records.empty:
             return
-        fields = list(self.features[layer].fields)
         sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
         classes = self._model_classes(layer, sources)
-        for device_class in pd.unique(classes):
+        for device_class in _classes(classes):
+            if device_class == UNSCORED:
+                continue
             rows = classes.isna() if device_class is None else classes == device_class
             bundle = (
                 self.bundles[layer]
                 if device_class is None
                 else self.class_bundles[(layer, device_class)]
             )
+            fields = self._model_fields(layer, bundle)
             self._repeats.check(layer, records[rows.to_numpy()], fields, bundle.get("repeats"))
 
     def _rebuild_history(self, before):
@@ -859,19 +958,30 @@ class DetectionService:
         started = time.monotonic()
         restored = []
         for layer in LAYERS:
-            depth = self.features[layer].history_depth()
-            if not depth:
-                continue
-            tail = self.storage.fetch_latest_per_source(
-                layer,
-                depth,
-                after_id=self._trained_until[layer],
-                max_id=self.watermarks[layer],
-                before=before.to_pydatetime(),
-                max_sources=MAX_HISTORY_SOURCES,
-            )
-            self._tails[layer] = tail.reset_index(drop=True)
-            restored.append(f"{layer}: {tail['source_id'].nunique()} sources, {len(tail)} records")
+            groups = [None] + [
+                name for name, layers in self.class_features.items() if layer in layers
+            ]
+            for group in groups:
+                features = model_features(self.features, self.class_features, layer, group)
+                depth = features.history_depth()
+                if not depth:
+                    continue
+                tail = self.storage.fetch_latest_per_source(
+                    layer,
+                    depth,
+                    after_id=self._trained_until[layer],
+                    max_id=self.watermarks[layer],
+                    before=before.to_pydatetime(),
+                    max_sources=MAX_HISTORY_SOURCES,
+                )
+                if group is not None:
+                    sources = tail["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
+                    tail = tail[(self.classifier.classify_all(sources) == group).to_numpy()]
+                self._tails[(layer, group)] = tail.reset_index(drop=True)
+                name = layer if group is None else f"{layer} ({group})"
+                restored.append(
+                    f"{name}: {tail['source_id'].nunique()} sources, {len(tail)} records"
+                )
         if restored:
             logger.info(
                 "Restored history features (%s) in %.2fs",
@@ -1141,6 +1251,8 @@ class DetectionService:
         device_class = self.classifier.classify(source_id) if self.classifier else None
         if device_class is not None and (layer, device_class) in self.class_bundles:
             return self.class_bundles[(layer, device_class)]
+        if device_class in self._separate[layer]:
+            return None
         return self.bundles.get(layer)
 
     def _merge(self, stored, new):
@@ -1258,6 +1370,6 @@ class DetectionService:
             findings.extend(batch)
             if not more:
                 break
-        if flush and self.bundles:
+        if flush and (self.bundles or self.class_bundles):
             findings.extend(self._emit(self._closed_findings(flush=True)))
         return findings

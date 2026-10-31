@@ -22,7 +22,17 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from protego_cps import metrics
-from protego_cps.config.settings import CORRELATION, FEATURES, INGESTION, KAFKA, SOURCE_TOPICS
+from protego_cps.config.settings import (
+    CLASS_FEATURES,
+    CORRELATION,
+    DEVICE_CLASSES,
+    FEATURES,
+    INGESTION,
+    KAFKA,
+    SOURCE_TOPICS,
+)
+from protego_cps.device_classes import DeviceClassifier
+from protego_cps.feature_config import model_features
 from protego_cps.layers import (
     DEFAULT_SOURCE_ID,
     FIELDS,
@@ -46,6 +56,15 @@ _SOURCE_ID = re.compile(SOURCE_ID_PATTERN)
 
 # Which topics may carry which sources (SOURCE_TOPICS_FILE).
 BINDING = SourceBinding(SOURCE_TOPICS)
+# Sources of device classes with their own fields must carry those (DEVICE_CLASSES_FILE).
+# Every class takes part, so a source gets the class training and detection give it.
+CLASSIFIER = DeviceClassifier(DEVICE_CLASSES if CLASS_FEATURES else None)
+
+
+def required_fields(layer: str, source_id: str) -> tuple[str, ...]:
+    """The fields a source's messages must carry in a layer: its class's own, or the layer's."""
+    device_class = CLASSIFIER.classify(source_id) if CLASSIFIER else None
+    return model_features(FEATURES, CLASS_FEATURES, layer, device_class).fields
 
 
 class MessageRejected(ValueError):
@@ -65,8 +84,8 @@ def parse_message(
     :param layer: "sensor", "network" or "application".
     :param raw: Raw message value (bytes or None).
     :param max_bytes: Largest accepted message size.
-    :param fields: The layer's required fields; defaults to the configured ones
-        (FEATURES_FILE, or the built-in fields).
+    :param fields: The required fields; defaults to the configured ones for the
+        message's source_id (see required_fields).
     :return: Dict of the layer's fields as floats plus "source_id" (the
         message's source_id, or DEFAULT_SOURCE_ID when absent).
     :raises MessageRejected: With a short reason code if the message is invalid.
@@ -86,8 +105,16 @@ def parse_message(
     if not isinstance(payload, dict):
         raise MessageRejected("not_an_object")
 
+    source_id = payload.get("source_id", DEFAULT_SOURCE_ID)
+    if (
+        not isinstance(source_id, str)
+        or len(source_id) > SOURCE_ID_MAX_LENGTH
+        or not _SOURCE_ID.fullmatch(source_id)
+    ):
+        raise MessageRejected("invalid_source_id")
+
     values: dict[str, float | str] = {}
-    for name in FEATURES[layer].fields if fields is None else fields:
+    for name in required_fields(layer, source_id) if fields is None else fields:
         if name not in payload:
             raise MessageRejected("missing_field")
         value = payload[name]
@@ -98,14 +125,6 @@ def parse_message(
         if not math.isfinite(value):
             raise MessageRejected("non_finite_value")
         values[name] = value
-
-    source_id = payload.get("source_id", DEFAULT_SOURCE_ID)
-    if (
-        not isinstance(source_id, str)
-        or len(source_id) > SOURCE_ID_MAX_LENGTH
-        or not _SOURCE_ID.fullmatch(source_id)
-    ):
-        raise MessageRejected("invalid_source_id")
     values["source_id"] = source_id
     return values
 

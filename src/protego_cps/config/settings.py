@@ -49,6 +49,8 @@ class Settings:
     alerts: dict = field(default_factory=dict)
     # Device class name -> source_id patterns; empty when DEVICE_CLASSES_FILE is unset.
     device_classes: dict = field(default_factory=dict)
+    # Device class name -> layer -> LayerFeatures, for classes with their own fields.
+    class_features: dict = field(default_factory=dict)
     # Layer -> topic -> allowed source_id patterns; empty when SOURCE_TOPICS_FILE is unset.
     source_topics: dict = field(default_factory=dict)
     # Layer -> LayerFeatures; the built-in definitions when FEATURES_FILE is unset.
@@ -403,13 +405,14 @@ def _incident_gap(env):
 
 
 def _device_classes(env):
+    """:return: (class -> patterns, class -> layer -> the class's own LayerFeatures)."""
     path = _get(env, "DEVICE_CLASSES_FILE", "")
     if not path:
-        return {}
-    from protego_cps.device_classes import load_device_classes
+        return {}, {}
+    from protego_cps.device_classes import load_device_class_file
 
     try:
-        return load_device_classes(path)
+        return load_device_class_file(path)
     except ValueError as e:
         raise ConfigError(f"DEVICE_CLASSES_FILE is invalid: {e}") from None
 
@@ -483,6 +486,7 @@ def load_settings(env=None):
     """
     env = os.environ if env is None else env
     detection = _detection(env)
+    device_classes, class_features = _device_classes(env)
     return Settings(
         database=_database(env),
         kafka=_kafka(env),
@@ -494,7 +498,8 @@ def load_settings(env=None):
         service=_service(env),
         status=_status(env),
         alerts=_alerts(env),
-        device_classes=_device_classes(env),
+        device_classes=device_classes,
+        class_features=class_features,
         source_topics=_source_topics(env),
         features=_features(env),
         model_keys=_model_keys(env),
@@ -521,6 +526,7 @@ SERVICE = SETTINGS.service
 STATUS = SETTINGS.status
 ALERTS = SETTINGS.alerts
 DEVICE_CLASSES = SETTINGS.device_classes
+CLASS_FEATURES = SETTINGS.class_features
 SOURCE_TOPICS = SETTINGS.source_topics
 FEATURES = SETTINGS.features
 BUILD = SETTINGS.build
