@@ -226,6 +226,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `CORRELATION_MODE` | `tumbling` (fixed windows) or `sliding` (a window starts every quarter window); see "Cross-layer correlation" | tumbling |
 | `CORRELATION_ALPHA` | Significance level for a layer's anomaly count in a window (1e-12 to 0.5), or `auto` to use the layer's measured false positive rate | 1e-9 for deviation, auto otherwise |
 | `CORRELATION_MIN_LAYERS` | Anomalous layers needed in one window to mark it correlated (1-3) | 2 |
+| `CORRELATION_LOOKBACK_WINDOWS` | Layers significant in a source's findings up to this many windows before or after a finding count towards its correlation and severity (0-100; 0 turns it off); see "Across windows" | 2 |
 | `DETECT_INTERVAL_SECONDS` | Seconds between detection cycles | 30 |
 | `DETECT_MAX_RECORDS` | Records scored per layer per cycle | 10000 |
 | `DETECT_BACKLOG_MAX_SECONDS` | While catching up on stored records, how long windows may wait for their records to be scored before they close by the clock again; 0 always closes by the clock | 600 |
@@ -298,7 +299,7 @@ Each stored finding has `anomaly_layer` set to its significant layers (for examp
 
 A finding is identified by its source, window and correlation mode: `finding_id` is the SHA-256 of `protego-cps.finding.v1|source_id|window_start|window_end|mode` (hex), stored in a unique column. Evaluating the same window again, after a lost checkpoint, a replay or records that arrived late, therefore never stores a second finding. New evidence is merged into the stored one instead:
 
-- the layers become the union of both, as do the silent layers (see "Sources that go silent"), and severity, layer count and the correlated flag are recomputed;
+- the layers become the union of both, as do the silent layers (see "Sources that go silent") and the linked layers and findings (see "Across windows"), and severity, layer count and the correlated flag are recomputed;
 - per layer, the stronger evidence is kept (a strong anomaly first, then the lower tail probability), and the anomalous record ids of both are listed, up to 100;
 - `revision` increases and `revised_at` is set only when the content changes; identical evidence changes nothing.
 
@@ -391,6 +392,8 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "window_end": "2026-01-01T12:01:00",
   "layers": ["sensor", "network", "application"],
   "silent_layers": [],
+  "linked_layers": [],
+  "linked_findings": [],
   "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "record_ids": [1042]}},
   "model_versions": {"sensor": "2026-01-01T00:00:05"},
   "model_runs": {"sensor": "3f6c1e..."},
@@ -399,7 +402,7 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
 }
 ```
 
-`incident_id` is the finding's incident, and `alert_reason` is `opened` when the finding opened it or `escalated` when it raised the incident's severity or made it correlated; both are null with `ALERT_INCIDENT_GAP_WINDOWS=off` and for findings stored before incidents existed. `silent_layers` lists the layers the source sent nothing in during the window while records kept arriving from other sources or its other layers (see "Sources that go silent"); it is empty otherwise, and missing in findings stored before it existed. `device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model. `model_runs` gives, per layer, that model's training run (see "Model provenance"), or null for a model trained before runs were recorded.
+`incident_id` is the finding's incident, and `alert_reason` is `opened` when the finding opened it or `escalated` when it raised the incident's severity or made it correlated; both are null with `ALERT_INCIDENT_GAP_WINDOWS=off` and for findings stored before incidents existed. `silent_layers` lists the layers the source sent nothing in during the window while records kept arriving from other sources or its other layers (see "Sources that go silent"); it is empty otherwise, and missing in findings stored before it existed. `linked_layers` lists the layers significant in the source's findings in nearby windows that count towards this one's correlation and severity, and `linked_findings` their `finding_id`s (see "Across windows"); both are empty otherwise. `device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model. `model_runs` gives, per layer, that model's training run (see "Model provenance"), or null for a model trained before runs were recorded.
 
 Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY` and those not alerted on, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; incidents are in `cps_data.incidents`.
 
@@ -666,7 +669,13 @@ Each window with a significant layer becomes a finding with the layers involved 
 
 On the synthetic evaluation with the default settings, over five seeds, there were no correlated false alarms with tumbling windows at 5, 60, 120 or 300 records per layer per window, and every coordinated attack was detected. With sliding windows correlated false alarms were 0.2% of windows at 60 records and 0.6% at 300. With `DETECTOR=isolation_forest` they rise with window size, from under 1% at 60 records to about 8% at 300, because each record gets its own chance to look like a strong anomaly; keep windows to about 60 records per layer with that detector. The detection service logs a warning when a window holds more than 120 records for a layer.
 
-Correlation is per source: records with the same `source_id` (see the message format in the README) are compared across layers, and each finding names its source. Different sources in the same window do not correlate with each other, and record counts are per source. Records without a `source_id` share the source `unknown`.
+Correlation is per source: records with the same `source_id` (see the message format in the README) are compared across layers, and each finding names its source. Different sources in the same window do not correlate with each other, and record counts are per source; a source's findings in nearby windows can (see "Across windows"). Records without a `source_id` share the source `unknown`.
+
+### Across windows
+
+An attack whose layers fall into different windows, because the attacker spreads it over time or stamps each layer's records into another window (producers set the timestamps), would correlate in no window. So the layers significant in a source's findings whose windows start up to `CORRELATION_LOOKBACK_WINDOWS` windows (default 2) before or after a finding's own count towards it too: the finding lists them in `linked_layers`, and the findings they come from in `linked_findings`. It is `correlated` when its own and its linked layers reach `CORRELATION_MIN_LAYERS`, and its severity counts them, so the second layer of a spread attack raises a `medium` correlated finding and an alert. Each finding keeps its own window; a finding stored before the link, for an earlier window, is not revised. A late finding, for a window before one already stored, links to that one as well. The findings of the last few windows are kept per source (at most 10,000 sources) and saved in the detection checkpoint, so a restart does not break links.
+
+On clean synthetic data (5 seeds, 500 windows each, 5 to 300 records per layer per window, tumbling and sliding windows) a lookback of 2 added no correlated false alarm, and it correlated every two-layer attack whose layers straddled a window boundary, which tumbling windows alone never did. What it does add: two unrelated anomalies in different layers of the same source, up to two windows apart, now correlate. On the standard synthetic timeline, where a real single-layer anomaly falls in 5% of a source's windows, that made 3 to 9 correlated findings per 500 windows out of pairs of them, against none without the lookback. The public datasets hold one layer each, so their findings need one layer and are unaffected.
 
 ### Sources that go silent
 
@@ -898,9 +907,9 @@ Every scenario runs the detection service itself, on an in-memory store, over a 
 | none | | 16, two windows after the attack began (median) | |
 | `poisoned_training` | the attack's records make up 0.1%, 0.5%, 1% and 5% of the training records: retraining with a clean model in service, as `protego-cps train` does; retraining with `--no-screen`; a first training | 16 each (every attack record screened out); 16 each (the threshold check refused the new models); 16, 0, 0, 0 | #80 (done) |
 | `replay` | the attacked source reports exact copies of its earlier normal records in the sensor layer; in the sensor and network layers | 16; 16, the copies flagged as repeats (0 without that) | #82 (done) |
-| `timestamp_manipulation` | attack records held back 5 windows and stamped with their real time; each layer's record stamped one window apart; stamped 30 days earlier | 16, four windows later; 0; 16, stored at their arrival (with `INGEST_MAX_PAST_SKEW_SECONDS=0`, in windows a month ago) | #81, #85 (done) |
+| `timestamp_manipulation` | attack records held back 5 windows and stamped with their real time; each layer's record stamped one window apart; stamped 30 days earlier | 16, four windows later; 16, linked across windows (0 without the lookback); 16, stored at their arrival (with `INGEST_MAX_PAST_SKEW_SECONDS=0`, in windows a month ago) | #81, #85 (done) |
 | `source_spoofing` | extra normal records written under the attacked source's id, 1, 4 and 16 times its own: against the standard attack; against a sustained moderate one (every record anomalous at 0.07 of the standard distance from normal; 13 without dilution) | 16, 16, 16; 7, 3, 3 | #83 |
-| `low_and_slow` | each layer's anomaly 0.5, 0.75, 1 and 2 windows after the previous one, tumbling windows; sliding windows; anomalies scaled to 0.25, 0.1 and 0.05 of the standard attack | 16, 8, 0, 0; 16, 16, 0, 0; 16, 10, 0 | #81 |
+| `low_and_slow` | each layer's anomaly 0.5, 0.75, 1 and 2 windows after the previous one, tumbling windows; sliding windows; anomalies scaled to 0.25, 0.1 and 0.05 of the standard attack | 16 each (without the lookback: 16, 8, 0, 0); 16 each (16, 16, 0, 0); 16, 10, 0 | #81 (done) |
 | `missing_layer` | from the attack's window, for 3 windows, the attacked source sends nothing in the sensor, network or application layer; in any layer | 16 each, the silence reported for 7; 0, the silence reported for 7 | #84 (done) |
 | `duplication_reordering` | every record sent twice; every record delivered up to two windows after its event time | 16; 16 (5 of them through a later revision) | |
 
@@ -909,6 +918,7 @@ What is defended:
 - Redelivered and duplicated messages, and records that arrive out of order or late: late records are correlated into the stored finding as revisions (see "Finding identity and revisions"), so holding an attack's records back delays its detection without hiding it.
 - Strong anomalies cannot be diluted: one is significant in its window however many records the window holds.
 - One layer is enough to lose: two layers carry a correlated finding.
+- An attack whose layers fall in different windows, up to two apart, spread over time or stamped into different windows: since #81 a source's findings in nearby windows are linked (see "Across windows"). Spreads of 0.5 to 2 windows and the split timestamps were all detected, with tumbling or sliding windows, and no scenario gained a false alarm.
 - Exact copies of a source's recent records: since #82 they are flagged as repeats and count as strong anomalies (see "Replayed readings"), so replaying two layers no longer hides the attack. No other scenario flagged a repeat, duplicated records included, since each duplicate follows its original directly.
 - A source that stops sending in a layer, or altogether, while the pipeline keeps delivering: since #84 the silence is reported and raises the severity of the source's findings (see "Sources that go silent"). It was reported for every attack on a source learned before the attack: for 7 of the 16. The other 9 are on the three sources first attacked within their first 30 windows, which learned that three-window gap as normal and are reported only for silences of six windows or more. No other scenario reported a silence.
 - Event times far from the ingest time: since #85 they are replaced with it, so a backdated attack is reported now, in a current window (see "Ingestion and storage").
@@ -916,7 +926,8 @@ What is defended:
 What is not:
 
 - A first training on a window with a few attack records blinds the model to that attack: the threshold is set by the most extreme held-out training record. Retraining is guarded since #80 (see "Training"), but the first training is not: train it on data known to be clean.
-- An attack whose layers fall in different windows, by spreading it over time or by stamping each layer into a different window, is never correlated (#81); sliding windows help up to about three quarters of a window.
+- An attack whose layers fall more than `CORRELATION_LOOKBACK_WINDOWS` (default 2) windows apart, by spreading it over time or stamping its layers further apart; a larger lookback links more unrelated anomalies too (see "Across windows").
+- Anomalies too weak to be significant in any window, however they are spread.
 - Replays other than exact copies of a source's recent records: older ones, slightly altered ones, or from a source whose readings repeat by nature (see "Replayed readings").
 - `source_id` comes from the message, so any producer allowed on a topic can dilute or impersonate any source (#83). Restrict who can write to the topics.
 - Within `INGEST_MAX_PAST_SKEW_SECONDS`, event times are trusted: records stamped up to a day back are correlated in those windows, as late records with revisions.

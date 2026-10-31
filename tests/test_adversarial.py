@@ -21,7 +21,13 @@ DETECTION = {
     "random_state": 42,
     "strong_quantile": 0.0002,
 }
-CORRELATION = {"window_seconds": 60, "min_layers": 2, "alpha": 1e-9, "mode": "tumbling"}
+CORRELATION = {
+    "window_seconds": 60,
+    "min_layers": 2,
+    "alpha": 1e-9,
+    "mode": "tumbling",
+    "lookback_windows": 2,
+}
 
 
 @pytest.fixture(scope="module")
@@ -74,7 +80,7 @@ def test_replayed_readings_are_flagged_so_replaying_two_layers_does_not_hide_the
     assert check["other_records_repeating_an_earlier_record"] == 0
 
 
-def test_timestamps_can_split_an_attack_but_late_records_are_still_correlated(bench):
+def test_split_and_late_timestamps_are_still_correlated(bench):
     results = _by(adversarial.timestamp_manipulation(bench)["results"], "variant")
     baseline = results["none"]
     assert baseline["recall"] >= 0.8
@@ -84,8 +90,8 @@ def test_timestamps_can_split_an_attack_but_late_records_are_still_correlated(be
         results["backdated"]["median_windows_to_detection"]
         > baseline["median_windows_to_detection"]
     )
-    # One layer per window: no window holds two layers.
-    assert results["split"]["recall"] == 0.0
+    # One layer per window: linked across windows (#81).
+    assert results["split"]["recall"] >= 0.8
     # Stamped a month earlier: stored at arrival, as ingestion does beyond
     # INGEST_MAX_PAST_SKEW_SECONDS, so found as recent as the timely case (#85).
     assert results["far_back"]["recall"] == baseline["recall"]
@@ -107,12 +113,15 @@ def test_diluting_the_attacked_source_does_not_hide_strong_anomalies(bench):
     assert sustained[16]["recall"] <= sustained[0]["recall"]
 
 
-def test_spreading_or_weakening_the_attack_hides_it(bench):
-    report = adversarial.low_and_slow(bench, spreads=(0.0, 1.0), magnitudes=(1.0, 0.05))
+def test_spreading_the_attack_is_linked_but_weakening_it_hides_it(bench):
+    report = adversarial.low_and_slow(bench, spreads=(0.0, 1.0, 2.0), magnitudes=(1.0, 0.05))
     for mode in ("tumbling", "sliding"):
         spread = _by(report["results"]["spread_windows"][mode], "spread_windows")
         assert spread[0.0]["recall"] >= 0.8, mode
-        assert spread[1.0]["recall"] == 0.0, mode
+        # Layers one and two windows apart are linked (#81).
+        assert spread[1.0]["recall"] >= 0.8, mode
+        assert spread[2.0]["recall"] >= 0.8, mode
+        assert spread[2.0]["false_alarms"] == 0, mode
     magnitude = _by(report["results"]["magnitude"], "magnitude")
     assert magnitude[1.0]["recall"] >= 0.8
     assert magnitude[0.05]["recall"] == 0.0

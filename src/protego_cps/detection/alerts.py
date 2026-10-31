@@ -31,7 +31,12 @@ severity or makes it correlated. Consumers deduplicate on
       "silent_layers": ["application"],  layers the source sent nothing in during the
                                       window while records kept arriving from other
                                       sources or layers; they count towards severity
-      "per_layer": {layer: {count, records, min_score, p_value, strong, record_ids}},
+      "linked_layers": ["sensor"],    layers significant in the source's findings in
+                                      nearby windows (CORRELATION_LOOKBACK_WINDOWS);
+                                      they count towards correlated and severity
+      "linked_findings": ["..."],     the finding_ids they come from
+      "per_layer": {layer: {count, records, min_score, p_value, strong, repeated,
+                            record_ids}},
       "model_versions": {layer: trained_at},  of the model that scored each layer
       "model_runs": {layer: run_id},  the training run of that model (verify it with
                                       `protego-cps verify-model`); null for a model
@@ -76,6 +81,8 @@ _FIELDS = (
     "window_end",
     "layers",
     "silent_layers",
+    "linked_layers",
+    "linked_findings",
     "per_layer",
     "model_versions",
     "model_runs",

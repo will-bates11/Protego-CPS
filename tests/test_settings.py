@@ -47,6 +47,7 @@ def test_mock_mode_defaults():
         "min_layers": 2,
         "alpha": 1e-9,
         "mode": "tumbling",
+        "lookback_windows": 2,
     }
     assert s.detection == {
         "detector": "deviation",
@@ -485,3 +486,15 @@ def test_replay_lookback_setting():
 def test_invalid_replay_lookback_rejected(value):
     with pytest.raises(ConfigError, match="REPLAY_LOOKBACK_RECORDS"):
         load(DB_MOCK="true", REPLAY_LOOKBACK_RECORDS=value)
+
+
+def test_correlation_lookback_setting():
+    assert (
+        load(DB_MOCK="true", CORRELATION_LOOKBACK_WINDOWS="0").correlation["lookback_windows"] == 0
+    )
+
+
+@pytest.mark.parametrize("value", ["-1", "101", "2.5", "some"])
+def test_invalid_correlation_lookback_rejected(value):
+    with pytest.raises(ConfigError, match="CORRELATION_LOOKBACK_WINDOWS"):
+        load(DB_MOCK="true", CORRELATION_LOOKBACK_WINDOWS=value)

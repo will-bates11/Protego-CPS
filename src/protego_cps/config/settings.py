@@ -305,6 +305,9 @@ def _correlation(env, detector):
         "alpha": _alpha(env, detector),
         # "tumbling": fixed windows; "sliding": windows starting every quarter window.
         "mode": _correlation_mode(env),
+        # Layers significant in a source's findings up to this many windows away
+        # count towards a finding's correlation (see FindingLinker); 0 turns it off.
+        "lookback_windows": _int(env, "CORRELATION_LOOKBACK_WINDOWS", 2, 0, 100),
     }
 
 
