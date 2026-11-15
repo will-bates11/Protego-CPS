@@ -120,7 +120,7 @@ Installing the package provides these commands:
 | `protego-cps keygen --out DIR` | Create an Ed25519 key pair for signing models; `--trust FILE` also adds the public key to a trusted keys file |
 | `protego-cps models convert` | Convert pickle models of earlier versions to signed skops models, after verifying them (upgrade only) |
 | `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
-| `protego-cps-validate` | Validate configuration and create runtime directories |
+| `protego-cps-validate` | Validate configuration, create runtime directories, check the model keys, and report whether `train` and `detect` would start |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
 
 Each command can also be run as a module, for example `python -m protego_cps.cli.main detect`.
