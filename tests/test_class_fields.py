@@ -285,6 +285,72 @@ def test_storage_keeps_each_class_fields(classes):
     assert frame.loc[1, "load"] == 80.0 and np.isnan(frame.loc[1, "drum"])
 
 
+# The test data generator (#95)
+
+PUMPS = {"sources": ["device-*"], "features": {"sensor": {"fields": ["flow", "head"]}}}
+# (class file, --sources, whether ingestion accepts every generated message)
+GENERATOR_CASES = [
+    ({"pump": PUMPS}, 2, False),
+    # Only device-3 is a pump: refused once the run includes it.
+    ({"pump": {**PUMPS, "sources": ["device-3"]}}, 2, True),
+    ({"pump": {**PUMPS, "sources": ["device-3"]}}, 3, False),
+    # A class that matches no generated source, or has no fields of its own.
+    ({"pump": {**PUMPS, "sources": ["pump-*"]}}, 3, True),
+    ({"pump": ["device-*"]}, 3, True),
+    # Own fields the generator sends anyway.
+    ({"pump": {**PUMPS, "features": {"sensor": {"fields": ["sensor_3", "sensor_1"]}}}}, 2, True),
+    # Without --sources, messages have no source_id and are classified as "unknown".
+    ({"pump": {**PUMPS, "sources": ["*"]}}, 0, False),
+    ({"pump": PUMPS}, 0, True),
+]
+
+
+@pytest.mark.parametrize(("class_file", "sources", "accepted"), GENERATOR_CASES)
+def test_the_generator_refuses_exactly_what_ingestion_would_reject(
+    monkeypatch, class_file, sources, accepted
+):
+    from protego_cps.cli import generate_test_data as gen
+
+    patterns, class_features = parse_device_class_file(json.dumps(class_file))
+    missing = gen.unsendable_fields(gen.source_ids(sources), DEFAULTS, class_features, patterns)
+    assert (missing == []) == accepted
+    # Ingestion's own validation agrees on every message the run would send.
+    monkeypatch.setattr(consumer, "CLASSIFIER", DeviceClassifier(patterns))
+    monkeypatch.setattr(consumer, "CLASS_FEATURES", class_features)
+    rng = np.random.default_rng(0)
+    rejected = 0
+    for source in gen.source_ids(sources):
+        for layer, payload in gen.build_round(rng, 0.0, source).items():
+            try:
+                consumer.parse_message(layer, json.dumps(payload).encode(), 10_000)
+            except consumer.MessageRejected as e:
+                assert str(e) == "missing_field"
+                rejected += 1
+    assert (rejected == 0) == accepted
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_the_generator_names_the_class_and_fields_and_sends_nothing(monkeypatch, capsys):
+    from protego_cps.cli import generate_test_data as gen
+
+    patterns, class_features = parse_device_class_file(json.dumps({"pump": PUMPS}))
+    monkeypatch.setattr(gen, "DEVICE_CLASSES", patterns)
+    monkeypatch.setattr(gen, "CLASS_FEATURES", class_features)
+    runs = []
+
+    async def record(*args):
+        runs.append(args)
+
+    monkeypatch.setattr(gen, "send_test_data", record)
+    assert gen.main(["--sources", "2", "--rounds", "1"]) == 2
+    assert "sensor (device class pump): flow, head" in capsys.readouterr().err
+    assert runs == []
+    # Sources outside the class are fine.
+    monkeypatch.setattr(gen, "DEVICE_CLASSES", {"pump": ("pump-*",)})
+    assert gen.main(["--sources", "2", "--rounds", "1"]) == 0
+    assert len(runs) == 1
+
+
 # Training
 
 

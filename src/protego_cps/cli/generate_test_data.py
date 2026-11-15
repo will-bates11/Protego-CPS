@@ -6,19 +6,54 @@ import argparse
 import asyncio
 import logging
 import sys
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 from aiokafka.errors import KafkaError
 
 from protego_cps import synthetic
-from protego_cps.config.settings import FEATURES, KAFKA, LOGGING
-from protego_cps.feature_config import custom_field_layers
+from protego_cps.config.settings import CLASS_FEATURES, DEVICE_CLASSES, FEATURES, KAFKA, LOGGING
+from protego_cps.device_classes import DeviceClassifier
+from protego_cps.feature_config import LayerFeatures, model_features
 from protego_cps.kafka_client import create_producer
-from protego_cps.layers import LAYERS
+from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, LAYERS
 from protego_cps.logging_setup import configure_logging
 
 logger = logging.getLogger(__name__)
+
+
+def source_ids(sources: int) -> list[str | None]:
+    """The sources a run sends as: "device-1" to "device-N", or none (no source_id)."""
+    return [f"device-{i}" for i in range(1, sources + 1)] or [None]
+
+
+def unsendable_fields(
+    sources: Sequence[str | None],
+    features: Mapping[str, LayerFeatures],
+    class_features: Mapping[str, Mapping[str, LayerFeatures]],
+    device_classes: Mapping[str, Sequence[str]],
+) -> list[str]:
+    """
+    The fields ingestion requires of the generated sources that the generator
+    does not send: a source of a device class with its own fields must carry
+    those (DEVICE_CLASSES_FILE), the others the layer's (FEATURES_FILE). Looked
+    up as ingestion does, so a run either passes validation or does not start.
+    :return: One description per layer and class, empty when every message passes.
+    """
+    classifier = DeviceClassifier(device_classes if class_features else None)
+    missing: dict[tuple[str, str | None], set[str]] = {}
+    for source in sources:
+        device_class = classifier.classify(source or DEFAULT_SOURCE_ID) if classifier else None
+        for layer in LAYERS:
+            required = model_features(features, class_features, layer, device_class).fields
+            absent = set(required) - set(FIELDS[layer])
+            if absent:
+                missing.setdefault((layer, device_class), set()).update(absent)
+    return [
+        f"{layer} ({f'device class {cls}' if cls else 'FEATURES_FILE'}): {', '.join(sorted(f))}"
+        for (layer, cls), f in missing.items()
+    ]
 
 
 def build_round(rng, anomaly_rate, source_id=None):
@@ -65,7 +100,6 @@ async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None,
         layer for each of the sources "device-1" to "device-N".
     """
     rng = np.random.default_rng(seed)
-    source_ids: list[str | None] = [f"device-{i}" for i in range(1, sources + 1)] or [None]
     producer = create_producer()
     try:
         await producer.start()
@@ -76,7 +110,7 @@ async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None,
         )
         sent = 0
         while rounds is None or sent < rounds:
-            for source_id in source_ids:
+            for source_id in source_ids(sources):
                 for layer, payload in build_round(rng, anomaly_rate, source_id).items():
                     await producer.send(KAFKA["topics"][layer], payload)
                     if payload["scenario"] != "normal":
@@ -144,11 +178,11 @@ def main(argv=None):
     except ValueError as e:
         print(f"Logging configuration error: {e}", file=sys.stderr)
         return 1
-    custom = custom_field_layers(FEATURES)
-    if custom:
+    missing = unsendable_fields(source_ids(args.sources), FEATURES, CLASS_FEATURES, DEVICE_CLASSES)
+    if missing:
         print(
-            "Configuration error: the generator sends the built-in fields, but FEATURES_FILE "
-            f"defines other fields for: {', '.join(custom)}",
+            "Configuration error: the generator sends the built-in fields, and ingestion "
+            "would reject its messages for lack of these: " + "; ".join(missing),
             file=sys.stderr,
         )
         return 2
