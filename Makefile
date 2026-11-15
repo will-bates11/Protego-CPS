@@ -94,7 +94,8 @@ lock-check:
 docker:
 	docker build --build-arg PROTEGO_BUILD_COMMIT="$$(git rev-parse HEAD 2>/dev/null)" -t protego-cps:ci .
 	test "$$(docker run --rm protego-cps:ci id -u)" != "0"
-	test "$$(docker run --rm protego-cps:ci ls -A /app | tr '\n' ' ')" = "keys logs models "
+	test "$$(docker run --rm protego-cps:ci ls -A /app | tr '\n' ' ')" = "keys logs models stix "
+	test "$$(docker run --rm protego-cps:ci stat -c '%u %a' /app/stix)" = "10001 700"
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-validate
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-health --skip-kafka
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps evaluate --windows 20 > /dev/null

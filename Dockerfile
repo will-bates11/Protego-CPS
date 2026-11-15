@@ -33,13 +33,14 @@ RUN useradd --system --uid 10001 --user-group --home-dir /app --shell /usr/sbin/
 WORKDIR /app
 COPY --from=build /opt/venv /opt/venv
 # keys/ holds mount points for the model key volumes and the database password
-# volumes (keys/db/<service>); a new named volume takes the ownership and mode
-# of the directory it is mounted on, so these start out readable by the
-# application user only.
-RUN mkdir -p logs models keys/signing keys/trusted \
+# volumes (keys/db/<service>), and stix/ the mount point for STIX bundle files
+# (ALERT_STIX_DIR); a new named volume takes the ownership and mode of the
+# directory it is mounted on, so these start out usable by the application
+# user only.
+RUN mkdir -p logs models stix keys/signing keys/trusted \
         keys/db/ingest keys/db/detect keys/db/train keys/db/prune \
-    && chown -R protego:protego logs models keys \
-    && chmod 700 keys/signing keys/db/ingest keys/db/detect keys/db/train keys/db/prune
+    && chown -R protego:protego logs models stix keys \
+    && chmod 700 stix keys/signing keys/db/ingest keys/db/detect keys/db/train keys/db/prune
 
 USER 10001:10001
 

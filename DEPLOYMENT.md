@@ -250,7 +250,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `ALERT_INCIDENT_GAP_WINDOWS` | Quiet correlation windows allowed between findings of one incident, which is alerted on once (see "Incidents"); 0 to 1000, or `off` to alert on every finding | 1 |
 | `ALERT_SYSLOG_URL` | Syslog receiver for alerts (see "Syslog and CEF"): `tls://host:port` (default port 6514) or, for labs only, `udp://host:port` (514). Plain TCP is not offered. Empty disables it | none |
 | `ALERT_SYSLOG_FORMAT` | `cef`, or `json` to send the alert JSON as the message | cef |
-| `ALERT_SYSLOG_HOSTNAME` | HOSTNAME in each message and CEF `dvchost` | the host name |
+| `ALERT_SYSLOG_HOSTNAME` | HOSTNAME in each message and CEF `dvchost` | the host name; `protego-cps` with compose, whose containers' host names change on every recreate |
 | `ALERT_SYSLOG_FACILITY` | `user`, `daemon`, `auth`, `authpriv` or `local0` to `local7` | local4 |
 | `ALERT_SYSLOG_CAFILE` | CA certificates (PEM) the receiver's certificate is verified against | the system CAs |
 | `ALERT_SYSLOG_CERTFILE`, `ALERT_SYSLOG_KEYFILE` | Client certificate and unencrypted key (PEM) for receivers that require one | none |
@@ -471,7 +471,7 @@ Ids are derived from the incident (UUIDv5 under the project's namespace), so re-
 
 On the platform, create a TAXII 2.1 collection that accepts writes, with a dedicated account allowed to write to that collection only, and set `ALERT_TAXII_URL` to the collection's URL (`https://<server>/<api root>/collections/<id>/`) and `ALERT_TAXII_TOKEN_FILE` (or `ALERT_TAXII_USER` and `ALERT_TAXII_PASSWORD_FILE`) to that account's credentials. Platforms that only read from TAXII servers, rather than accept posts, need the directory output and their file import instead. The exporter was tested against a minimal TAXII 2.1 endpoint, not against a particular platform.
 
-With compose, the URLs and formats are passed through from the environment; certificates, the token and the STIX directory are files, mounted into the detection service (uid 10001 must be able to read them, and write the directory), for example in a `docker-compose.override.yml`:
+With compose, the URLs, formats, `ALERT_SYSLOG_HOSTNAME` and `ALERT_STIX_DIR` are passed through from `.env`. The detection service mounts the `stix_bundles` volume at `/app/stix`, owned by the service's user (uid 10001), so `ALERT_STIX_DIR=/app/stix` in `.env` is all the directory output needs; `docker compose cp protego-cps:/app/stix ./stix` copies the files out. To write them to a host directory instead, mount it at `/app/stix` in an override, owned by uid 10001 (`sudo install -d -o 10001 -g 10001 -m 700 ./stix`), since a host directory keeps its own owner. Certificates and the token are files, mounted into the detection service (uid 10001 must be able to read them), for example in a `docker-compose.override.yml`:
 
 ```yaml
 services:
