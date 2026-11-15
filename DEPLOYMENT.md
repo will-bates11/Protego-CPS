@@ -752,7 +752,7 @@ Before relying on any model, check the share of records it flags on recent norma
 - Errors replace the values; history features listed in the same definition are kept. Combining relations with the rolling mean and standard deviation of 20 readings detected no more attacks on HAI and BATADAL, but raised HAI 22.04's false alarms to 6.5 episodes a day, so keep drift and frozen-sensor features (see above) for the tags that need them, in their own definition.
 - Each source needs training records well beyond the number of fields; with fewer, the ridge penalty keeps the predictions stable but weak.
 
-`protego-cps-generate` and `protego-cps demo` produce the built-in fields only and refuse to run when `FEATURES_FILE` defines other fields; `protego-cps evaluate` always uses the built-in definitions.
+`protego-cps-generate` and `protego-cps demo` produce the built-in fields only. The generator refuses to start when ingestion would reject its messages for lack of fields, from `FEATURES_FILE` or from a device class matching its sources (see "Classes with their own fields"); the demo refuses to run when `FEATURES_FILE` defines other fields. `protego-cps evaluate` always uses the built-in definitions.
 
 ## Device classes
 
@@ -802,6 +802,7 @@ A layer has one set of fields (`FEATURES_FILE`, or the built-in ones), but real 
 - **Without enough records**: a class with its own fields and fewer than `TRAIN_MIN_RECORDS` records keeps its model in service, since it has no fallback; without one, its records are not scored. Its model is removed only when the class no longer has its own fields there, or leaves the file. In a layer with such classes, a shared model is trained only when the other sources have enough records; otherwise the one in service, if any, stays. Training fails only when a layer ends up with no model at all.
 - **Detection**: the layer is ready once its shared model or the model of one class with its own fields is loaded. Records no loaded model can score (a class with its own fields but no model, or other sources while the layer has no shared model) are counted in `protego_records_unscored_total{layer}` and named in a warning once per class; they are not scored, so they raise no finding. History features continue per class.
 - A class model trained with other fields than the file now gives it is refused, as for `FEATURES_FILE`; retrain after changing a class's fields.
+- **Test data**: `protego-cps-generate` sends the built-in fields only, so it refuses to start when a class with other fields matches one of its sources (`device-1` to `device-N`, or `unknown` without `--sources`); the error names the layer, class and missing fields.
 
 On HAI, with each process stage a class with its own fields and history, one deployment detects what separate deployments per stage did (`device_classes` in "Evaluation on public datasets").
 

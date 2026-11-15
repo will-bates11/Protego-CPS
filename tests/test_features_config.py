@@ -425,7 +425,10 @@ def test_generator_and_demo_refuse_custom_fields(monkeypatch, capsys):
     custom = {**DEFAULTS, "sensor": CUSTOM}
     monkeypatch.setattr(generate_test_data, "FEATURES", custom)
     assert generate_test_data.main(["--rounds", "1"]) == 2
-    assert "defines other fields for: sensor" in capsys.readouterr().err
+    assert "sensor (FEATURES_FILE): flow, temp" in capsys.readouterr().err
+    # Fields among the built-in ones are sent, so they do not stop the generator.
+    fewer = {**DEFAULTS, "sensor": LayerFeatures(fields=("sensor_2", "sensor_1"))}
+    assert generate_test_data.unsendable_fields([None, "device-1"], fewer, {}, {}) == []
     monkeypatch.setattr(main, "FEATURES", custom)
     assert main.main(["demo"]) == 2
 
