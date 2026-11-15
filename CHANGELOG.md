@@ -29,6 +29,7 @@ Notable changes to this project are recorded here. The format follows [Keep a Ch
 ### Fixed
 
 - `protego-cps-generate` checks the fields ingestion will require of its sources, including those of device classes with their own fields (`DEVICE_CLASSES_FILE`), and refuses to start, naming the layer, class and missing fields, instead of sending messages that are all rejected. A `FEATURES_FILE` whose fields are among the built-in ones no longer stops it (#95).
+- `protego-cps-validate` no longer reports "Ready to run" for a configuration `detect` refuses: it loads the model keys as `train` and `detect` do, fails when a key file is set but unusable (missing, unreadable, empty, malformed, too permissive, or a private key among the trusted ones), reports for `train` and `detect` whether each would start and why not, and says when `MODEL_DIR` holds no models yet. `--help` lists its exit status, and its output uses plain `ok:`, `error:` and `note:` prefixes (#96).
 
 ## [0.1.0] - 2026-10-29
 

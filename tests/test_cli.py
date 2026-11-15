@@ -130,7 +130,7 @@ def test_validate_setup_creates_runtime_directories(tmp_path, monkeypatch, capsy
 
     monkeypatch.setitem(settings.LOGGING, "log_file", "logs/app.log")
     monkeypatch.chdir(tmp_path)
-    assert validate_setup.main() == 0
+    assert validate_setup.main([]) == 0
     assert (tmp_path / "models").is_dir()
     assert (tmp_path / "logs").is_dir()
     assert "ALL CHECKS PASSED" in capsys.readouterr().out
@@ -141,7 +141,104 @@ def test_validate_setup_reports_unwritable_directory(tmp_path, monkeypatch):
     blocker.write_text("")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(validate_setup, "_runtime_dirs", lambda: [str(blocker / "models")])
-    assert validate_setup.main() == 1
+    assert validate_setup.main([]) == 1
+
+
+# validate setup: model keys (#96)
+
+
+def run_validate(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    status = validate_setup.main([])
+    return status, capsys.readouterr().out
+
+
+def test_validate_says_which_commands_would_refuse_without_keys(tmp_path, monkeypatch, capsys):
+    status, out = run_validate(tmp_path, monkeypatch, capsys)
+    # An unset key is this host's role, not a failure; but nothing claims detect is ready.
+    assert status == 0
+    assert "protego-cps detect: would refuse to start: MODEL_TRUSTED_KEYS_FILE is required" in out
+    assert "protego-cps train: would refuse to start: MODEL_SIGNING_KEY_FILE is required" in out
+    assert "MODEL_DIR holds no models yet" in out
+    assert "Ready to run" not in out
+
+
+@pytest.mark.usefixtures("detector_keys")
+def test_validate_reports_detect_ready_with_trusted_keys(tmp_path, monkeypatch, capsys):
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "sensor_model.skops").write_bytes(b"")
+    status, out = run_validate(tmp_path, monkeypatch, capsys)
+    assert status == 0
+    assert "MODEL_TRUSTED_KEYS_FILE holds 1 public key(s)" in out
+    assert "protego-cps detect: would start" in out
+    assert "MODEL_DIR holds 1 model file(s)" in out
+
+
+@pytest.mark.usefixtures("trainer_keys")
+def test_validate_reports_train_ready_with_a_signing_key(tmp_path, monkeypatch, capsys):
+    status, out = run_validate(tmp_path, monkeypatch, capsys)
+    assert status == 0
+    assert "protego-cps train: would start" in out
+    assert "protego-cps detect: would refuse to start" in out
+
+
+@pytest.mark.usefixtures("trainer_keys", "detector_keys")
+def test_validate_reports_that_detect_refuses_a_signing_key(tmp_path, monkeypatch, capsys):
+    status, out = run_validate(tmp_path, monkeypatch, capsys)
+    assert status == 0
+    assert "protego-cps train: would start" in out
+    assert "protego-cps detect: would refuse to start: MODEL_SIGNING_KEY_FILE is set" in out
+
+
+@pytest.mark.parametrize("broken", ["missing", "directory", "empty", "garbage", "private"])
+def test_validate_fails_on_an_unusable_trusted_keys_file(
+    tmp_path, monkeypatch, capsys, key_files, broken
+):
+    from protego_cps.cli import main as cli
+
+    path = tmp_path / "trusted.pem"
+    if broken == "directory":
+        path.mkdir()
+    elif broken == "empty":
+        path.write_bytes(b"")
+    elif broken == "garbage":
+        path.write_bytes(b"not a key\n")
+    elif broken == "private":
+        path.write_bytes(key_files.private.read_bytes())
+    monkeypatch.setitem(cli.MODEL_KEYS, "trusted_keys_file", str(path))
+    status, out = run_validate(tmp_path, monkeypatch, capsys)
+    assert status == 1
+    assert "error: " in out and "MODEL_TRUSTED_KEYS_FILE" in out
+    assert "ALL CHECKS PASSED" not in out
+    # Key material is never printed.
+    assert "PRIVATE KEY" not in out and "MC4CAQ" not in out
+
+
+@pytest.mark.parametrize("broken", ["missing", "permissive", "public"])
+def test_validate_fails_on_an_unusable_signing_key(
+    tmp_path, monkeypatch, capsys, key_files, broken
+):
+    from protego_cps.cli import main as cli
+
+    path = tmp_path / "signing.pem"
+    if broken == "permissive":
+        path.write_bytes(key_files.private.read_bytes())
+        path.chmod(0o644)
+    elif broken == "public":
+        path.write_bytes(key_files.public_pem)
+        path.chmod(0o600)
+    monkeypatch.setitem(cli.MODEL_KEYS, "signing_key_file", str(path))
+    status, out = run_validate(tmp_path, monkeypatch, capsys)
+    assert status == 1
+    assert "error: " in out and "MODEL_SIGNING_KEY_FILE" in out
+    assert "PRIVATE KEY" not in out
+
+
+def test_validate_help_lists_its_exit_status(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        validate_setup.main(["--help"])
+    assert exit_info.value.code == 0
+    assert "Exit status: 0" in capsys.readouterr().out
 
 
 # data generator
