@@ -77,6 +77,18 @@ docker compose --env-file .env --env-file certs/tls.env \
   -f docker-compose.yml -f docker-compose.tls.yml up -d
 ```
 
+Every later compose command needs the same files: `ps`, `logs`, `exec`, `run --rm trainer` and `down` without them use the plain stack, so they report the wrong services or start containers without the TLS settings, which then cannot reach the broker. Rather than repeating the flags, set them once for the shell (`:` separates the compose files, `,` the environment files):
+
+```bash
+export COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml
+export COMPOSE_ENV_FILES=.env,certs/tls.env
+
+docker compose up -d
+docker compose --profile train run --rm trainer
+docker compose logs -f protego-cps
+docker compose down
+```
+
 - Clients verify the broker certificate against `certs/ca.pem` and authenticate as user `protego`. Wrong CA, wrong password and plaintext connections are refused.
 - A one-shot `kafka-init` service creates or updates the SCRAM user on every start. It shares the broker's network namespace, so it can use a plaintext listener bound to `127.0.0.1:9095` inside the broker container. That listener is not reachable from other containers or the host.
 - Host tools can connect to `localhost:9094` with SASL_SSL, the same CA and the same credentials.
