@@ -8,7 +8,6 @@ readiness through the status endpoint.
 Exit status 0 means healthy.
 """
 
-import argparse
 import asyncio
 import json
 import os
@@ -16,6 +15,7 @@ import sys
 import urllib.error
 import urllib.request
 
+from protego_cps.cli.arguments import parse_health as parse_args
 from protego_cps.config.settings import DATABASE, KAFKA, LOGGING, MODEL_DIR, SOURCE_TOPICS, STATUS
 
 TIMEOUT_SECONDS = 5
@@ -134,17 +134,6 @@ def health_check(skip_kafka=False, service=False):
     for name, (ok, detail) in checks.items():
         print(f"  {name}: {'PASS' if ok else 'FAIL'} ({detail})")
     return all(ok for ok, _ in checks.values())
-
-
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(prog="protego-cps-health", description=__doc__.strip())
-    parser.add_argument("--skip-kafka", action="store_true", help="do not contact Kafka")
-    parser.add_argument(
-        "--service",
-        action="store_true",
-        help="check the running service's /readyz endpoint instead",
-    )
-    return parser.parse_args(argv)
 
 
 def main(argv=None):

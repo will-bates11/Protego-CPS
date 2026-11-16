@@ -2,7 +2,9 @@
 Console script entry points.
 
 Configuration is validated when protego_cps.config.settings is first
-imported. Importing the command modules here, inside a handler, turns a
+imported. Arguments are parsed first, by protego_cps.cli.arguments, which
+loads none: --help and argument errors never need a configuration, nor does
+keygen. Importing the command modules here, inside a handler, then turns a
 configuration error into a one-line message and exit status 2 instead of a
 traceback.
 """
@@ -10,6 +12,7 @@ traceback.
 import importlib
 import sys
 
+from protego_cps.cli import arguments, keygen
 from protego_cps.config.errors import ConfigError
 
 CONFIG_ERROR_EXIT = 2
@@ -25,11 +28,21 @@ def _launch(module_name, function_name, *args):
 
 
 def pipeline():
-    return _launch("protego_cps.cli.main", "run")
+    argv = sys.argv[1:]
+    args = arguments.parse_main(argv)
+    if args.command == "keygen":
+        try:
+            return keygen.cmd_keygen(args)
+        except ConfigError as e:
+            print(f"Configuration error: {e}", file=sys.stderr)
+            return CONFIG_ERROR_EXIT
+    return _launch("protego_cps.cli.main", "main", argv)
 
 
 def health():
-    return _launch("protego_cps.cli.health_check", "main")
+    argv = sys.argv[1:]
+    arguments.parse_health(argv)
+    return _launch("protego_cps.cli.health_check", "main", argv)
 
 
 def validate():
@@ -37,7 +50,9 @@ def validate():
 
 
 def generate():
-    return _launch("protego_cps.cli.generate_test_data", "main")
+    argv = sys.argv[1:]
+    arguments.parse_generate(argv)
+    return _launch("protego_cps.cli.generate_test_data", "main", argv)
 
 
 def ingest_layer(layer):

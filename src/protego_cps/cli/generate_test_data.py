@@ -2,7 +2,6 @@
 Send synthetic layer data to the Kafka topics, optionally with labelled anomalies.
 """
 
-import argparse
 import asyncio
 import logging
 import sys
@@ -13,6 +12,7 @@ import numpy as np
 from aiokafka.errors import KafkaError
 
 from protego_cps import synthetic
+from protego_cps.cli.arguments import parse_generate as parse_args
 from protego_cps.config.settings import CLASS_FEATURES, DEVICE_CLASSES, FEATURES, KAFKA, LOGGING
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import LayerFeatures, model_features
@@ -125,49 +125,6 @@ async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None,
         await producer.flush()
     finally:
         await producer.stop()
-
-
-def _rate(value):
-    rate = float(value)
-    if not 0.0 <= rate <= 1.0:
-        raise argparse.ArgumentTypeError("must be between 0 and 1")
-    return rate
-
-
-def _positive(value):
-    number = float(value)
-    if not number > 0:
-        raise argparse.ArgumentTypeError("must be positive")
-    return number
-
-
-def _non_negative_int(value):
-    number = int(value)
-    if number < 0:
-        raise argparse.ArgumentTypeError("must not be negative")
-    return number
-
-
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="protego-cps-generate", description="Send synthetic data to the Kafka topics."
-    )
-    parser.add_argument("--interval", type=_positive, default=1.0, help="seconds between rounds")
-    parser.add_argument(
-        "--anomaly-rate",
-        type=_rate,
-        default=0.0,
-        help="probability that a round contains an anomaly (default 0)",
-    )
-    parser.add_argument("--seed", type=int, default=None, help="random seed")
-    parser.add_argument("--rounds", type=int, default=None, help="stop after this many rounds")
-    parser.add_argument(
-        "--sources",
-        type=_non_negative_int,
-        default=0,
-        help="number of simulated devices, each tagged with a source_id (default 0: none)",
-    )
-    return parser.parse_args(argv)
 
 
 def main(argv=None):

@@ -1,0 +1,301 @@
+"""
+Command line arguments of the console scripts.
+
+Nothing here loads the configuration (protego_cps.config.settings), so
+--help, argument errors and commands that need no configuration (keygen)
+work before it is set; the launcher parses first and loads it only for the
+commands that use it.
+"""
+
+import argparse
+
+from protego_cps.detection.adversarial_scenarios import SCENARIOS
+from protego_cps.layers import LAYERS
+
+HEALTH_DESCRIPTION = """Health checks for monitoring and container orchestration.
+
+By default checks the database, Kafka broker connectivity and the runtime
+directories. With --service it instead asks the running detection or
+ingestion service (`protego-cps detect` or `protego-cps ingest`) for its
+readiness through the status endpoint.
+Exit status 0 means healthy."""
+
+
+VERIFY_HELP = (
+    "check a model's signature and whether its training records are unchanged "
+    "(exit 0 unchanged, 1 changed or invalid, 3 cannot check, 4 database unreachable)"
+)
+
+
+def _positive_float(value):
+    number = float(value)
+    if not number > 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
+def _positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def parse_main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="protego-cps", description="Cross-layer anomaly detection for CPS environments."
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    detect = commands.add_parser(
+        "detect", help="run ingestion and continuous detection until stopped"
+    )
+    detect.add_argument(
+        "--no-ingest",
+        action="store_true",
+        help="only detect on stored records; run `protego-cps ingest` to consume Kafka",
+    )
+    ingest = commands.add_parser(
+        "ingest", help="consume Kafka and store records until stopped, without detection"
+    )
+    ingest.add_argument(
+        "--layer",
+        action="append",
+        choices=LAYERS,
+        help="consume only this layer's topic; repeat for several (default: all layers)",
+    )
+    train = commands.add_parser("train", help="train all layer models on recent stored records")
+    train.add_argument(
+        "--no-screen",
+        action="store_true",
+        help="do not leave out training records the models in service rate as strong "
+        "anomalies (for retraining after the plant deliberately changed how it runs)",
+    )
+    train.add_argument(
+        "--accept-threshold-change",
+        action="store_true",
+        help="save new models even if their threshold rose more than TRAIN_MAX_THRESHOLD_RISE "
+        "times above the models in service",
+    )
+    train.add_argument(
+        "--reproduce",
+        metavar="MANIFEST",
+        help="train this model again from its recorded data and settings, without saving, "
+        "and report whether it scores identically (exit 0 identical, 1 different, "
+        "3 cannot check, 4 database unreachable)",
+    )
+    train.add_argument(
+        "--export-training-data",
+        metavar="DIR",
+        help="also write each model's training records to DIR (mode 0600), so it can be "
+        "verified and reproduced after RETENTION_DAYS prunes them; holds plant data, so "
+        "keep DIR as protected as the database, and outside MODEL_DIR",
+    )
+    train.add_argument(
+        "--training-data",
+        metavar="FILE",
+        help="with --reproduce: train again from this export (see --export-training-data) "
+        "instead of the database, after checking it against the model's signed digest",
+    )
+    verify = commands.add_parser(
+        "verify-model",
+        help=VERIFY_HELP,
+        description=VERIFY_HELP[0].upper() + VERIFY_HELP[1:] + ".",
+    )
+    verify.add_argument("path", help="the model file or its manifest")
+    verify.add_argument(
+        "--training-data",
+        metavar="FILE",
+        help="check this export of the training records (see train --export-training-data) "
+        "against the model's signed digest instead of querying the database",
+    )
+    verify.add_argument(
+        "--trusted-keys",
+        metavar="FILE",
+        help="public keys the model may be signed with (default: MODEL_TRUSTED_KEYS_FILE)",
+    )
+    commands.add_parser("migrate", help="apply pending database schema migrations")
+    roles = commands.add_parser(
+        "roles",
+        help="apply the least-privilege database roles (after migrate) and create or update "
+        "service login roles; needs the database owner or a superuser",
+    )
+    roles.add_argument("--print", action="store_true", help="print the roles SQL and exit")
+    roles.add_argument(
+        "--login",
+        action="append",
+        metavar="NAME=SERVICE:PASSWORD_FILE",
+        help="create or update login role NAME as a member of SERVICE's group only "
+        "(migrate, ingest, detect, train or prune), with the password in PASSWORD_FILE; "
+        "repeat for several",
+    )
+    roles.add_argument(
+        "--create-passwords",
+        action="store_true",
+        help="write a new random password (mode 0600) to each missing PASSWORD_FILE",
+    )
+    prune_parser = commands.add_parser(
+        "prune", help="delete records and findings older than a number of days"
+    )
+    prune_parser.add_argument(
+        "--days", type=_positive_float, default=None, help="defaults to RETENTION_DAYS"
+    )
+    demo = commands.add_parser(
+        "demo", help="self-contained demonstration on synthetic data (DB_MOCK=true)"
+    )
+    demo.add_argument("--seed", type=int, default=0)
+    evaluate_parser = commands.add_parser(
+        "evaluate",
+        help="measure detection quality on synthetic labelled data or a public CPS dataset",
+    )
+    evaluate_parser.add_argument("--seed", type=int, default=0)
+    evaluate_parser.add_argument(
+        "--windows",
+        type=_positive_int,
+        help="timeline length in windows (default: 500, or 240 with --adversarial)",
+    )
+    evaluate_parser.add_argument(
+        "--device-classes",
+        action="store_true",
+        help="compare a shared model with per-device-class models on two kinds of device",
+    )
+    evaluate_parser.add_argument(
+        "--windowing",
+        action="store_true",
+        help="compare tumbling and sliding correlation windows, including attacks "
+        "that straddle a window boundary",
+    )
+    evaluate_parser.add_argument(
+        "--history",
+        action="store_true",
+        help="compare per-record sensor features with history features on slow drift "
+        "and frozen sensor scenarios",
+    )
+    evaluate_parser.add_argument(
+        "--adversarial",
+        action="store_true",
+        help="run scenarios in which an attacker targets the detector or the pipeline, "
+        "through the detection service on an in-memory store",
+    )
+    evaluate_parser.add_argument(
+        "--scenario",
+        action="append",
+        choices=SCENARIOS,
+        help="with --adversarial, run only this scenario (repeatable; default: all)",
+    )
+    evaluate_parser.add_argument(
+        "--dataset",
+        choices=("hai", "batadal", "skab", "tep", "swat", "wadi"),
+        help="evaluate on a public CPS dataset instead of synthetic data",
+    )
+    evaluate_parser.add_argument(
+        "--path",
+        default="datasets",
+        help="directory holding the dataset's own directory (default: %(default)s)",
+    )
+    evaluate_parser.add_argument(
+        "--download",
+        action="store_true",
+        help="download the dataset first and verify its pinned checksums (all but SWaT and WADI)",
+    )
+    evaluate_parser.add_argument(
+        "--version", help="dataset version (HAI: 20.07, 21.03, 22.04 or 23.05)"
+    )
+    evaluate_parser.add_argument(
+        "--train-max-records",
+        type=_positive_int,
+        help="training records per model, evenly spaced (default: TRAIN_MAX_RECORDS)",
+    )
+    evaluate_parser.add_argument(
+        "--window-seconds",
+        type=_positive_int,
+        help="correlation window (default: per dataset, 60 for HAI)",
+    )
+    keygen = commands.add_parser("keygen", help="create an Ed25519 key pair for signing models")
+    keygen.add_argument("--out", required=True, help="directory for the key files")
+    keygen.add_argument(
+        "--name", default="model_signing_key", help="file name stem (default: %(default)s)"
+    )
+    keygen.add_argument(
+        "--passphrase-file", help="encrypt the private key with the passphrase in this file"
+    )
+    keygen.add_argument(
+        "--trust", metavar="FILE", help="also append the public key to this trusted keys file"
+    )
+    keygen.add_argument(
+        "--if-missing",
+        action="store_true",
+        help="do nothing, successfully, when the key pair already exists",
+    )
+    models = commands.add_parser("models", help="manage model files")
+    model_commands = models.add_subparsers(dest="models_command", required=True, metavar="ACTION")
+    convert = model_commands.add_parser(
+        "convert",
+        help="convert the pickle models in MODEL_DIR to skops models signed with "
+        "MODEL_SIGNING_KEY_FILE, after verifying them",
+    )
+    convert.add_argument(
+        "--hmac-key-file",
+        help="file holding the old MODEL_SIGNING_KEY, for version 1 (HMAC) manifests "
+        "(default: the variable)",
+    )
+    convert.add_argument(
+        "--trusted-keys",
+        metavar="FILE",
+        help="public keys version 2 manifests may be signed with, besides the signing key's own",
+    )
+    return parser.parse_args(argv)
+
+
+def parse_health(argv=None):
+    parser = argparse.ArgumentParser(prog="protego-cps-health", description=HEALTH_DESCRIPTION)
+    parser.add_argument("--skip-kafka", action="store_true", help="do not contact Kafka")
+    parser.add_argument(
+        "--service",
+        action="store_true",
+        help="check the running service's /readyz endpoint instead",
+    )
+    return parser.parse_args(argv)
+
+
+def _rate(value):
+    rate = float(value)
+    if not 0.0 <= rate <= 1.0:
+        raise argparse.ArgumentTypeError("must be between 0 and 1")
+    return rate
+
+
+def _positive(value):
+    number = float(value)
+    if not number > 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
+def _non_negative_int(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return number
+
+
+def parse_generate(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="protego-cps-generate", description="Send synthetic data to the Kafka topics."
+    )
+    parser.add_argument("--interval", type=_positive, default=1.0, help="seconds between rounds")
+    parser.add_argument(
+        "--anomaly-rate",
+        type=_rate,
+        default=0.0,
+        help="probability that a round contains an anomaly (default 0)",
+    )
+    parser.add_argument("--seed", type=int, default=None, help="random seed")
+    parser.add_argument("--rounds", type=int, default=None, help="stop after this many rounds")
+    parser.add_argument(
+        "--sources",
+        type=_non_negative_int,
+        default=0,
+        help="number of simulated devices, each tagged with a source_id (default 0: none)",
+    )
+    return parser.parse_args(argv)

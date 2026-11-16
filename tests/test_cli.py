@@ -54,15 +54,118 @@ def runtime_dirs(tmp_path, monkeypatch):
 def _run_command(function_name, **env):
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "KAFKA_", "MODEL_"))}
     clean.update(env)
+    argv = {"health": ["--skip-kafka"], "pipeline": ["migrate"]}.get(function_name, [])
+    return _launch_in_subprocess(function_name, argv, clean)
+
+
+def _launch_in_subprocess(function_name, argv, env, cwd=None):
+    """Run a console script's launcher function in a fresh interpreter, with this argv."""
     code = (
-        "import sys; sys.argv = ['x', '--skip-kafka'] if '"
-        + function_name
-        + "' == 'health' else ['x']; from protego_cps.cli import launcher; "
-        + f"sys.exit(launcher.{function_name}())"
+        f"import sys; sys.argv = ['x', *{argv!r}]; from protego_cps.cli import launcher; "
+        f"sys.exit(launcher.{function_name}())"
     )
     return subprocess.run(
-        [sys.executable, "-c", code], env=clean, capture_output=True, text=True, timeout=60
+        [sys.executable, "-c", code], env=env, cwd=cwd, capture_output=True, text=True, timeout=60
     )
+
+
+def _empty_environment():
+    """No configuration at all: only what the interpreter needs to run."""
+    return {k: os.environ[k] for k in ("PATH", "HOME", "SYSTEMROOT") if k in os.environ}
+
+
+COMMANDS = (
+    "detect",
+    "ingest",
+    "train",
+    "verify-model",
+    "migrate",
+    "roles",
+    "prune",
+    "demo",
+    "evaluate",
+    "keygen",
+    "models",
+)
+
+
+@pytest.mark.parametrize(
+    ("function_name", "argv"),
+    [
+        ("pipeline", ["--help"]),
+        *(("pipeline", [command, "--help"]) for command in COMMANDS),
+        ("pipeline", ["models", "convert", "--help"]),
+        ("health", ["--help"]),
+        ("generate", ["--help"]),
+        ("validate", ["--help"]),
+    ],
+)
+def test_help_needs_no_configuration(function_name, argv):
+    # #94: before, every --help failed with a configuration error.
+    result = _launch_in_subprocess(function_name, argv, _empty_environment())
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("usage:") and result.stderr == ""
+
+
+def test_the_help_tests_cover_every_command():
+    assert set(COMMANDS) == set(main.COMMANDS)
+
+
+@pytest.mark.parametrize("command", ["verify-model", "train"])
+def test_help_lists_the_database_exit_status(command):
+    result = _launch_in_subprocess("pipeline", [command, "--help"], _empty_environment())
+    assert "4 database unreachable" in " ".join(result.stdout.split())
+
+
+def test_scenario_choices_are_the_evaluations_scenarios():
+    from protego_cps.cli import arguments
+    from protego_cps.detection import adversarial
+
+    assert arguments.SCENARIOS is adversarial.SCENARIOS
+
+
+def test_argument_errors_need_no_configuration():
+    result = _launch_in_subprocess("pipeline", ["nosuch"], _empty_environment())
+    assert result.returncode == 2 and "invalid choice: 'nosuch'" in result.stderr
+    assert "Configuration error" not in result.stderr
+
+
+def test_keygen_needs_no_configuration(tmp_path):
+    result = _launch_in_subprocess(
+        "pipeline", ["keygen", "--out", str(tmp_path / "keys")], _empty_environment()
+    )
+    assert result.returncode == 0, result.stderr
+    private = tmp_path / "keys" / "model_signing_key.pem"
+    assert private.stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / "keys" / "model_signing_key.pub.pem").exists()
+    # Its own errors are still one line and exit 2.
+    again = _launch_in_subprocess(
+        "pipeline",
+        ["keygen", "--out", str(tmp_path / "k2"), "--passphrase-file", str(tmp_path / "none")],
+        _empty_environment(),
+    )
+    assert again.returncode == 2
+    assert again.stderr.strip().startswith("Configuration error: Cannot read the passphrase file")
+
+
+@pytest.mark.parametrize("argv", [["migrate"], ["detect"], ["verify-model", "model.skops"]])
+def test_commands_that_use_the_configuration_still_require_it(argv):
+    result = _launch_in_subprocess("pipeline", argv, _empty_environment())
+    assert result.returncode == 2
+    assert result.stderr.strip() == (
+        "Configuration error: DB_PASSWORD (or DB_PASSWORD_FILE) is required when DB_MOCK is false"
+    )
+
+
+def test_the_launcher_loads_no_configuration():
+    code = (
+        "import sys; import protego_cps.cli.launcher; "
+        "sys.exit('protego_cps.config.settings' in sys.modules)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=_empty_environment(), capture_output=True, timeout=60
+    )
+    assert result.returncode == 0
 
 
 @pytest.mark.parametrize("function_name", ["pipeline", "health", "generate"])
