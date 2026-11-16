@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from protego_cps import synthetic
 from protego_cps.detection import repeats, screening
+from protego_cps.detection.adversarial_scenarios import SCENARIOS
 from protego_cps.detection.anomaly_detection import (
     fit_bundle,
     manifest_path,
@@ -56,16 +57,6 @@ ATTACK_RATE = 0.05
 ATTACK_SPACING = 6
 TRAIN_RECORDS = 2000
 START = datetime(2026, 1, 1)
-
-SCENARIOS = (
-    "poisoned_training",
-    "replay",
-    "timestamp_manipulation",
-    "source_spoofing",
-    "low_and_slow",
-    "missing_layer",
-    "duplication_reordering",
-)
 
 
 # The plant

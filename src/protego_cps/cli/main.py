@@ -3,7 +3,6 @@ protego-cps command line: detect, ingest, train, verify-model, migrate, roles,
 prune, demo, evaluate, keygen and models.
 """
 
-import argparse
 import asyncio
 import json
 import logging
@@ -21,6 +20,8 @@ import psycopg2
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from protego_cps import metrics, provenance, synthetic
+from protego_cps.cli.arguments import parse_main as parse_args
+from protego_cps.cli.keygen import cmd_keygen
 from protego_cps.config.errors import ConfigError
 from protego_cps.config.settings import (
     ALERTS,
@@ -41,8 +42,8 @@ from protego_cps.config.settings import (
     legacy_hmac_key,
 )
 from protego_cps.detection import screening
-from protego_cps.detection.adversarial import SCENARIOS as ADVERSARIAL_SCENARIOS
 from protego_cps.detection.adversarial import evaluate_adversarial
+from protego_cps.detection.adversarial_scenarios import SCENARIOS as ADVERSARIAL_SCENARIOS
 from protego_cps.detection.alerts import AlertPublisher
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
@@ -73,9 +74,7 @@ from protego_cps.model_signing import (
     ModelIntegrityError,
     Signer,
     TrustedKeys,
-    generate_key_pair,
     load_signer,
-    parse_trusted_keys,
 )
 from protego_cps.status_server import ServiceStatus, start_status_server
 from protego_cps.storage import get_storage
@@ -953,57 +952,6 @@ def cmd_evaluate(args):
     return EXIT_OK
 
 
-# keygen
-
-
-def _read_passphrase(path):
-    try:
-        with open(path, "rb") as f:
-            passphrase = f.read(64 * 1024).rstrip(b"\r\n")
-    except OSError as e:
-        raise ConfigError(f"Cannot read the passphrase file: {e.strerror}") from None
-    if not passphrase:
-        raise ConfigError("The passphrase file is empty")
-    return passphrase
-
-
-def _create(path, data, mode):
-    """Write a new file with the given mode; never overwrite."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-
-
-def cmd_keygen(args):
-    passphrase = _read_passphrase(args.passphrase_file) if args.passphrase_file else None
-    private_pem, public_pem, key = generate_key_pair(passphrase)
-    os.makedirs(args.out, mode=0o700, exist_ok=True)
-    private_path = os.path.join(args.out, f"{args.name}.pem")
-    public_path = os.path.join(args.out, f"{args.name}.pub.pem")
-    existing = [path for path in (private_path, public_path) if os.path.exists(path)]
-    if args.if_missing and len(existing) == 2:
-        with open(public_path, "rb") as f:
-            [key] = parse_trusted_keys(f.read(), public_path)
-        print(f"key_id: {key} (already exists: {private_path})")
-        return EXIT_OK
-    if existing:
-        print(f"{existing[0]} already exists; choose another --name or --out", file=sys.stderr)
-        return EXIT_CONFIG
-    _create(private_path, private_pem, 0o600)
-    _create(public_path, public_pem, 0o644)
-    print(f"key_id: {key}")
-    print(f"private key: {private_path}  (MODEL_SIGNING_KEY_FILE, trainer only)")
-    print(f"public key: {public_path}")
-    if args.trust:
-        fd = os.open(args.trust, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        with os.fdopen(fd, "ab") as f:
-            f.write(public_pem)
-        with open(args.trust, "rb") as f:
-            trusted = parse_trusted_keys(f.read(), args.trust)
-        print(f"trusted keys: {args.trust} now holds {len(trusted)} (MODEL_TRUSTED_KEYS_FILE)")
-    return EXIT_OK
-
-
 # models
 
 
@@ -1046,226 +994,6 @@ COMMANDS = {
     "keygen": cmd_keygen,
     "models": cmd_models_convert,
 }
-
-
-def _positive_float(value):
-    number = float(value)
-    if not number > 0:
-        raise argparse.ArgumentTypeError("must be positive")
-    return number
-
-
-def _positive_int(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return number
-
-
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="protego-cps", description="Cross-layer anomaly detection for CPS environments."
-    )
-    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-
-    detect = commands.add_parser(
-        "detect", help="run ingestion and continuous detection until stopped"
-    )
-    detect.add_argument(
-        "--no-ingest",
-        action="store_true",
-        help="only detect on stored records; run `protego-cps ingest` to consume Kafka",
-    )
-    ingest = commands.add_parser(
-        "ingest", help="consume Kafka and store records until stopped, without detection"
-    )
-    ingest.add_argument(
-        "--layer",
-        action="append",
-        choices=LAYERS,
-        help="consume only this layer's topic; repeat for several (default: all layers)",
-    )
-    train = commands.add_parser("train", help="train all layer models on recent stored records")
-    train.add_argument(
-        "--no-screen",
-        action="store_true",
-        help="do not leave out training records the models in service rate as strong "
-        "anomalies (for retraining after the plant deliberately changed how it runs)",
-    )
-    train.add_argument(
-        "--accept-threshold-change",
-        action="store_true",
-        help="save new models even if their threshold rose more than TRAIN_MAX_THRESHOLD_RISE "
-        "times above the models in service",
-    )
-    train.add_argument(
-        "--reproduce",
-        metavar="MANIFEST",
-        help="train this model again from its recorded data and settings, without saving, "
-        "and report whether it scores identically (exit 0 identical, 1 different, "
-        "3 cannot check)",
-    )
-    train.add_argument(
-        "--export-training-data",
-        metavar="DIR",
-        help="also write each model's training records to DIR (mode 0600), so it can be "
-        "verified and reproduced after RETENTION_DAYS prunes them; holds plant data, so "
-        "keep DIR as protected as the database, and outside MODEL_DIR",
-    )
-    train.add_argument(
-        "--training-data",
-        metavar="FILE",
-        help="with --reproduce: train again from this export (see --export-training-data) "
-        "instead of the database, after checking it against the model's signed digest",
-    )
-    verify = commands.add_parser(
-        "verify-model",
-        help="check a model's signature and whether its training records are unchanged "
-        "(exit 0 unchanged, 1 changed or invalid, 3 cannot check)",
-    )
-    verify.add_argument("path", help="the model file or its manifest")
-    verify.add_argument(
-        "--training-data",
-        metavar="FILE",
-        help="check this export of the training records (see train --export-training-data) "
-        "against the model's signed digest instead of querying the database",
-    )
-    verify.add_argument(
-        "--trusted-keys",
-        metavar="FILE",
-        help="public keys the model may be signed with (default: MODEL_TRUSTED_KEYS_FILE)",
-    )
-    commands.add_parser("migrate", help="apply pending database schema migrations")
-    roles = commands.add_parser(
-        "roles",
-        help="apply the least-privilege database roles (after migrate) and create or update "
-        "service login roles; needs the database owner or a superuser",
-    )
-    roles.add_argument("--print", action="store_true", help="print the roles SQL and exit")
-    roles.add_argument(
-        "--login",
-        action="append",
-        metavar="NAME=SERVICE:PASSWORD_FILE",
-        help="create or update login role NAME as a member of SERVICE's group only "
-        "(migrate, ingest, detect, train or prune), with the password in PASSWORD_FILE; "
-        "repeat for several",
-    )
-    roles.add_argument(
-        "--create-passwords",
-        action="store_true",
-        help="write a new random password (mode 0600) to each missing PASSWORD_FILE",
-    )
-    prune_parser = commands.add_parser(
-        "prune", help="delete records and findings older than a number of days"
-    )
-    prune_parser.add_argument(
-        "--days", type=_positive_float, default=None, help="defaults to RETENTION_DAYS"
-    )
-    demo = commands.add_parser(
-        "demo", help="self-contained demonstration on synthetic data (DB_MOCK=true)"
-    )
-    demo.add_argument("--seed", type=int, default=0)
-    evaluate_parser = commands.add_parser(
-        "evaluate",
-        help="measure detection quality on synthetic labelled data or a public CPS dataset",
-    )
-    evaluate_parser.add_argument("--seed", type=int, default=0)
-    evaluate_parser.add_argument(
-        "--windows",
-        type=_positive_int,
-        help="timeline length in windows (default: 500, or 240 with --adversarial)",
-    )
-    evaluate_parser.add_argument(
-        "--device-classes",
-        action="store_true",
-        help="compare a shared model with per-device-class models on two kinds of device",
-    )
-    evaluate_parser.add_argument(
-        "--windowing",
-        action="store_true",
-        help="compare tumbling and sliding correlation windows, including attacks "
-        "that straddle a window boundary",
-    )
-    evaluate_parser.add_argument(
-        "--history",
-        action="store_true",
-        help="compare per-record sensor features with history features on slow drift "
-        "and frozen sensor scenarios",
-    )
-    evaluate_parser.add_argument(
-        "--adversarial",
-        action="store_true",
-        help="run scenarios in which an attacker targets the detector or the pipeline, "
-        "through the detection service on an in-memory store",
-    )
-    evaluate_parser.add_argument(
-        "--scenario",
-        action="append",
-        choices=ADVERSARIAL_SCENARIOS,
-        help="with --adversarial, run only this scenario (repeatable; default: all)",
-    )
-    evaluate_parser.add_argument(
-        "--dataset",
-        choices=("hai", "batadal", "skab", "tep", "swat", "wadi"),
-        help="evaluate on a public CPS dataset instead of synthetic data",
-    )
-    evaluate_parser.add_argument(
-        "--path",
-        default="datasets",
-        help="directory holding the dataset's own directory (default: %(default)s)",
-    )
-    evaluate_parser.add_argument(
-        "--download",
-        action="store_true",
-        help="download the dataset first and verify its pinned checksums (all but SWaT and WADI)",
-    )
-    evaluate_parser.add_argument(
-        "--version", help="dataset version (HAI: 20.07, 21.03, 22.04 or 23.05)"
-    )
-    evaluate_parser.add_argument(
-        "--train-max-records",
-        type=_positive_int,
-        help="training records per model, evenly spaced (default: TRAIN_MAX_RECORDS)",
-    )
-    evaluate_parser.add_argument(
-        "--window-seconds",
-        type=_positive_int,
-        help="correlation window (default: per dataset, 60 for HAI)",
-    )
-    keygen = commands.add_parser("keygen", help="create an Ed25519 key pair for signing models")
-    keygen.add_argument("--out", required=True, help="directory for the key files")
-    keygen.add_argument(
-        "--name", default="model_signing_key", help="file name stem (default: %(default)s)"
-    )
-    keygen.add_argument(
-        "--passphrase-file", help="encrypt the private key with the passphrase in this file"
-    )
-    keygen.add_argument(
-        "--trust", metavar="FILE", help="also append the public key to this trusted keys file"
-    )
-    keygen.add_argument(
-        "--if-missing",
-        action="store_true",
-        help="do nothing, successfully, when the key pair already exists",
-    )
-    models = commands.add_parser("models", help="manage model files")
-    model_commands = models.add_subparsers(dest="models_command", required=True, metavar="ACTION")
-    convert = model_commands.add_parser(
-        "convert",
-        help="convert the pickle models in MODEL_DIR to skops models signed with "
-        "MODEL_SIGNING_KEY_FILE, after verifying them",
-    )
-    convert.add_argument(
-        "--hmac-key-file",
-        help="file holding the old MODEL_SIGNING_KEY, for version 1 (HMAC) manifests "
-        "(default: the variable)",
-    )
-    convert.add_argument(
-        "--trusted-keys",
-        metavar="FILE",
-        help="public keys version 2 manifests may be signed with, besides the signing key's own",
-    )
-    return parser.parse_args(argv)
 
 
 def main(argv=None):

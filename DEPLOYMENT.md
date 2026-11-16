@@ -1233,7 +1233,7 @@ docker compose logs -f protego-cps
 
 ### A command exits immediately with "Configuration error"
 
-The message names the variable that is missing or invalid (exit status 2). Secret values are never printed. `protego-cps-validate` checks the whole configuration and the model keys: it loads `MODEL_SIGNING_KEY_FILE` and `MODEL_TRUSTED_KEYS_FILE` as `train` and `detect` do, fails (exit status 1) when one is set but unusable, and reports whether `train` and `detect` would start on this host and why not. An unset key does not fail it, since the trainer and the detection service each hold only their own key. It also reports whether `MODEL_DIR` holds models yet.
+The message names the variable that is missing or invalid (exit status 2). Secret values are never printed. `--help` on every command, and `protego-cps keygen`, need no configuration; every other command loads and checks the whole configuration when it starts. `protego-cps-validate` checks the whole configuration and the model keys: it loads `MODEL_SIGNING_KEY_FILE` and `MODEL_TRUSTED_KEYS_FILE` as `train` and `detect` do, fails (exit status 1) when one is set but unusable, and reports whether `train` and `detect` would start on this host and why not. An unset key does not fail it, since the trainer and the detection service each hold only their own key. It also reports whether `MODEL_DIR` holds models yet.
 
 ### The detection service reports unhealthy
 
