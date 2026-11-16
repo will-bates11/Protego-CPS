@@ -570,7 +570,7 @@ What Kafka does enforce is which authenticated principal may write which topic. 
 }
 ```
 
-Patterns are exact `source_id`s or shell-style globs, as in `DEVICE_CLASSES_FILE`. Ingestion then consumes a bound layer from its listed topics instead of its `KAFKA_TOPIC_*` topic, and rejects a record whose `source_id` no pattern of its topic matches (`protego_messages_rejected_total{reason="source_not_allowed"}`, and a warning per message). A source may be allowed on several topics, for one that moves between gateways; a topic belongs to one layer. A layer the file does not name is consumed as before, with any source allowed, and ingestion says so at INFO when it starts. The file is limited to 1,000 topics and 10,000 patterns; an invalid file stops the service at startup with the reason.
+Patterns are exact `source_id`s or shell-style globs, as in `DEVICE_CLASSES_FILE`. Ingestion then consumes a bound layer from its listed topics instead of its `KAFKA_TOPIC_*` topic, and rejects a record whose `source_id` no pattern of its topic matches (`protego_messages_rejected_total{reason="source_not_allowed"}`, and a warning per batch, as for any rejection; see "Troubleshooting"). A source may be allowed on several topics, for one that moves between gateways; a topic belongs to one layer. A layer the file does not name is consumed as before, with any source allowed, and ingestion says so at INFO when it starts. The file is limited to 1,000 topics and 10,000 patterns; an invalid file stops the service at startup with the reason.
 
 The ACLs then decide who may write each topic. With Kafka's own tool, for a gateway `gw1` writing `sensors_gw1` and ingestion's principal `protego` (`BROKER` being an authenticated listener's address, and `admin.properties` an administrator's client settings):
 
@@ -1249,7 +1249,7 @@ Each layer needs at least `TRAIN_MIN_RECORDS` records within the last `TRAIN_WIN
 
 ### No data is being stored
 
-1. Check `protego_messages_rejected_total`; rejected messages are also logged with their reason.
+1. Check `protego_messages_rejected_total`. Rejections are also logged, one warning per batch and reason with the count and the topic, partition and offset of the first such message (`Rejected 500 sensor message(s): invalid_json (first: topic=sensor_data partition=0 offset=1234)`), so a producer sending many bad messages cannot flood the log; with `LOG_LEVEL=DEBUG` each message is logged too. Message contents are never logged.
 2. Check that the topics exist and receive data, and the consumer group's lag: `kafka-consumer-groups.sh --describe --group protego-cps`.
 3. Check database connectivity with `protego-cps-health`.
 

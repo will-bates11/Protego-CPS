@@ -340,6 +340,41 @@ def test_rejected_message_payload_not_logged(fake_consumer, caplog):
     assert "offset=0" in caplog.text
 
 
+def test_rejections_are_logged_once_per_batch_and_reason(fake_consumer, storage, caplog):
+    # A producer sending many bad messages must not write a log line for each (#97).
+    batch = [b"bad"] * 500 + [encode({"sensor_1": 1.0})] * 300 + [encode(SENSOR)]
+    fake_consumer.pending = [batch, [b"bad"] * 3]
+    with caplog.at_level("DEBUG", logger="protego_cps.ingestion.consumer"):
+        run_until_drained(ingest_sensor_data.ingest_sensor_data())
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "WARNING" and "Rejected" in r.getMessage()
+    ]
+    # One line per reason in the first batch, one for the second.
+    assert warnings == [
+        "Rejected 500 sensor message(s): invalid_json (first: topic=t partition=0 offset=0)",
+        "Rejected 300 sensor message(s): missing_field (first: topic=t partition=0 offset=500)",
+        "Rejected 3 sensor message(s): invalid_json (first: topic=t partition=0 offset=801)",
+    ]
+    # Each message is still logged at DEBUG, and counted.
+    per_message = [
+        r for r in caplog.records if r.levelname == "DEBUG" and "Rejected" in r.getMessage()
+    ]
+    assert len(per_message) == 803
+    assert metrics.MESSAGES_REJECTED.value(layer="sensor", reason="invalid_json") == 503
+    assert metrics.MESSAGES_REJECTED.value(layer="sensor", reason="missing_field") == 300
+    assert storage.count("sensor") == 1
+
+
+def test_a_batch_without_rejections_logs_none(fake_consumer, storage, caplog):
+    fake_consumer.pending = [[encode(SENSOR)] * 5]
+    with caplog.at_level("DEBUG", logger="protego_cps.ingestion.consumer"):
+        run_until_drained(ingest_sensor_data.ingest_sensor_data())
+    assert "Rejected" not in caplog.text
+    assert storage.count("sensor") == 5
+
+
 def test_consumer_stopped_when_start_fails(fake_consumer):
     fake_consumer.fail_start = KafkaConnectionError("unreachable")
     with pytest.raises(KafkaConnectionError):

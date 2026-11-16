@@ -189,11 +189,14 @@ def handle_message(
     max_past_skew: timedelta | None = None,
     replaced: Counter | None = None,
     now: datetime | None = None,
+    rejected: dict[str, list] | None = None,
 ) -> dict[str, Any] | None:
     """
     Validate one consumed message.
     :param max_past_skew: See bound_event_time.
     :param replaced: Counts event times replaced with the ingest time, by reason.
+    :param rejected: Collects rejections by reason, as [count, (topic, partition,
+        offset) of the first], for one summary line per batch (see consume_layer).
     :return: Record dict (fields plus "timestamp") to store, or None if rejected.
     """
     try:
@@ -204,14 +207,19 @@ def handle_message(
     except MessageRejected as e:
         reason = str(e)
         metrics.MESSAGES_REJECTED.inc(layer=layer, reason=reason)
-        logger.warning(
-            "Rejected %s message (topic=%s partition=%s offset=%s): %s",
-            layer,
+        where = (
             getattr(message, "topic", None),
             getattr(message, "partition", None),
             getattr(message, "offset", None),
-            reason,
         )
+        # Per message at DEBUG only: any producer allowed on a topic can send
+        # bad messages, and a line each would let it flood the logs. The
+        # content is never logged; it is untrusted and may be large.
+        logger.debug(
+            "Rejected %s message (topic=%s partition=%s offset=%s): %s", layer, *where, reason
+        )
+        if rejected is not None:
+            rejected.setdefault(reason, [0, where])[0] += 1
         return None
     now = now or datetime.now(UTC).replace(tzinfo=None)
     stamp, bound = _event_time(message, now, max_past_skew)
@@ -277,13 +285,28 @@ async def consume_layer(layer, consumer_factory=None, storage=None):
             records = []
             consumed = 0
             replaced: Counter = Counter()
+            rejected: dict[str, list] = {}
             for messages in batches.values():
                 for message in messages:
                     consumed += 1
-                    record = handle_message(layer, message, max_bytes, past_skew, replaced)
+                    record = handle_message(
+                        layer, message, max_bytes, past_skew, replaced, rejected=rejected
+                    )
                     if record is not None:
                         records.append(record)
             metrics.MESSAGES_CONSUMED.inc(consumed, layer=layer)
+            # One line per batch and reason, with the first message as an
+            # example to look up; protego_messages_rejected_total counts them all.
+            for reason, (count, (topic, partition, offset)) in sorted(rejected.items()):
+                logger.warning(
+                    "Rejected %d %s message(s): %s (first: topic=%s partition=%s offset=%s)",
+                    count,
+                    layer,
+                    reason,
+                    topic,
+                    partition,
+                    offset,
+                )
             if replaced:
                 # One line per batch: a producer with a wrong clock sends many.
                 logger.warning(
