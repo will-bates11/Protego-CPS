@@ -266,6 +266,27 @@ def test_sources_have_separate_incidents(backend):
     assert len(_pending(store)) == 2
 
 
+def test_feed_events_stay_out_of_incidents_and_reach_every_exporter(backend):
+    from protego_cps.detection.feed import FeedWatch
+
+    store = backend.store
+    watch = FeedWatch(180)
+    watch.update(["sensor"], pd.Timestamp(T0))
+    events = watch.update([], pd.Timestamp(T0 + timedelta(minutes=5)))
+    events += watch.update(["sensor"], pd.Timestamp(T0 + timedelta(minutes=9)))
+    for event in events:
+        event.update(revision=1, alert_revision=1, detected_at=event["window_end"])
+    outcomes = _store(store, _finding(4), *events)
+    # The anomaly opens an incident; the feed events, in the same windows, do not join it.
+    assert [o.incident for o in outcomes] == ["opened", None, None]
+    assert all(o.finding.get("incident_id") is None for o in outcomes[1:])
+    assert len(store.list_incidents()) == 1
+    # An exporter of high findings only still gets the low recovery after its loss.
+    kinds = [f.get("kind") for f in store.pending_alerts("kafka", ["high"])]
+    assert kinds == ["feed_lost", "feed_restored"]
+    assert [f.get("kind") for f in store.pending_alerts("kafka", ALL)][0] is None
+
+
 def test_without_incidents_every_finding_alerts(backend):
     store = backend.store
     outcomes = _store(store, _finding(0), _finding(1), gap=None)

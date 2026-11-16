@@ -7,7 +7,8 @@ delays alerts instead of losing them. Delivery problems are logged, counted
 and retried; they never stop detection.
 
 Alert format (JSON, UTF-8), keyed by source_id so a source's alerts stay in
-order on one partition, with a "finding_id" header. A source's findings close
+order on one partition (feed events by "feed:" and their layer), with a
+"finding_id" header. A source's findings close
 together in time form one incident (see protego_cps.incidents), and a finding
 is published only when it opens an incident or raises the incident's
 severity or makes it correlated, when it is stored or when a later revision
@@ -19,6 +20,8 @@ severity or makes it correlated. Consumers deduplicate on
 
     {
       "schema": "protego-cps.alert.v1",
+      "kind": "anomaly",              "anomaly", or for the feed of a whole layer
+                                      "feed_lost" or "feed_restored" (below)
       "finding_id": "...",            stable per source, window and correlation mode
       "revision": 1,                  increases when later evidence raises severity
       "detected_at": "...",           ISO 8601, UTC
@@ -48,6 +51,17 @@ severity or makes it correlated. Consumers deduplicate on
                                       correlated; null when incidents are off
     }
 
+A feed event (see protego_cps.detection.feed) reports that no record of a
+layer has arrived for FEED_LOSS_WINDOWS windows ("feed_lost", severity high),
+and then that records arrive again ("feed_restored", severity low). It has
+source_id, device_class and incident_id null, the layer in "layers", the
+time without records as its window (to when the loss was noticed, or to when
+records came back), alert_reason equal to its kind, and "feed_id": the
+finding_id of the loss, shared by its recovery. Feed events are alerted on
+each, outside incidents, and delivered whatever ALERT_MIN_SEVERITY is, so a
+recovery always follows its loss. Alerts of findings stored before kinds
+existed say "anomaly".
+
 New fields may be added within v1; a change to existing fields gets a new
 schema name.
 """
@@ -64,12 +78,14 @@ from aiokafka.errors import (
 )
 
 from protego_cps import metrics
+from protego_cps.findings import ANOMALY, FEED_KINDS, is_feed_event
 
 logger = logging.getLogger(__name__)
 
 ALERT_SCHEMA = "protego-cps.alert.v1"
 _RANK = {"low": 0, "medium": 1, "high": 2}
 _FIELDS = (
+    "kind",
     "finding_id",
     "revision",
     "detected_at",
@@ -88,18 +104,28 @@ _FIELDS = (
     "model_runs",
     "incident_id",
     "alert_reason",
+    "feed_id",
 )
 
 
 def should_alert(finding: dict[str, Any], min_severity: str) -> bool:
-    return _RANK[finding["severity"]] >= _RANK[min_severity]
+    """Whether an exporter with this minimum severity delivers the finding; feed events always."""
+    return is_feed_event(finding) or _RANK[finding["severity"]] >= _RANK[min_severity]
 
 
 def build_alert(finding: dict[str, Any]) -> dict[str, Any]:
     alert: dict[str, Any] = {"schema": ALERT_SCHEMA}
     for field in _FIELDS:
         alert[field] = finding.get(field)
+    alert["kind"] = alert["kind"] or ANOMALY
     return alert
+
+
+def alert_key(alert: dict[str, Any]) -> str:
+    """The partition key: the source, or for a feed event its layer."""
+    if alert.get("source_id") is None and alert.get("kind") in FEED_KINDS:
+        return "feed:" + ",".join(alert.get("layers") or [])
+    return str(alert["source_id"])
 
 
 def severities_at_least(min_severity: str) -> list[str]:
@@ -344,6 +370,6 @@ class AlertPublisher(OutboxExporter):
         await self._producer.send_and_wait(
             self.topic,
             alert,
-            key=str(alert["source_id"]).encode("utf-8"),
+            key=alert_key(alert).encode("utf-8"),
             headers=[("finding_id", str(alert["finding_id"] or "").encode("ascii"))],
         )

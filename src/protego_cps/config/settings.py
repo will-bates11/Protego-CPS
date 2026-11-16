@@ -354,6 +354,10 @@ def _service(env):
         # keep arriving from elsewhere, to be reported silent; 0 turns it off
         # (see protego_cps.detection.silence).
         "silence_windows": _int(env, "SILENCE_WINDOWS", 2, 0, 1000),
+        # Correlation windows without any record of a layer, after it has had some,
+        # before the feed of the layer is reported lost; 0 turns it off (see
+        # protego_cps.detection.feed).
+        "feed_loss_windows": _int(env, "FEED_LOSS_WINDOWS", 3, 0, 10000),
         # Records of each source that training learns, and detection compares, a
         # record with to flag replayed readings; 0 turns it off (see
         # protego_cps.detection.repeats).

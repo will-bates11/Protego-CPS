@@ -22,6 +22,14 @@ Every bundle holds:
   severity and correlated (the highest of its alertable findings),
   first_window_start, last_window_end, and one entry per alertable finding.
 
+A feed event (see protego_cps.detection.feed) is not about a source and
+belongs to no incident: a loss of a layer's feed is one STIX `incident` of
+its own, keyed by its feed_id, published when the loss is noticed and again,
+as a later version, when the records come back. It carries a second
+extension, docs/stix/feed-extension-v1.json: feed_id, layer, state ("lost" or
+"restored"), since (the last records before the loss), lost_detected_at and,
+once restored, restored_at.
+
 Ids are deterministic (UUIDv5 under the project's namespace), so replays and
 re-deliveries never create new objects. The runtime builds plain JSON; tests
 validate it with the OASIS stix2-validator.
@@ -45,7 +53,7 @@ import pandas as pd
 
 from protego_cps.detection.alerts import OutboxExporter, _utcnow
 from protego_cps.detection.syslog_export import default_hostname
-from protego_cps.findings import SEVERITY_RANK
+from protego_cps.findings import FEED_RESTORED, SEVERITY_RANK, is_feed_event
 from protego_cps.layers import LAYERS
 
 logger = logging.getLogger(__name__)
@@ -59,6 +67,8 @@ SCHEMA_URL = (
 )
 PROJECT_IDENTITY_ID = f"identity--{uuid.uuid5(NAMESPACE, 'project')}"
 EXTENSION_ID = f"extension-definition--{uuid.uuid5(NAMESPACE, 'incident-extension-v1')}"
+FEED_EXTENSION_ID = f"extension-definition--{uuid.uuid5(NAMESPACE, 'feed-extension-v1')}"
+FEED_SCHEMA_URL = SCHEMA_URL.replace("incident-extension-v1", "feed-extension-v1")
 TAXII_MEDIA_TYPE = "application/taxii+json;version=2.1"
 TAXII_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -90,6 +100,22 @@ EXTENSION_DEFINITION = {
     "version": "1.0.0",
     "extension_types": ["property-extension"],
 }
+FEED_EXTENSION_DEFINITION = {
+    "type": "extension-definition",
+    "spec_version": SPEC,
+    "id": FEED_EXTENSION_ID,
+    "created_by_ref": PROJECT_IDENTITY_ID,
+    "created": DEFINED,
+    "modified": DEFINED,
+    "name": "Protego CPS data feed loss",
+    "description": (
+        "The loss of a whole layer's data feed seen by Protego CPS: no records of the layer "
+        "arrived for a while, and, once they arrive again, its recovery."
+    ),
+    "schema": FEED_SCHEMA_URL,
+    "version": "1.0.0",
+    "extension_types": ["property-extension"],
+}
 
 
 class StixRejected(ValueError):
@@ -116,8 +142,57 @@ def instance_identity(name: str) -> dict[str, Any]:
 
 
 def incident_key(finding: dict[str, Any]) -> str:
-    """The Protego incident a finding belongs to, or its own id when it has none."""
+    """
+    The Protego incident a finding belongs to, the loss a feed event belongs
+    to, or its own id when it has neither.
+    """
+    if is_feed_event(finding):
+        return "feed|" + str(finding["feed_id"])
     return str(finding.get("incident_id") or finding["finding_id"])
+
+
+def feed_incident_object(events: list[dict[str, Any]], identity_id: str) -> dict[str, Any]:
+    """
+    The current version of one loss of a layer's feed.
+    :param events: Its feed events; a recovery alone is enough, since it
+        carries when the loss was noticed.
+    """
+    latest = max(events, key=lambda e: (pd.Timestamp(e["detected_at"]), e["kind"]))
+    layer = latest["layers"][0]
+    since = pd.Timestamp(latest["window_start"])
+    restored = latest["kind"] == FEED_RESTORED
+    lost_detected = pd.Timestamp(latest["lost_detected_at"] if restored else latest["detected_at"])
+    extension: dict[str, Any] = {
+        "extension_type": "property-extension",
+        "feed_id": latest["feed_id"],
+        "layer": layer,
+        "state": "restored" if restored else "lost",
+        "since": timestamp(since),
+        "lost_detected_at": timestamp(lost_detected),
+    }
+    if restored:
+        extension["restored_at"] = timestamp(latest["window_end"])
+        description = (
+            f"No {layer} records arrived from {timestamp(since)} until "
+            f"{timestamp(latest['window_end'])}; the loss was noticed at "
+            f"{timestamp(lost_detected)}."
+        )
+    else:
+        description = (
+            f"No {layer} records have arrived since {timestamp(since)}; noticed at "
+            f"{timestamp(lost_detected)}."
+        )
+    return {
+        "type": "incident",
+        "spec_version": SPEC,
+        "id": incident_stix_id(incident_key(latest)),
+        "created": timestamp(lost_detected),
+        "modified": timestamp(max(lost_detected, pd.Timestamp(latest["detected_at"]))),
+        "created_by_ref": identity_id,
+        "name": f"CPS data feed {'restored' if restored else 'lost'} ({layer})",
+        "description": description,
+        "extensions": {FEED_EXTENSION_ID: extension},
+    }
 
 
 def incident_stix_id(key: str) -> str:
@@ -192,12 +267,17 @@ def incident_object(findings: list[dict[str, Any]], identity_id: str) -> dict[st
 
 def bundle(findings: list[dict[str, Any]], identity: dict[str, Any]) -> dict[str, Any]:
     """A bundle with the incident's current version and the objects it refers to."""
-    incident = incident_object(findings, identity["id"])
+    if is_feed_event(findings[0]):
+        incident = feed_incident_object(findings, identity["id"])
+        definition = FEED_EXTENSION_DEFINITION
+    else:
+        incident = incident_object(findings, identity["id"])
+        definition = EXTENSION_DEFINITION
     version = uuid.uuid5(NAMESPACE, f"bundle|{incident['id']}|{incident['modified']}")
     return {
         "type": "bundle",
         "id": f"bundle--{version}",
-        "objects": [PROJECT_IDENTITY, EXTENSION_DEFINITION, identity, incident],
+        "objects": [PROJECT_IDENTITY, definition, identity, incident],
     }
 
 
@@ -309,7 +389,11 @@ class StixExporter(OutboxExporter):
         sent = 0
         for key, pending in incidents.items():
             try:
-                findings = await asyncio.to_thread(self._findings, storage, pending[0], key)
+                if is_feed_event(pending[0]):
+                    # The loss's events in this batch; the latest is its current version.
+                    findings = pending
+                else:
+                    findings = await asyncio.to_thread(self._findings, storage, pending[0], key)
                 content = bundle(findings, self.identity)
                 incident = content["objects"][-1]
                 name = f"{incident['id']}--{incident['modified'].replace(':', '')}.json"
