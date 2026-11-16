@@ -78,6 +78,40 @@ def test_readings_are_compared_at_the_resolution_seen_in_training():
     assert keys[0] == keys[1] != keys[2]
 
 
+def zero_heavy(n=4000, seed=0):
+    """f0 with two decimals and exactly 0 in about 2% of readings; f1 always 0."""
+    rng = np.random.default_rng(seed)
+    f0 = np.round(rng.normal(50.0, 1.0, n), 2)
+    f0[rng.random(n) < 0.02] = 0.0
+    return frame(np.column_stack([f0, np.zeros(n)]))
+
+
+def test_zero_readings_do_not_set_a_fields_resolution():
+    train = zero_heavy()
+    # Rule 1 (models before #106): the zeros give f0 the finest step.
+    assert repeats.resolution(train, ["f0", "f1"], rule=1) == [1e-9, 1e-9]
+    # Rule 2: f0's other readings set it; a field always 0 keeps the finest step.
+    assert repeats.resolution(train, ["f0", "f1"]) == [0.01, 1e-9]
+    assert repeats.RESOLUTION_RULE == 2
+    # A field with no reading at all is not rounded, under either rule.
+    empty = frame([[np.nan]] * 5)
+    assert repeats.resolution(empty, ["f0"], rule=1) == repeats.resolution(empty, ["f0"]) == [0.0]
+    with pytest.raises(ValueError):
+        repeats.resolution(train, ["f0"], rule=3)
+
+
+def test_the_resolution_rule_is_saved_with_the_check():
+    records = zero_heavy(1000)
+    learned = repeats.learn(records, ["f0", "f1"], 50, long_hours=1)
+    assert learned["resolution"] == 2 and learned["steps"] == [0.01, 1e-9]
+    assert repeats.valid(learned)
+    # Rule 1 is saved as before #106, without the key.
+    older = repeats.learn(records, ["f0", "f1"], 50, long_hours=1, rule=1)
+    assert "resolution" not in older and older["steps"] == [1e-9, 1e-9]
+    assert repeats.valid(older)
+    assert repeats.valid({k: v for k, v in learned.items() if k != "runs"})
+
+
 # Learning at training time
 
 
@@ -131,6 +165,12 @@ def test_judged_sources_are_bounded(monkeypatch):
         {"lookback": 10, "long_hours": 1, "steps": [-0.1], "sources": []},
         {"lookback": 10, "long_hours": 1, "steps": [True], "sources": []},
         {"lookback": 10, "long_hours": 1, "sources": []},
+        # The resolution rule: only later rules are written, as an int.
+        *(
+            {"lookback": 10, "long_hours": 1, "steps": [], "sources": [], "resolution": rule}
+            for rule in (1, 3, 0, 2.0, True, "2", None, [2])
+        ),
+        {"lookback": 10, "sources": [], "resolution": 2},
     ],
 )
 def test_malformed_repeat_checks_are_invalid(saved):

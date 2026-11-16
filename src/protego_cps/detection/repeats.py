@@ -9,7 +9,7 @@ repeat once anything has changed; a source whose readings are quantised or
 discrete (valve states, setpoints) repeats them as a matter of course.
 
 Readings are compared at the resolution the source shows in training: each
-field rounded to its finest grid step in the training records (see
+field rounded to the finest grid step of its non-zero training readings (see
 resolution), so a copy altered by less than half a step, below what the
 source can report, still matches. A record repeats when its rounded readings
 equal those of one of the source's earlier records, with a different event
@@ -96,15 +96,37 @@ def exceeds(score: int, ceiling: int | None) -> bool:
 
 # A field's resolution: the finest grid step of this share of its readings.
 RESOLUTION_QUANTILE = 0.001
+# How resolution is learned, saved with the model as "resolution" (see learn):
+# 1 (models without the key, before #106) over all readings; 2 over non-zero
+# readings only. Zero lies on every grid, so it gets the finest step and says
+# nothing about a field's resolution: under rule 1, a field exactly 0 in 0.1%
+# of its readings (a valve often closed, a pump often off) got the finest
+# step, 1e-9, whatever its other readings showed, which made matching within
+# a few steps matching exactly.
+RESOLUTION_RULE = 2
+RESOLUTION_RULES = (1, 2)
 _HOUR_NS = 3600 * 10**9
 
 
-def resolution(records: pd.DataFrame, fields: Sequence[str]) -> list[float]:
-    """Per field, the finest decimal grid step its training readings lie on (see reading_steps)."""
+def resolution(
+    records: pd.DataFrame, fields: Sequence[str], rule: int = RESOLUTION_RULE
+) -> list[float]:
+    """
+    Per field, the finest decimal grid step its training readings lie on (see
+    reading_steps), by resolution rule `rule` (see RESOLUTION_RULE). Under
+    rule 2, a field with no non-zero reading gets the finest step, as zero
+    does; a field with no reading at all gets 0 (no rounding) under either.
+    """
+    if rule not in RESOLUTION_RULES:
+        raise ValueError(f"unknown resolution rule {rule!r}")
     steps = []
     for f in fields:
         values = pd.to_numeric(records[f], errors="coerce").to_numpy(dtype=float)
         values = values[np.isfinite(values)]
+        if rule == 2 and len(values):
+            nonzero = values[values != 0]
+            # Always zero: reading_steps' finest step, as rule 1 gives it.
+            values = nonzero if len(nonzero) else values
         step = (
             float(np.quantile(reading_steps(values), RESOLUTION_QUANTILE)) if len(values) else 0.0
         )
@@ -223,17 +245,21 @@ def learn(
     lookback: int,
     long_hours: int = DEFAULT_LONG_HOURS,
     tolerance: float | None = DEFAULT_TOLERANCE,
+    rule: int = RESOLUTION_RULE,
 ) -> dict[str, Any]:
     """
     The repeat check, from a model's training records (see the module docstring).
+    :param rule: The resolution rule (see RESOLUTION_RULE); an earlier one only
+        to learn an older model's check again (train --reproduce).
     :return: {"lookback", "long_hours", "steps" (per field), "sources" (sorted
         judged source ids, at most MAX_SOURCES, those last seen most recently),
         "runs": {"tolerance", "ceilings": {source: [exactly, within tolerance],
         None where it scores above MAX_CEILING}}, for at most RUN_MAX_SOURCES
-        sources; no "runs" when tolerance is None, as before #88}.
+        sources; no "runs" when tolerance is None, as before #88; "resolution":
+        the rule, absent for rule 1, as before #106}.
     """
     ordered = _ordered(records)
-    steps = resolution(ordered, fields)
+    steps = resolution(ordered, fields, rule)
     keys = record_keys(ordered, fields, steps)
     times = _times(ordered)
     sources = _sources(ordered).to_numpy()
@@ -266,6 +292,8 @@ def learn(
     }
     if tolerance is not None:
         learned["runs"] = {"tolerance": tolerance, "ceilings": dict(sorted(ceilings.items()))}
+    if rule != 1:
+        learned["resolution"] = rule
     return learned
 
 
@@ -277,7 +305,8 @@ def valid(saved: Any) -> bool:
     """
     Whether a model's saved repeat check (see learn) is well formed. Models
     trained before #87 carry only "lookback" and "sources": exact readings,
-    no long horizon; models trained before #88 carry no "runs".
+    no long horizon; models trained before #88 carry no "runs"; models
+    trained before #106 carry no "resolution" (rule 1).
     """
     if not isinstance(saved, Mapping):
         return False
@@ -286,7 +315,13 @@ def valid(saved: Any) -> bool:
         {"lookback", "long_hours", "steps", "sources"},
         {"lookback", "long_hours", "steps", "sources", "runs"},
     )
-    if set(saved) not in shapes or ("runs" in saved and not _valid_runs(saved["runs"])):
+    keys = set(saved) - {"resolution"} if "steps" in saved else set(saved)
+    if keys not in shapes or ("runs" in saved and not _valid_runs(saved["runs"])):
+        return False
+    # Rule 1 is written by leaving the key out, so only later rules are accepted in it.
+    if "resolution" in saved and (
+        type(saved["resolution"]) is not int or saved["resolution"] not in RESOLUTION_RULES[1:]
+    ):
         return False
     sources = saved["sources"]
     steps = saved.get("steps", [])

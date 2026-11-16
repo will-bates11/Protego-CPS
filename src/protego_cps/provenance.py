@@ -499,11 +499,19 @@ def check_training_data(
 
 
 def _learn_again(repeats, records, fields, saved):
-    """The repeat check learned again with the saved settings; without runs before #88."""
-    if "runs" not in saved:
-        return repeats.learn(records, fields, saved["lookback"], saved["long_hours"], None)
+    """
+    The repeat check learned again with the saved settings: without runs
+    before #88, and with the resolution rule the model was trained with (1,
+    before #106, when it saved none).
+    """
+    tolerance = saved["runs"]["tolerance"] if "runs" in saved else None
     return repeats.learn(
-        records, fields, saved["lookback"], saved["long_hours"], saved["runs"]["tolerance"]
+        records,
+        fields,
+        saved["lookback"],
+        saved["long_hours"],
+        tolerance,
+        rule=saved.get("resolution", 1),
     )
 
 

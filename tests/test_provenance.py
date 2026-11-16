@@ -279,6 +279,28 @@ def test_verify_model_with_a_trusted_keys_file(storage, model_dir, key_files, ca
 # train --reproduce
 
 
+def test_reproduce_learns_the_repeat_check_with_the_models_resolution_rule():
+    from protego_cps.detection import repeats
+
+    rng = np.random.default_rng(3)
+    values = np.round(rng.normal(50.0, 1.0, 500), 2)
+    values[rng.random(500) < 0.05] = 0.0
+    records = pd.DataFrame(
+        {
+            "timestamp": pd.date_range(NOW, periods=500, freq="s"),
+            "source_id": "plc-1",
+            "flow": values,
+        }
+    )
+    # A model trained before #106 (rule 1, no "resolution") reproduces as it
+    # was, and so does a current one; the rules differ on these records.
+    older = repeats.learn(records, ["flow"], 50, 1, 4, rule=1)
+    current = repeats.learn(records, ["flow"], 50, 1, 4)
+    assert older["steps"] != current["steps"]
+    assert provenance._learn_again(repeats, records, ["flow"], older) == older
+    assert provenance._learn_again(repeats, records, ["flow"], current) == current
+
+
 def _files(directory):
     return {p.name: p.stat().st_mtime_ns for p in directory.iterdir()}
 
