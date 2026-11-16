@@ -143,10 +143,7 @@ def test_models_without_runs_stay_valid_and_flag_as_before():
 
 @pytest.fixture(scope="module")
 def trained():
-    """
-    A model per kind of source: the resolution is learned per field over a model's
-    records, and the valve's readings of 0 would set the noisy source's to the finest.
-    """
+    """A model per kind of source, so each learns the resolution of its own readings."""
     rng = np.random.default_rng(2)
     valves = learn(series(valve(3000, rng), "valve"), FIELDS, 600, 24, 4)
     noisy_model = learn(series(noisy(3000, rng), "noisy"), FIELDS, 600, 24, 4)
@@ -225,6 +222,30 @@ def test_learned_again_identically():
     assert learn(train, FIELDS, 300, 24, 4) == learn(
         train.sample(frac=1.0, random_state=1), FIELDS, 300, 24, 4
     )
+
+
+def test_copies_of_a_field_often_at_zero_are_matched_at_its_resolution():
+    # A flow that is often exactly 0 (a pump often off), with two decimals otherwise.
+    rng = np.random.default_rng(11)
+
+    def readings(n):
+        values = noisy(n, rng)
+        values[rng.random(n) < 0.03, 0] = 0.0
+        return values
+
+    train = series(readings(3000), "pump")
+    test = series(readings(3000), "pump", start=10_000)
+    copy = replay(test, 2000, 100, 300, 0.0001, rng)
+    old = learn(train, FIELDS, 600, 24, 4, rule=1)
+    new = learn(train, FIELDS, 600, 24, 4)
+    # Rule 1: the zeros set the flow's step to 1e-9, so a copy moved by one
+    # real step is a new reading and the run check misses it (#106).
+    assert old["steps"][0] == 1e-9 and new["steps"] == [0.0001, 0.0001]
+    (missed,) = follow(old, copy)
+    assert not missed[2000:2100].any()
+    (normal,) = follow(new, test)
+    (flags,) = follow(new, copy)
+    assert not normal.any() and flags[2000:2100].sum() >= 90
 
 
 def test_records_without_steps_or_fields_judge_no_runs(trained):
