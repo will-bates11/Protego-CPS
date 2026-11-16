@@ -41,7 +41,7 @@ from protego_cps.config.settings import (
     STATUS,
     legacy_hmac_key,
 )
-from protego_cps.detection import screening
+from protego_cps.detection import first_training, screening
 from protego_cps.detection.adversarial import evaluate_adversarial
 from protego_cps.detection.adversarial_scenarios import SCENARIOS as ADVERSARIAL_SCENARIOS
 from protego_cps.detection.alerts import AlertPublisher
@@ -369,6 +369,11 @@ def train_models(
             repeat_long_hours=SERVICE["replay_long_hours"],
             repeat_tolerance=SERVICE["replay_tolerance_steps"],
         )
+        if previous is None:
+            # Nothing to screen with: report what stands out instead (#105).
+            report = first_training.report(frame, bundle["pipeline"], layer, features)
+            bundle["provenance"]["first_training"] = report
+            first_training.log(label, report)
         rise = screening.threshold_rise(previous, bundle["pipeline"])
         if rise is not None and rise > SERVICE["train_max_threshold_rise"]:
             message = f"{label}: threshold {rise:.3g} times the model in service's"

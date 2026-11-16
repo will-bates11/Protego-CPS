@@ -27,11 +27,17 @@ cp .env.example .env
 # and db-init creates the schema, the database roles and each service's login.
 docker compose up -d
 
-# Optionally start the synthetic data generator (1% of rounds carry an anomaly)
-docker compose --profile testdata up -d
+# Optionally start the synthetic data generator with normal data only, to
+# collect the first training window (the first training has no model to
+# screen its records with, so what it holds becomes normal; see "Training")
+GENERATOR_ANOMALY_RATE=0 docker compose --profile testdata up -d
 
-# Once enough normal data is stored (TRAIN_MIN_RECORDS per layer), train the models
+# Once enough normal data is stored (TRAIN_MIN_RECORDS per layer), train the
+# models, and check the warnings it logs about the training window
 docker compose --profile train run --rm trainer
+
+# Then let the generator send anomalies too (1% of rounds by default)
+docker compose --profile testdata up -d
 
 # Optionally delete data older than RETENTION_DAYS (set it in .env), hourly
 docker compose --profile retention up -d
@@ -319,7 +325,15 @@ A model's threshold is set by the most extreme of its held-out training records,
 - A new deviation model whose threshold lies more than `TRAIN_MAX_THRESHOLD_RISE` times further from normal than the one in service is refused: nothing is written, the models in service stay, and the command exits 1. On the synthetic plant, with 0.5% or more of the training records being the attack, the threshold rose 14 to 34 times (10 times at 0.1%); with clean data, at most 1.2 times. Between the two halves of each public dataset's attack-free training data, in either order, the recommended whole-plant relation model with lag features (`plant_dynamics`) moved by at most 5.1 times, but 6 of the 82 models compared moved by more than 10 times: per-stage models with a tag that barely varied in one half and not in the other, by up to 76 million times (HAI's stage P1 with relations and no lags). Retraining such a model can be refused although nothing is wrong: check the training window, then rerun with `--accept-threshold-change`.
 - After the plant deliberately changes how it runs (new setpoints, a new mode), the new operation looks anomalous to the old model too: retrain with `protego-cps train --no-screen`, and with `--accept-threshold-change` if the threshold check refuses, once the change is confirmed. The per-source training-range warning ("Outside the training range") is the usual sign that this is due.
 
-Neither guard protects the first training, when no model is in service, nor a model in service that the trainer's key cannot verify (after a key rotation; the run logs it): train first on a period known to be free of attacks.
+Neither guard protects the first training, when no model is in service, nor a model in service that the trainer's key cannot verify (after a key rotation; the run logs it): train first on a period known to be free of attacks. Whatever the first training window holds becomes normal for that model and, through screening, for every later one, so an attacker active during commissioning, a faulty sensor or a test run left in the data is learned silently.
+
+Nothing in the records alone tells such a window apart from normal operation, so the first training is not refused. Instead it reports what stands out (#105), as a warning naming the sources and fields, and in the model's signed provenance as `first_training` (absent from retrained models):
+
+- `flagged_sources`: sources whose training records the new model itself flags at least 5 times as often as the other sources' records, with at least 5 flagged: unusual data concentrated in one source;
+- `gaps`: a source's longest pause between records, when it is at least 60 times its median interval, with where it starts: part of the window is missing;
+- `flat_lines`: a field of a source that holds one value for at least a quarter of the source's records and at least 100 records, while it takes other values elsewhere in the window, as a frozen or replaced sensor does; a field that never moves (a setpoint) is not reported.
+
+Each list holds at most 10 entries, the most striking first, beside the full `count`, and the report also gives the number of records and sources and `flagged_share`, the share of all training records the new model flags. A finding is not proof of a problem: a source that legitimately runs differently from the others, or a planned stop, is reported too. Check each one, and retrain on another window if it was an attack, fault or test. The report needs no setting.
 
 ### Finding identity and revisions
 
@@ -1195,6 +1209,7 @@ Every model trained by `protego-cps train` records, in its signed manifest, whic
 - `code`: the package version, and the git commit the image was built from (`PROTEGO_BUILD_COMMIT`; null for an installation from a source tree).
 - `environment`: the Python, numpy, pandas, scikit-learn, scipy and skops versions.
 - `data`: the training query (`since`, `until`, `limit`, and `max_id`, the highest record id it returned), how many records it returned (`fetched`), how many were left out for lacking a configured field (`skipped`) and used (`used`), the first and last id used, and `sha256`, a digest of the records used: id, timestamp, `source_id` and every field value, in id order, with values written exactly. When the model in service screened the training records (see "Training"), `screened` holds what identifies that model and the ids of the records it left out; `used` and `sha256` count the rest.
+- `first_training`: for a model trained with no model in service, the report on its training window (see "Training").
 - `config`: a digest of the device classes in force and the model's class. The detection settings and feature definition are signed fields of the manifest already.
 - `seed`: the random state.
 
