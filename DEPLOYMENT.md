@@ -253,6 +253,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `REPLAY_LONG_HOURS` | Hours of each source's records, one in 16 kept, that a record is also compared with to flag older replays (0-168; 0 compares the last `REPLAY_LOOKBACK_RECORDS` only); learned by `protego-cps train` with the model. See "Replayed readings" | 24 |
 | `REPLAY_TOLERANCE_STEPS` | Resolution steps within which a run of records matching an earlier run of its source counts as a replayed copy (0-1000; 0 matches exactly only); learned by `protego-cps train` with the model. See "Replayed readings" | 4 |
 | `SILENCE_WINDOWS` | Correlation windows a source must send nothing in a layer, while records keep arriving from other sources or its other layers, to be reported silent (0-1000; 0 turns it off); see "Sources that go silent" | 2 |
+| `FEED_LOSS_WINDOWS` | Correlation windows without any new record of a layer, after it has had some, before the feed of the whole layer is reported lost (0-10000; 0 turns it off); see "Whole layers that stop" | 3 |
 | `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service); 0 keeps everything | 0 |
 | `STATUS_BIND` | Address for the status endpoints | 127.0.0.1 |
 | `STATUS_PORT` | Port for the status endpoints; 0 disables them | 8000 |
@@ -353,7 +354,7 @@ The false alarm episodes reported by `protego-cps evaluate --dataset` are incide
 | Endpoint | Meaning |
 |----------|---------|
 | `/healthz` | Detection: 200 while the detection loop has completed a cycle within the last `max(3 x DETECT_INTERVAL_SECONDS, 60s)`; otherwise 503. Ingestion: 200 while the process runs (it exits when a consumer fails) |
-| `/readyz` | 200 when live, every layer has a verified model (detection only) and every consumer the process runs is up; otherwise 503 with a JSON list of the failing checks |
+| `/readyz` | 200 when live, every layer has a verified model (detection only) and every consumer the process runs is up; otherwise 503 with a JSON list of the failing checks. While the records of a layer have stopped arriving (see "Whole layers that stop"), a ready detection service still answers 200, with `status` `degraded` and the layers in `feed_lost` |
 | `/metrics` | Prometheus text format |
 
 `protego-cps-health --service` checks `/readyz` and is the image's `HEALTHCHECK`, so a detection container reports unhealthy until models are trained, and an ingestion container until its consumers are up. Without `--service`, `protego-cps-health` checks database connectivity, a Kafka metadata request (skip with `--skip-kafka`) and the runtime directories, and reports mock mode explicitly.
@@ -382,6 +383,8 @@ Metrics (all prefixed `protego_`):
 | `findings_total` | severity, correlated | New findings stored |
 | `sources_silent` | layer | Sources sending nothing in the layer now while records keep arriving from elsewhere (see "Sources that go silent") |
 | `source_silences_total` | layer | Times a source was found silent in the layer |
+| `feed_lost` | layer | 1 while no record of the layer has arrived for `FEED_LOSS_WINDOWS` windows (see "Whole layers that stop"): alert on it |
+| `feed_losses_total` | layer | Times the records of a layer stopped arriving altogether |
 | `finding_revisions_total` | escalated | Findings revised by later evidence; `escalated="true"` when severity rose |
 | `incidents_total` | event | New findings that `opened` an incident or `joined` one (see "Incidents"); the ratio shows how much grouping saves |
 | `detection_cycles_total`, `last_detection_cycle_timestamp_seconds` | | Detection loop progress |
@@ -393,7 +396,7 @@ Metrics (all prefixed `protego_`):
 
 ## Alerts
 
-With `ALERT_TOPIC` set (the compose stack uses `cps_alerts`), findings of at least `ALERT_MIN_SEVERITY` are published to that Kafka topic after they are stored. Messages are keyed by `source_id`, so one source's alerts stay in order, and carry a `finding_id` header. A finding is published when it opens an incident or raises the incident's severity or makes it correlated (see "Incidents"), either when it is stored or, with a higher `revision`, when later evidence does so; other findings and revisions update the database only. Consumers should deduplicate on `(finding_id, revision)` and group alerts by `incident_id`. The first alert of an incident can be an escalation (`alert_reason` `escalated`), or have a revision above 1, when what came before was below `ALERT_MIN_SEVERITY`. With `ALERT_INCIDENT_GAP_WINDOWS=off`, every finding is published when it is first stored, and again when later evidence raises its severity or makes it correlated.
+With `ALERT_TOPIC` set (the compose stack uses `cps_alerts`), findings of at least `ALERT_MIN_SEVERITY` are published to that Kafka topic after they are stored. Messages are keyed by `source_id`, so one source's alerts stay in order (feed events by `feed:` and their layer), and carry a `finding_id` header. A finding is published when it opens an incident or raises the incident's severity or makes it correlated (see "Incidents"), either when it is stored or, with a higher `revision`, when later evidence does so; other findings and revisions update the database only. Consumers should deduplicate on `(finding_id, revision)` and group alerts by `incident_id`. The first alert of an incident can be an escalation (`alert_reason` `escalated`), or have a revision above 1, when what came before was below `ALERT_MIN_SEVERITY`. With `ALERT_INCIDENT_GAP_WINDOWS=off`, every finding is published when it is first stored, and again when later evidence raises its severity or makes it correlated.
 
 Delivery is at least once. Alerts are sent from the stored findings, not from memory: each finding records the revision worth alerting on (`alert_revision`) and when it was stored, and `cps_data.alert_deliveries` records, per exporter, the revision last delivered. A publisher task, woken after each detection cycle that stores findings and at least every 5 seconds, sends every pending alert oldest first and records the delivery only after the broker acknowledges it. So:
 
@@ -409,6 +412,7 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
 ```json
 {
   "schema": "protego-cps.alert.v1",
+  "kind": "anomaly",
   "finding_id": "5c1f0e...",
   "revision": 1,
   "detected_at": "2026-01-01T12:02:00",
@@ -426,15 +430,18 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "model_versions": {"sensor": "2026-01-01T00:00:05"},
   "model_runs": {"sensor": "3f6c1e..."},
   "incident_id": "9a40d2...",
-  "alert_reason": "opened"
+  "alert_reason": "opened",
+  "feed_id": null
 }
 ```
+
+`kind` is `anomaly` for findings about a source (and for findings stored before kinds existed), or `feed_lost` or `feed_restored` for the loss and recovery of a whole layer's feed (see "Whole layers that stop"). A feed event has `source_id`, `device_class` and `incident_id` null, its layer in `layers`, the time without records as its window, empty `per_layer`, `alert_reason` equal to its kind, and `feed_id`: the `finding_id` of the loss, which its recovery shares (null for anomalies). A loss is `high`, its recovery `low`; both are alerted on each, outside incidents, and delivered by every exporter whatever `ALERT_MIN_SEVERITY` is, so a recovery always follows its loss.
 
 `incident_id` is the finding's incident, and `alert_reason` is `opened` when the finding opened it or `escalated` when it raised the incident's severity or made it correlated; both are null with `ALERT_INCIDENT_GAP_WINDOWS=off` and for findings stored before incidents existed. `silent_layers` lists the layers the source sent nothing in during the window while records kept arriving from other sources or its other layers (see "Sources that go silent"); it is empty otherwise, and missing in findings stored before it existed. `linked_layers` lists the layers significant in the source's findings in nearby windows that count towards this one's correlation and severity, and `linked_findings` their `finding_id`s (see "Across windows"); both are empty otherwise. `device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model. `model_runs` gives, per layer, that model's training run (see "Model provenance"), or null for a model trained before runs were recorded.
 
 Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY` and those not alerted on, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; incidents are in `cps_data.incidents`.
 
-The same alerts can also go to a SIEM over syslog and to a threat-intelligence platform as STIX 2.1, below. Each destination is a further exporter over the same stored alerts, with its own delivery records (`exporter` `syslog` or `stix`): each gets the at-least-once delivery, ordering, backoff, `ALERT_MAX_AGE_HOURS` expiry and per-exporter metrics described above, and a slow or unreachable destination never holds back another, or detection. `ALERT_MIN_SEVERITY` applies to all of them, and each exports only alertable findings: those that open or escalate an incident.
+The same alerts can also go to a SIEM over syslog and to a threat-intelligence platform as STIX 2.1, below. Each destination is a further exporter over the same stored alerts, with its own delivery records (`exporter` `syslog` or `stix`): each gets the at-least-once delivery, ordering, backoff, `ALERT_MAX_AGE_HOURS` expiry and per-exporter metrics described above, and a slow or unreachable destination never holds back another, or detection. `ALERT_MIN_SEVERITY` applies to all of them, and each exports only alertable findings: those that open or escalate an incident, and feed events.
 
 ### Syslog and CEF
 
@@ -449,22 +456,22 @@ CEF is the contract with SIEM content:
 
 | CEF | Value |
 |-----|-------|
-| signatureId | `protego-cps:` and the finding's layers in fixed order joined with `+`, for example `protego-cps:sensor+network`. The 7 possible values are stable, so rules can key on them |
-| name | `Correlated CPS anomaly (sensor, network)` or `CPS anomaly (sensor)` |
+| signatureId | `protego-cps:` and the finding's layers in fixed order joined with `+`, for example `protego-cps:sensor+network`; for feed events `protego-cps:feed_lost` or `protego-cps:feed_restored`. The 9 possible values are stable, so rules can key on them |
+| name | `Correlated CPS anomaly (sensor, network)` or `CPS anomaly (sensor)`; for feed events `CPS data feed lost (sensor)` or `CPS data feed restored (sensor)` |
 | severity | low 3, medium 6, high 9 |
 | rt | when this revision was detected (a later revision's own time), ms since the epoch |
-| start, end | the window, ms since the epoch |
+| start, end | the window (for feed events, the time without records), ms since the epoch |
 | externalId | `finding_id` |
-| cat | `correlated` or `single-layer` |
+| cat | `correlated`, `single-layer`, or `feed` for feed events |
 | cn1 / cn1Label | revision / `revision` |
-| cs1 / cs1Label | `source_id` / `sourceId` |
+| cs1 / cs1Label | `source_id` (empty for feed events) / `sourceId` |
 | cs2 / cs2Label | layers, comma-separated / `layers` |
 | cs3 / cs3Label | device class, or empty / `deviceClass` |
 | cs4 / cs4Label | correlation mode / `correlationMode` |
 | cs5 / cs5Label | `incident_id` / `incidentId`: group a source's alerts as one episode on it |
-| cs6 / cs6Label | `alert_reason` / `alertReason` (`opened` or `escalated`) |
+| cs6 / cs6Label | `alert_reason` / `alertReason` (`opened` or `escalated`, or for feed events their kind) |
 | dvchost | the Protego host (`ALERT_SYSLOG_HOSTNAME`) |
-| msg | one line: severity, source, layers and window |
+| msg | one line: severity, source, layers and window; for feed events, since when no records have arrived |
 
 `source_id` is not put in `shost` or `src`: it names a device or service, not necessarily a host or address, and SIEMs treat those fields as network identifiers. Escaping follows the CEF specification: header values escape `\` and `|` (and carry no line breaks), extension values escape `\`, `=`, and CR and LF as `\r` and `\n`; every value is cut to 1023 characters. This is applied to every field, whatever it holds.
 
@@ -473,6 +480,8 @@ Most SIEMs parse CEF over syslog without configuration: point a TLS syslog input
 ### STIX 2.1
 
 With `ALERT_TAXII_URL` or `ALERT_STIX_DIR` set, incidents are exported as STIX 2.1 for threat-intelligence platforms such as OpenCTI and MISP. One Protego incident is one STIX `incident` object. Each alertable finding of the incident publishes it again: the same id, a later `modified`, and the findings so far, which is how STIX versions an object. A platform that keeps the latest version sees the whole episode; findings that join an incident without escalating it are not exported. A finding stored without an incident (before incidents existed, or with `ALERT_INCIDENT_GAP_WINDOWS=off`) is exported as an incident of its own, keyed by its `finding_id`.
+
+A loss of a layer's feed (see "Whole layers that stop") is a STIX `incident` of its own, published when the loss is noticed and again, as a later version with the same id, when records come back. Its property extension is a second one, [docs/stix/feed-extension-v1.json](docs/stix/feed-extension-v1.json), with its own `extension-definition` in the bundle: `feed_id`, `layer`, `state` (`lost` or `restored`), `since` (the last records before the loss), `lost_detected_at` and, once restored, `restored_at`.
 
 Each bundle holds the `identity` of the Protego project and the `extension-definition` of the incident's property extension, both fixed; the `identity` of this instance (`ALERT_STIX_IDENTITY`), which creates the incidents; and the `incident`, with `name`, `description` and the extension. The extension's JSON schema is [docs/stix/incident-extension-v1.json](docs/stix/incident-extension-v1.json): `incident_id`, `source_id`, `device_class` (when there is one), `severity` and `correlated` (the highest of the alerted findings), `first_window_start`, `last_window_end`, and `findings`, one entry per alerted finding with its `finding_id`, `revision`, `alert_reason`, window, layers, severity and `correlated`. There are no `grouping`, `sighting` or `indicator` objects: a sighting must refer to an indicator or malware, which Protego does not have.
 
@@ -863,7 +872,7 @@ On clean synthetic data (5 seeds, 500 windows each, 5 to 300 records per layer p
 
 An attacker who suppresses a layer of a source while acting (stops a producer, drops its traffic) leaves detection fewer layers to correlate, and one who suppresses every layer leaves no anomaly at all. The detection service therefore follows, per layer, when each source sends records, by event time over the windows that have closed.
 
-A window counts against a source when it holds none of the source's records in a layer although the pipeline evidently delivered records for that time: from other sources in the layer, or from the same source in another layer. A window with no record anywhere counts for nothing, so an ingestion outage is not reported as every source going silent (watch `protego_last_batch_stored_timestamp_seconds` for that). A source is silent once that lasts `SILENCE_WINDOWS` windows (default 2), or twice its longest such run while it was being learned if that is longer, so a source that normally skips windows is reported only for an unusually long gap. A source is learned over at least its first 30 windows, with records in at least 10 of them, before it is judged; after that its threshold is fixed, so stretching silences one at a time cannot raise it. What has been learned, and which sources are silent, is saved in the detection checkpoint with each cycle (see "Running detection"), so a restart neither forgets a silence that began before it nor learns every source again. Changing `CORRELATION_WINDOW_SECONDS` or `CORRELATION_MODE` starts the tracking afresh, with a warning, as does a saved state that cannot be read. At most 10,000 sources per layer are followed, those unseen longest dropped first; at that bound the saved state is about 2 MB per layer, written with every cycle.
+A window counts against a source when it holds none of the source's records in a layer although the pipeline evidently delivered records for that time: from other sources in the layer, or from the same source in another layer. A window with no record anywhere counts for nothing, so an ingestion outage is not reported as every source going silent (it is reported as the loss of the layer's feed instead; see "Whole layers that stop"). A source is silent once that lasts `SILENCE_WINDOWS` windows (default 2), or twice its longest such run while it was being learned if that is longer, so a source that normally skips windows is reported only for an unusually long gap. A source is learned over at least its first 30 windows, with records in at least 10 of them, before it is judged; after that its threshold is fixed, so stretching silences one at a time cannot raise it. What has been learned, and which sources are silent, is saved in the detection checkpoint with each cycle (see "Running detection"), so a restart neither forgets a silence that began before it nor learns every source again. Changing `CORRELATION_WINDOW_SECONDS` or `CORRELATION_MODE` starts the tracking afresh, with a warning, as does a saved state that cannot be read. At most 10,000 sources per layer are followed, those unseen longest dropped first; at that bound the saved state is about 2 MB per layer, written with every cycle.
 
 On the public datasets every process stage reports in every reading, so replaying them (each stage one source, at each dataset's window) reported no silence, but they cannot show how irregular reporting behaves; on the synthetic plant, records duplicated or delivered up to two windows late gave none either (see "Adversarial evaluation").
 
@@ -871,11 +880,24 @@ When a source goes silent the service logs a warning naming the source, the laye
 
 Limits:
 
-- A source in a layer that no other source uses, which stops sending altogether, leaves no record in that layer to show the pipeline was delivering, so that layer's silence is not reported (its other layers' are). The same holds for a deployment with a single source that stops.
+- A source in a layer that no other source uses, which stops sending altogether, leaves no record in that layer to show the pipeline was delivering, so that layer's silence is not reported (its other layers' are). The same holds for a deployment with a single source that stops. Both are reported as the loss of the layer's feed instead (see "Whole layers that stop").
 - Records that arrive more than one window late (after their window closed) count as missing when their window is judged. A source whose records are often that late should get a higher `SILENCE_WINDOWS`.
 - A gap while a source is being learned is learned as normal, attack or not: a source silenced for three windows then is reported only for longer silences.
 - A source whose reporting becomes more irregular after it was learned is reported for its new gaps; raise `SILENCE_WINDOWS`, or restart the service so it is learned again.
 - With `CORRELATION_MODE=sliding`, a silence finding is stored per window length from the start of the silence, and may not coincide with the windows anomaly findings are kept for; both are grouped into the source's incident.
+
+### Whole layers that stop
+
+Silence judges a source against the others, so it says nothing when every source of a layer stops at once: a gateway or network down, ingestion stopped, a topic emptied, or the feed cut by an attacker to blind the detector. The detection service therefore also follows, on its own clock, when it last saw new stored records of each layer. A layer that has had records, and then has no new one for `FEED_LOSS_WINDOWS` correlation windows (default 3, three minutes with the default window), is lost: the service logs a warning, sets `protego_feed_lost{layer}` to 1, counts `protego_feed_losses_total{layer}`, reports `/readyz` as `degraded`, and stores a `feed_lost` event (severity `high`). When records of the layer arrive again it logs that, clears the gauge and stores a `feed_restored` event (severity `low`). Each loss is reported once, however long it lasts, and its recovery once. The events go to every exporter, outside incidents and whatever `ALERT_MIN_SEVERITY` is (see "Alerts").
+
+The state is saved in the detection checkpoint, so a restart during an outage neither reports the loss again nor forgets it, and a loss that began while the detection service was down is reported when it starts. Records already stored but not yet scored, as after a restart with a backlog, count as arriving.
+
+Limits:
+
+- A layer is followed from the first new records the detection service sees after its models were trained. A layer that never had any, as on a fresh install or in a deployment without that layer, is never reported, and neither is a feed cut between training and the first start of the detection service.
+- It is judged on arrival, not on event time: producers that keep sending replayed or stale records keep the feed alive (see "Replayed readings" for that).
+- A layer whose records arrive in bursts with gaps longer than `FEED_LOSS_WINDOWS` windows by nature is reported at every gap; raise the setting, or set 0 to turn it off.
+- It runs while the detection service runs with its models; while it waits for models, nothing is judged.
 
 ### Tumbling and sliding windows
 

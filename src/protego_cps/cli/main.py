@@ -576,6 +576,7 @@ def _service(storage, trusted_keys, model_dir=None):
         training_range_warn_share=SERVICE["training_range_warn_share"],
         training_range_warn_minutes=SERVICE["training_range_warn_minutes"],
         silence_windows=SERVICE["silence_windows"],
+        feed_loss_windows=SERVICE["feed_loss_windows"],
     )
 
 

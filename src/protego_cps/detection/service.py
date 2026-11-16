@@ -57,12 +57,19 @@ from protego_cps.detection.correlation import (
     window_starts,
     window_totals,
 )
+from protego_cps.detection.feed import FeedWatch
 from protego_cps.detection.outside_share import OutsideShare
 from protego_cps.detection.repeats import RepeatTracker
 from protego_cps.detection.silence import SilenceTracker
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import DEFAULTS, model_features, separate_classes
-from protego_cps.findings import escalated, finding_id, finding_severity, merge_findings
+from protego_cps.findings import (
+    escalated,
+    finding_id,
+    finding_severity,
+    is_feed_event,
+    merge_findings,
+)
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.processing.features import add_history, outside_training, score_records
 
@@ -140,6 +147,7 @@ class DetectionService:
         training_range_warn_share=0.5,
         training_range_warn_minutes=60.0,
         silence_windows=2,
+        feed_loss_windows=0,
     ):
         self.storage = storage
         self.model_dir = model_dir
@@ -236,6 +244,12 @@ class DetectionService:
             if silence_windows
             else None
         )
+        # Layers whose records stop arriving altogether (FEED_LOSS_WINDOWS; see
+        # protego_cps.detection.feed); judged on the service's own clock.
+        self._feed = (
+            FeedWatch(feed_loss_windows * self.window_seconds) if feed_loss_windows else None
+        )
+        self._seen_layers: set[str] = set()
 
     # Models
 
@@ -534,6 +548,7 @@ class DetectionService:
                 self._backlog[layer] = False
                 continue
             self.watermarks[layer] = int(records["id"].max())
+            self._seen_layers.add(layer)
             full = len(records) >= self.max_records
             self._backlog[layer] = full
             more = more or full
@@ -727,6 +742,8 @@ class DetectionService:
             state["silence"] = self._silence.state()
         if self._linker.lookback:
             state["linked"] = self._linker.state()
+        if self._feed is not None:
+            state["feed"] = self._feed.state()
         return {
             "watermarks": dict(self.watermarks),
             "horizon": self._horizon.isoformat() if self._horizon is not None else None,
@@ -809,6 +826,8 @@ class DetectionService:
                 horizon = horizon.floor(pd.Timedelta(seconds=self.hop))
         self._horizon = horizon
         self._restore_silence(state)
+        if self._feed is not None and "feed" in state:
+            self._feed.restore(state["feed"])
         if self._linker.lookback and same_windows and "linked" in state:
             if not self._linker.restore(state["linked"]):
                 logger.warning(
@@ -1256,6 +1275,9 @@ class DetectionService:
         return self.bundles.get(layer)
 
     def _merge(self, stored, new):
+        if is_feed_event(stored) or is_feed_event(new):
+            # Each feed event is stored once; its id names the loss it belongs to.
+            return None
         return merge_findings(stored, new, self.min_layers, self.clock().isoformat())
 
     def _emit(self, findings):
@@ -1273,6 +1295,24 @@ class DetectionService:
         detected_at = self.clock().isoformat()
         for f in findings:
             f["detected_at"] = detected_at
+            f["correlation_mode"] = self.mode
+            f["min_layers"] = self.min_layers
+            if is_feed_event(f):
+                # Not about a source: no class, models, silences or links; the
+                # event carries its own finding_id and alert_reason.
+                f.update(
+                    device_class=None,
+                    model_versions={},
+                    model_runs={},
+                    silent_layers=[],
+                    linked_layers=[],
+                    linked_findings=[],
+                    incident_id=None,
+                    revision=1,
+                    alert_revision=1,
+                )
+                continue
+            f["kind"] = "anomaly"
             f["device_class"] = (
                 self.classifier.classify(f["source_id"]) if self.classifier else None
             )
@@ -1292,8 +1332,6 @@ class DetectionService:
             f.setdefault("silent_layers", [])
             f.setdefault("linked_layers", [])
             f.setdefault("linked_findings", [])
-            f["correlation_mode"] = self.mode
-            f["min_layers"] = self.min_layers
             f["finding_id"] = finding_id(
                 f["source_id"], f["window_start"], f["window_end"], self.mode
             )
@@ -1310,6 +1348,11 @@ class DetectionService:
         reported = []
         for outcome in outcomes:
             f = outcome.finding
+            if is_feed_event(f):
+                # Counted and logged by _feed_events and the feed watch.
+                if outcome.status == "new":
+                    reported.append(f)
+                continue
             if outcome.status == "new":
                 metrics.FINDINGS.inc(
                     severity=f["severity"], correlated=str(f["correlated"]).lower()
@@ -1352,10 +1395,24 @@ class DetectionService:
             return [], False
         if not self._restored:
             self._restore()
+        self._seen_layers = set()
         more = self._score_new_records()
-        findings = self._carried + self._closed_findings(flush=False)
+        findings = self._carried + self._closed_findings(flush=False) + self._feed_events()
         self._carried = []
         return self._emit(findings), more
+
+    def _feed_events(self):
+        """This cycle's losses and recoveries of whole layers' feeds (see detection.feed)."""
+        if self._feed is None:
+            return []
+        events = self._feed.update(self._seen_layers, self.clock())
+        for event in events:
+            if event["kind"] == "feed_lost":
+                metrics.FEED_LOSSES.inc(layer=event["layers"][0])
+        lost = set(self._feed.lost_layers())
+        for layer in LAYERS:
+            metrics.FEED_LOST.set(1 if layer in lost else 0, layer=layer)
+        return events
 
     def run_until_caught_up(self, flush: bool = False) -> list[dict[str, Any]]:
         """

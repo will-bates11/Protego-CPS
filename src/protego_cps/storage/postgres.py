@@ -16,7 +16,7 @@ from psycopg2 import pool, sql
 from psycopg2.extras import execute_values
 
 from protego_cps import incidents
-from protego_cps.findings import StoredFinding
+from protego_cps.findings import StoredFinding, is_feed_event
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, SCHEMA, TABLES, check_layer
 from protego_cps.storage import KAFKA_COLUMNS, MergeFunction
 
@@ -328,7 +328,8 @@ class PostgresStorage:
         def store_new(cur, anomaly, details):
             """:return: The outcome, or None when another writer stored the finding first."""
             grouping = None
-            if gap is not None:
+            # Feed events are alerted on each, outside incidents (see protego_cps.findings).
+            if gap is not None and not is_feed_event(details):
                 candidate = self._reached_incident(cur, details, gap)
                 grouping = incidents.group_new(details, candidate)
                 incidents.label(details, grouping, None)
@@ -509,7 +510,8 @@ class PostgresStorage:
         "FROM {schema}.anomalies a LEFT JOIN {schema}.alert_deliveries d "
         "ON d.finding_id = a.finding_id AND d.exporter = %(exporter)s "
         "WHERE a.finding_id IS NOT NULL AND a.alert_revision IS NOT NULL "
-        "AND a.anomaly_details ->> 'severity' = ANY(%(severities)s) "
+        "AND (a.anomaly_details ->> 'severity' = ANY(%(severities)s) "
+        "OR a.anomaly_details ->> 'kind' IN ('feed_lost', 'feed_restored')) "
         "AND (d.revision IS NULL OR d.revision < a.alert_revision)"
     )
 

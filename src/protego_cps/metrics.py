@@ -218,6 +218,16 @@ SOURCE_SILENCES = counter(
     "Times a source was found to have stopped sending in the layer.",
     ["layer"],
 )
+FEED_LOST = gauge(
+    "protego_feed_lost",
+    "1 while no records of the layer have arrived for FEED_LOSS_WINDOWS windows.",
+    ["layer"],
+)
+FEED_LOSSES = counter(
+    "protego_feed_losses_total",
+    "Times the records of a layer stopped arriving altogether.",
+    ["layer"],
+)
 FINDING_REVISIONS = counter(
     "protego_finding_revisions_total",
     "Stored findings revised by later evidence; escalated when severity rose.",

@@ -42,6 +42,18 @@ FINDING_ID_DOMAIN = "protego-cps.finding.v1"
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2}
 # Record ids kept per layer in a finding; the count is always exact.
 MAX_RECORD_IDS = 100
+# Kinds of finding: anomalies of a source, and the loss and recovery of a whole
+# layer's feed (see protego_cps.detection.feed). Feed events are stored once,
+# outside incidents, and delivered by every exporter whatever its minimum
+# severity, so a recovery always follows its loss.
+ANOMALY = "anomaly"
+FEED_LOST = "feed_lost"
+FEED_RESTORED = "feed_restored"
+FEED_KINDS = (FEED_LOST, FEED_RESTORED)
+
+
+def is_feed_event(finding: Any) -> bool:
+    return isinstance(finding, dict) and finding.get("kind") in FEED_KINDS
 
 
 def severity(layer_count: int) -> str:

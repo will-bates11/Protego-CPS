@@ -6,7 +6,9 @@ HTTP status endpoints for the detection and ingestion services.
   service is live while it serves; it exits when a consumer fails.
 - /readyz: readiness. 200 when live, every layer has a verified model
   (detection only) and every consumer it runs is up; the JSON body lists
-  each check.
+  each check. A detection service that has stopped receiving any record of a
+  layer (see protego_cps.detection.feed) stays ready, since it still works,
+  but reports status "degraded" and the layers under "feed_lost".
 - /metrics: Prometheus text format.
 
 The listener has no authentication and serves no record content. It binds
@@ -62,6 +64,12 @@ class ServiceStatus:
                 checks[f"consumer_{layer}"] = metrics.CONSUMER_UP.value(layer=layer) == 1
         return checks
 
+    def feed_lost(self):
+        """Layers whose records have stopped arriving altogether (detection only)."""
+        if not self.detect:
+            return []
+        return [layer for layer in LAYERS if 1 in metrics.FEED_LOST.matching(layer=layer)]
+
     def ready(self):
         return all(self.checks().values())
 
@@ -89,7 +97,9 @@ def _handler(status):
             elif path == "/readyz":
                 checks = status.checks()
                 ready = all(checks.values())
-                body = json.dumps({"status": "ready" if ready else "not_ready", "checks": checks})
+                lost = status.feed_lost()
+                state = ("degraded" if lost else "ready") if ready else "not_ready"
+                body = json.dumps({"status": state, "checks": checks, "feed_lost": lost})
                 self._send(200 if ready else 503, body, "application/json")
             elif path == "/metrics":
                 self._send(200, metrics.render(), "text/plain; version=0.0.4; charset=utf-8")

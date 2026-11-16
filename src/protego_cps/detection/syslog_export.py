@@ -27,6 +27,11 @@ sourceId, cs2 layers, cs3 deviceClass, cs4 correlationMode, cs5 incidentId,
 cs6 alertReason (each csN with its csNLabel), dvchost and msg. source_id is not
 put in shost or src: it names a device or service, not a network address.
 
+Feed events (see protego_cps.detection.feed) have signatureId
+"protego-cps:feed_lost" or "protego-cps:feed_restored", name "CPS data feed
+lost (sensor)" or "CPS data feed restored (sensor)", cat "feed", start and end
+the time without records, cs6 their kind, and cs1 and cs3 empty.
+
 Header values escape "\\" and "|", extension values "\\", "=", CR and LF (as
 \\r and \\n); CR and LF in header values become spaces. Each value is limited
 to 1023 characters after escaping.
@@ -47,6 +52,7 @@ from urllib.parse import urlsplit
 import pandas as pd
 
 from protego_cps.detection.alerts import OutboxExporter, _utcnow, build_alert
+from protego_cps.findings import FEED_LOST, is_feed_event
 from protego_cps.layers import LAYERS
 
 logger = logging.getLogger(__name__)
@@ -156,13 +162,38 @@ def ordered_layers(finding: dict[str, Any]) -> list[str]:
 
 
 def signature_id(finding: dict[str, Any]) -> str:
+    if is_feed_event(finding):
+        return f"protego-cps:{finding['kind']}"
     return "protego-cps:" + "+".join(ordered_layers(finding))
 
 
 def event_name(finding: dict[str, Any]) -> str:
     layers = ", ".join(ordered_layers(finding))
+    if is_feed_event(finding):
+        state = "lost" if finding["kind"] == FEED_LOST else "restored"
+        return f"CPS data feed {state} ({layers})"
     kind = "Correlated CPS anomaly" if finding.get("correlated") else "CPS anomaly"
     return f"{kind} ({layers})"
+
+
+def _summary(finding: dict[str, Any], severity: str, layers: list[str]) -> str:
+    window = f"{finding.get('window_start')} to {finding.get('window_end')}"
+    if is_feed_event(finding):
+        if finding["kind"] == FEED_LOST:
+            return (
+                f"no {', '.join(layers)} records have arrived since {finding.get('window_start')}"
+            )
+        return f"{', '.join(layers)} records arrive again, after none from {window}"
+    return (
+        f"{severity} {'correlated' if finding.get('correlated') else 'single-layer'} finding "
+        f"for {finding.get('source_id')}: {', '.join(layers)} in window {window}"
+    )
+
+
+def _category(finding: dict[str, Any]) -> str:
+    if is_feed_event(finding):
+        return "feed"
+    return "correlated" if finding.get("correlated") else "single-layer"
 
 
 def detected(finding: dict[str, Any]) -> Any:
@@ -174,17 +205,13 @@ def cef(finding: dict[str, Any], hostname: str) -> str:
     """The CEF event for one finding revision (see the module docstring)."""
     severity = str(finding.get("severity"))
     layers = ordered_layers(finding)
-    summary = (
-        f"{severity} {'correlated' if finding.get('correlated') else 'single-layer'} finding "
-        f"for {finding.get('source_id')}: {', '.join(layers)} in window "
-        f"{finding.get('window_start')} to {finding.get('window_end')}"
-    )
+    summary = _summary(finding, severity, layers)
     extensions = [
         ("rt", _ms(detected(finding))),
         ("start", _ms(finding.get("window_start"))),
         ("end", _ms(finding.get("window_end"))),
         ("externalId", finding.get("finding_id")),
-        ("cat", "correlated" if finding.get("correlated") else "single-layer"),
+        ("cat", _category(finding)),
         ("cn1", finding.get("revision")),
         ("cn1Label", "revision"),
         ("cs1", finding.get("source_id")),

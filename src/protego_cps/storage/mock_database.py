@@ -17,7 +17,7 @@ from typing import Any
 import pandas as pd
 
 from protego_cps import incidents
-from protego_cps.findings import StoredFinding
+from protego_cps.findings import StoredFinding, is_feed_event
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, check_layer
 from protego_cps.storage import KAFKA_COLUMNS, MergeFunction
 
@@ -232,7 +232,7 @@ class MockStorage:
     def _store_finding(self, layer, details, merge, gap):
         entry = self._findings.get(details.get("finding_id") or "")
         if entry is None:
-            if gap is None or not details.get("finding_id"):
+            if gap is None or not details.get("finding_id") or is_feed_event(details):
                 self._append_anomaly(layer, details)
                 return StoredFinding("new", details)
             source = [
@@ -299,7 +299,7 @@ class MockStorage:
             identity = details.get("finding_id")
             if not identity or entry["alert_revision"] is None:
                 continue
-            if details.get("severity") not in allowed:
+            if details.get("severity") not in allowed and not is_feed_event(details):
                 continue
             delivered = self.deliveries.get((identity, exporter))
             if delivered is None or delivered["revision"] < entry["alert_revision"]:
