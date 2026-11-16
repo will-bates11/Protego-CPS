@@ -317,8 +317,14 @@ services:
   test-data-generator:
     build: .
     # Three simulated devices; about one round in a hundred per device carries
-    # a labelled anomaly.
-    command: ["protego-cps-generate", "--anomaly-rate", "0.01", "--sources", "3"]
+    # a labelled anomaly. GENERATOR_ANOMALY_RATE=0 sends normal data only, to
+    # collect a first training window (see "Option 1" in DEPLOYMENT.md).
+    command:
+      - protego-cps-generate
+      - --anomaly-rate
+      - ${GENERATOR_ANOMALY_RATE:-0.01}
+      - --sources
+      - "3"
     healthcheck:
       test: ["CMD", "protego-cps-health"]
       interval: 30s
