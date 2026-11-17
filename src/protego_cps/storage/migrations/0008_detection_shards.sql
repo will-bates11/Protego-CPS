@@ -1,22 +1,18 @@
+-- protego: no-transaction
 -- Detection shared by several instances (issue #41).
+--
+-- Runs statement by statement outside a transaction, so that the indexes are
+-- built with CREATE INDEX CONCURRENTLY and storing records goes on meanwhile
+-- (issue #110). Every statement can run again after a failure part way.
 --
 -- Each source belongs to one of 16 shards (see protego_cps.detection.shards,
 -- which computes the same in Python), and each shard is detected by the
 -- instance holding its lease. Declared IMMUTABLE although convert_to is only
 -- STABLE: converting text to UTF-8 gives the same bytes whatever the session,
--- and the index below needs an immutable expression.
+-- and the indexes below need an immutable expression.
 CREATE OR REPLACE FUNCTION cps_data.source_shard(source_id TEXT) RETURNS INTEGER
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
 AS $$ SELECT get_byte(sha256(convert_to(source_id, 'UTF8')), 0) % 16 $$;
-
--- An instance reads its shards' records past its watermark, in id order.
--- Building these locks the record tables against writes until done.
-CREATE INDEX IF NOT EXISTS idx_sensor_shard_id
-    ON cps_data.sensor_data (cps_data.source_shard(source_id), id);
-CREATE INDEX IF NOT EXISTS idx_network_shard_id
-    ON cps_data.network_data (cps_data.source_shard(source_id), id);
-CREATE INDEX IF NOT EXISTS idx_application_shard_id
-    ON cps_data.application_data (cps_data.source_shard(source_id), id);
 
 -- Who detects each shard, until when. fencing grows with every claim; an
 -- instance writes a shard's findings and checkpoint only while the lease
@@ -39,3 +35,31 @@ CREATE TABLE IF NOT EXISTS cps_data.detection_instances (
     started_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'),
     expires_at TIMESTAMP NOT NULL
 );
+
+-- A concurrent build that failed leaves an invalid index, which IF NOT EXISTS
+-- below would keep: drop it so that it is built again.
+DO $$
+DECLARE
+    idx text;
+BEGIN
+    FOREACH idx IN ARRAY ARRAY['idx_sensor_shard_id', 'idx_network_shard_id',
+                               'idx_application_shard_id'] LOOP
+        IF EXISTS (
+            SELECT 1 FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'cps_data' AND c.relname = idx AND NOT i.indisvalid
+        ) THEN
+            EXECUTE format('DROP INDEX cps_data.%I', idx);
+        END IF;
+    END LOOP;
+END
+$$;
+
+-- An instance reads its shards' records past its watermark, in id order.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sensor_shard_id
+    ON cps_data.sensor_data (cps_data.source_shard(source_id), id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_network_shard_id
+    ON cps_data.network_data (cps_data.source_shard(source_id), id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_application_shard_id
+    ON cps_data.application_data (cps_data.source_shard(source_id), id);

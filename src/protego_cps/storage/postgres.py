@@ -5,6 +5,7 @@ PostgreSQL storage for the cps_data schema, defined by the SQL files in migratio
 import json
 import logging
 import re
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from importlib import resources
@@ -30,6 +31,12 @@ _RETRYABLE = (psycopg2.OperationalError, psycopg2.InterfaceError)
 # concurrently starting services apply migrations one at a time.
 MIGRATION_LOCK_ID = 7_210_431_901
 _MIGRATION_FILE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
+# First line of a migration that must run outside a transaction, statement by
+# statement: CREATE INDEX CONCURRENTLY cannot run inside one. Such a migration
+# must be safe to run again after failing part way.
+NO_TRANSACTION = "-- protego: no-transaction"
+# Seconds between attempts to take the migration lock while another process holds it.
+MIGRATION_LOCK_POLL_SECONDS = 0.5
 # Records of one shard's sources; matches the shard indexes of migration 0008.
 _SHARD_CONDITION = sql.SQL("cps_data.source_shard({}) = %s").format(sql.Identifier("source_id"))
 
@@ -42,6 +49,64 @@ def migration_files() -> list[tuple[int, str, str]]:
         if match:
             found.append((int(match.group(1)), entry.name, entry.read_text(encoding="utf-8")))
     return sorted(found)
+
+
+class _MigrationLockBusy(Exception):
+    """Another process holds the migration lock; try again shortly."""
+
+
+def sql_statements(text: str) -> list[str]:
+    """
+    Split a migration into its statements, at semicolons outside quotes,
+    dollar-quoted bodies and comments. Parts holding only comments are left out.
+    """
+    statements, current = [], []
+    i, n = 0, len(text)
+    while i < n:
+        char = text[i]
+        if text.startswith("--", i):
+            end = text.find("\n", i)
+            end = n if end == -1 else end
+            current.append(text[i:end])
+            i = end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            current.append(text[i:end])
+            i = end
+            continue
+        if char == "'":
+            end = i + 1
+            while end < n:
+                if text[end] == "'" and text.startswith("''", end):
+                    end += 2
+                    continue
+                if text[end] == "'":
+                    break
+                end += 1
+            current.append(text[i : end + 1])
+            i = end + 1
+            continue
+        tag = re.match(r"\$[A-Za-z_]*\$", text[i:])
+        if tag:
+            close = text.find(tag.group(0), i + len(tag.group(0)))
+            end = n if close == -1 else close + len(tag.group(0))
+            current.append(text[i:end])
+            i = end
+            continue
+        if char == ";":
+            statements.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        i += 1
+    statements.append("".join(current))
+
+    def code(statement):
+        return re.sub(r"--[^\n]*|/\*.*?\*/", "", statement, flags=re.S).strip()
+
+    return [s.strip() for s in statements if code(s)]
 
 
 class PostgresStorage:
@@ -900,6 +965,15 @@ class PostgresStorage:
 
         return self._run(operation)
 
+    def checkpoint_times(self) -> dict[str, datetime]:
+        """:return: {scope: when its detection checkpoint was last saved (naive UTC)}."""
+
+        def operation(cur):
+            cur.execute("SELECT scope, updated_at FROM cps_data.detection_checkpoint")
+            return dict(cur.fetchall())
+
+        return self._run(operation)
+
     def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None:
         """:return: The saved checkpoint for a scope, or None if there is none."""
         query = sql.SQL("SELECT watermarks, horizon, state FROM {}.{} WHERE scope = %s").format(
@@ -953,41 +1027,86 @@ class PostgresStorage:
         """
         Apply packaged migrations that have not been applied yet.
 
-        Each migration runs in its own transaction holding an advisory lock,
-        and is recorded in cps_data.schema_migrations, so concurrent callers
-        apply each migration exactly once.
+        One process at a time applies them, holding a session advisory lock
+        for the whole run; the others poll for it (a process blocked waiting
+        in a transaction would hold up a concurrent index build). Each
+        migration runs in its own transaction, or with NO_TRANSACTION as its
+        first line statement by statement outside one, and is recorded in
+        cps_data.schema_migrations, so each is applied exactly once.
         :return: Names of the migrations applied by this call.
         """
-        applied = []
-        for version, name, statements in migration_files():
+        conn = self._pool.getconn()
+        broken = False
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                self._take_migration_lock(cur)
+                try:
+                    return self._apply_migrations(conn)
+                finally:
+                    conn.rollback()
+                    conn.autocommit = True
+                    cur.execute("SELECT pg_advisory_unlock(%s)", [MIGRATION_LOCK_ID])
+        except _RETRYABLE:
+            broken = True
+            raise
+        finally:
+            if not broken:
+                conn.autocommit = False
+            self._pool.putconn(conn, close=broken)
 
-            def operation(cur, version=version, name=name, statements=statements):
-                cur.execute("SELECT pg_advisory_xact_lock(%s)", [MIGRATION_LOCK_ID])
-                cur.execute("CREATE SCHEMA IF NOT EXISTS cps_data")
-                cur.execute(
-                    "CREATE TABLE IF NOT EXISTS cps_data.schema_migrations ("
-                    "version INTEGER PRIMARY KEY, name TEXT NOT NULL, "
-                    "applied_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'))"
-                )
+    @staticmethod
+    def _take_migration_lock(cur):
+        waiting = False
+        while True:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", [MIGRATION_LOCK_ID])
+            if cur.fetchone()[0]:
+                return
+            if not waiting:
+                logger.info("Waiting for another process to finish applying migrations")
+                waiting = True
+            time.sleep(MIGRATION_LOCK_POLL_SECONDS)
+
+    def _apply_migrations(self, conn) -> list[str]:
+        with conn.cursor() as cur:
+            cur.execute("CREATE SCHEMA IF NOT EXISTS cps_data")
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS cps_data.schema_migrations ("
+                "version INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+                "applied_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'UTC'))"
+            )
+        applied = []
+        for version, name, text in migration_files():
+            with conn.cursor() as cur:
                 cur.execute(
                     "SELECT 1 FROM cps_data.schema_migrations WHERE version = %s", [version]
                 )
                 if cur.fetchone():
-                    return False
-                del cur.connection.notices[:]
-                cur.execute(statements)
-                for notice in cur.connection.notices:
-                    logger.info("%s: %s", name, notice.strip().removeprefix("NOTICE:  "))
-                cur.execute(
-                    "INSERT INTO cps_data.schema_migrations (version, name) VALUES (%s, %s)",
-                    [version, name],
-                )
-                return True
-
-            if self._run(operation):
-                logger.info("Applied database migration %s", name)
-                applied.append(name)
+                    continue
+            del conn.notices[:]
+            if text.lstrip().startswith(NO_TRANSACTION):
+                with conn.cursor() as cur:
+                    for statement in sql_statements(text):
+                        cur.execute(statement)
+                    self._record_migration(cur, version, name)
+            else:
+                conn.autocommit = False
+                with conn, conn.cursor() as cur:
+                    cur.execute(text)
+                    self._record_migration(cur, version, name)
+                conn.autocommit = True
+            for notice in conn.notices:
+                logger.info("%s: %s", name, notice.strip().removeprefix("NOTICE:  "))
+            logger.info("Applied database migration %s", name)
+            applied.append(name)
         return applied
+
+    @staticmethod
+    def _record_migration(cur, version, name):
+        cur.execute(
+            "INSERT INTO cps_data.schema_migrations (version, name) VALUES (%s, %s)",
+            [version, name],
+        )
 
     def apply_roles(self, logins: Iterable[Any] = ()) -> None:
         """
@@ -1011,7 +1130,11 @@ class PostgresStorage:
         logins = list(logins)
 
         def operation(cur):
-            cur.execute("SELECT pg_advisory_xact_lock(%s)", [MIGRATION_LOCK_ID])
+            # Polled, not waited for in this transaction: a waiting transaction
+            # would hold up a migration building an index concurrently.
+            cur.execute("SELECT pg_try_advisory_xact_lock(%s)", [MIGRATION_LOCK_ID])
+            if not cur.fetchone()[0]:
+                raise _MigrationLockBusy
             cur.execute(statements)
             cur.execute("SELECT current_user")
             current = cur.fetchone()[0]
@@ -1068,7 +1191,12 @@ class PostgresStorage:
                 else:
                     cur.execute(sql.SQL("ALTER ROLE {} RESET role").format(name))
 
-        self._run(operation)
+        while True:
+            try:
+                self._run(operation)
+                return
+            except _MigrationLockBusy:
+                time.sleep(MIGRATION_LOCK_POLL_SECONDS)
 
     def count(self, layer: str) -> int:
         check_layer(layer)

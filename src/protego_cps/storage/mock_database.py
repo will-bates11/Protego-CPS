@@ -44,6 +44,8 @@ class MockStorage:
         self._anomaly_ids = itertools.count(1)
         self.anomalies: deque[dict[str, Any]] = deque(maxlen=max_rows)
         self.checkpoints: dict[str, dict[str, Any]] = {}
+        # scope -> when its checkpoint was last saved.
+        self.checkpoint_saved: dict[str, datetime] = {}
         # finding_id -> stored anomaly entry.
         self._findings: dict[str, dict[str, Any]] = {}
         # incident_id -> incident (see protego_cps.incidents).
@@ -256,6 +258,7 @@ class MockStorage:
             for layer, details in items:
                 outcomes.append(self._store_finding(layer, details, merge, gap))
             self.checkpoints[scope] = saved
+            self.checkpoint_saved[scope] = _utcnow()
         return outcomes
 
     def _store_finding(self, layer, details, merge, gap):
@@ -511,6 +514,11 @@ class MockStorage:
         cutoff = self.lease_clock() - timedelta(seconds=longer_than_seconds)
         with self._lock:
             return sum(1 for lease in self.leases.values() if lease["expires_at"] < cutoff)
+
+    def checkpoint_times(self) -> dict[str, datetime]:
+        """See PostgresStorage.checkpoint_times."""
+        with self._lock:
+            return dict(self.checkpoint_saved)
 
     def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None:
         with self._lock:

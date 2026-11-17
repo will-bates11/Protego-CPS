@@ -42,6 +42,7 @@ import pandas as pd
 
 from protego_cps import metrics
 from protego_cps.detection.model_set import ModelSet
+from protego_cps.detection.service import CHECKPOINT_SCOPE
 from protego_cps.detection.shards import LEAD_SHARD, SHARDS
 from protego_cps.layers import LAYERS
 from protego_cps.storage import LeaseLost
@@ -110,6 +111,44 @@ class BucketActivity:
                     for bucket in oldest:
                         del known[bucket]
         return result
+
+
+class StartRefused(Exception):
+    """Sharded detection must not start (see refuse_beside_single_service)."""
+
+
+def refuse_beside_single_service(storage, wait_seconds: float, sleep=time.sleep) -> None:
+    """
+    Refuse to start sharded detection while a single detection service of an
+    earlier version still runs (issue #110).
+
+    That version knows nothing of leases: beside sharded instances, it would
+    detect every source again and deliver every alert a second time. It saves
+    its checkpoint ("default") every cycle, so on the first sharded start (no
+    shard has a checkpoint yet), watch that checkpoint for `wait_seconds`. A
+    service that has stopped, or a database it never ran on, passes; once any
+    shard has a checkpoint, nothing is checked.
+    :raises StartRefused: The single service's checkpoint is still being saved.
+    """
+    times = storage.checkpoint_times()
+    if CHECKPOINT_SCOPE not in times or any(s.startswith("shard-") for s in times):
+        return
+    logger.info(
+        "First start of sharded detection: checking for %.0fs that no detection service "
+        "of an earlier version is still running",
+        wait_seconds,
+    )
+    sleep(wait_seconds)
+    after = storage.checkpoint_times()
+    if any(s.startswith("shard-") for s in after):
+        return  # another sharded instance passed the check meanwhile
+    if after.get(CHECKPOINT_SCOPE) != times[CHECKPOINT_SCOPE]:
+        raise StartRefused(
+            "a detection service of an earlier version is still running against this "
+            "database (its checkpoint was saved again while waiting); stop it first, since "
+            "it would detect every source and deliver every alert a second time "
+            "(see DEPLOYMENT.md, Several detection instances)"
+        )
 
 
 def fair_share(instances: int) -> int:

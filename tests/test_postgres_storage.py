@@ -18,7 +18,12 @@ import psycopg2
 import pytest
 
 from protego_cps.detection.silence import SilenceTracker
-from protego_cps.storage.postgres import PostgresStorage, migration_files
+from protego_cps.storage.postgres import (
+    NO_TRANSACTION,
+    PostgresStorage,
+    migration_files,
+    sql_statements,
+)
 
 T0 = datetime(2026, 1, 1, 12, 0, 0)
 
@@ -170,6 +175,135 @@ def test_migration_files_are_packaged_in_order():
     files = migration_files()
     assert [v for v, _, _ in files] == list(range(1, len(files) + 1))
     assert files[0][1] == "0001_baseline.sql"
+
+
+def test_migration_statements_are_split_outside_quotes_and_bodies():
+    text = """-- protego: no-transaction
+-- a comment; with a semicolon
+CREATE TABLE t (x text DEFAULT 'a;b');
+/* block; comment */
+CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;
+DO $body$ BEGIN PERFORM 'it''s; fine'; END $body$;
+-- only a comment at the end
+"""
+    statements = sql_statements(text)
+    assert len(statements) == 3
+    assert statements[0].endswith("CREATE TABLE t (x text DEFAULT 'a;b')")
+    assert statements[1].endswith("AS $$ SELECT 1; $$")
+    assert statements[2] == "DO $body$ BEGIN PERFORM 'it''s; fine'; END $body$"
+    assert sql_statements("-- nothing\n;\n  ;") == []
+
+
+def test_only_index_building_migrations_run_outside_a_transaction():
+    outside = [name for _, name, text in migration_files() if text.startswith(NO_TRANSACTION)]
+    assert outside == ["0008_detection_shards.sql"]
+    # Every statement of such a migration can run again after a partial failure.
+    text = dict((name, text) for _, name, text in migration_files())[outside[0]]
+    for statement in sql_statements(text):
+        code = " ".join(line for line in statement.splitlines() if not line.startswith("--"))
+        assert any(
+            marker in code for marker in ("IF NOT EXISTS", "OR REPLACE", "ON CONFLICT", "DO $$")
+        ), code
+
+
+def _shard_indexes(store):
+    def read(cur):
+        cur.execute(
+            "SELECT c.relname, i.indisvalid FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'cps_data' AND c.relname LIKE '%%shard_id' ORDER BY 1"
+        )
+        return cur.fetchall()
+
+    return store._run(read)
+
+
+def _forget_migration_8(store, drop_indexes=True):
+    def forget(cur):
+        cur.execute("DELETE FROM cps_data.schema_migrations WHERE version = 8")
+        if drop_indexes:
+            for name in ("idx_sensor_shard_id", "idx_network_shard_id", "idx_application_shard_id"):
+                cur.execute(f"DROP INDEX IF EXISTS cps_data.{name}")
+
+    store._run(forget)
+
+
+@pytest.mark.integration
+def test_shard_indexes_are_built_without_blocking_inserts(pg):
+    """Issue #110: storing records goes on while migration 0008 builds its indexes."""
+    database = _database()
+    _forget_migration_8(pg)
+    # A transaction that has inserted a record and stays open: an index build
+    # waits for it before finishing, which is how long a blocking build would
+    # keep every insert waiting too.
+    holder = _connect(database)
+    with holder.cursor() as cur:
+        cur.execute(
+            "INSERT INTO cps_data.sensor_data (source_id, measurements) VALUES ('held', '{}')"
+        )
+    migrator = PostgresStorage(database)
+    done = []
+    thread = threading.Thread(target=lambda: done.append(migrator.migrate()))
+    thread.start()
+    try:
+        # Wait until the build is waiting on the open transaction.
+        waiting = False
+        for _ in range(100):
+            rows = pg._run(
+                lambda cur: (
+                    cur.execute(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE query LIKE '%%CREATE INDEX CONCURRENTLY%%' "
+                        "AND wait_event IS NOT NULL AND pid <> pg_backend_pid()"
+                    ),
+                    cur.fetchone()[0],
+                )[1]
+            )
+            if rows:
+                waiting = True
+                break
+            threading.Event().wait(0.1)
+        assert waiting, "the index build did not start"
+        # Meanwhile, another insert completes at once.
+        other = _connect(database)
+        try:
+            with other, other.cursor() as cur:
+                cur.execute("SET LOCAL statement_timeout = '5s'")
+                cur.execute(
+                    "INSERT INTO cps_data.sensor_data (source_id, measurements) "
+                    "VALUES ('meanwhile', '{}')"
+                )
+        finally:
+            other.close()
+    finally:
+        holder.commit()
+        holder.close()
+        thread.join(timeout=60)
+        migrator.close()
+    assert done == [["0008_detection_shards.sql"]]
+    assert _shard_indexes(pg) == [
+        ("idx_application_shard_id", True),
+        ("idx_network_shard_id", True),
+        ("idx_sensor_shard_id", True),
+    ]
+
+
+@pytest.mark.integration
+def test_an_invalid_shard_index_is_built_again(pg):
+    pg.migrate()
+    # As a concurrent build that failed part way leaves it.
+    _forget_migration_8(pg, drop_indexes=False)
+    pg._run(
+        lambda cur: cur.execute(
+            "UPDATE pg_index SET indisvalid = false "
+            "WHERE indexrelid = 'cps_data.idx_network_shard_id'::regclass"
+        )
+    )
+    assert ("idx_network_shard_id", False) in _shard_indexes(pg)
+    assert pg.migrate() == ["0008_detection_shards.sql"]
+    assert all(valid for _, valid in _shard_indexes(pg))
+    assert pg.migrate() == []
 
 
 @pytest.mark.integration
