@@ -66,7 +66,7 @@ docker compose up -d
 docker compose logs -f protego-cps
 ```
 
-Then train once enough data has been ingested: `docker compose --profile train run --rm trainer`. The detection service picks up the models automatically. DEPLOYMENT.md ("Viewing findings and incidents") shows how to see what it finds: read-only queries for the latest findings and incidents, and a consumer for the alert topic.
+Then train once enough data has been ingested: `docker compose --profile train run --rm trainer`. The detection service picks up the models automatically. `docker compose --profile view run --rm view findings` shows what it finds (read-only; see "Viewing findings and incidents" in DEPLOYMENT.md, with the queries and an alert topic consumer).
 
 **See [DEPLOYMENT.md](DEPLOYMENT.md) for comprehensive production deployment instructions.**
 
@@ -116,6 +116,8 @@ Installing the package provides these commands:
 | `protego-cps migrate` | Apply pending database schema migrations |
 | `protego-cps roles` | Apply the least-privilege database roles and create or update each service's login role (`--login`); `--print` prints the SQL |
 | `protego-cps prune --days N` | Delete records and findings older than N days (default `RETENTION_DAYS`) |
+| `protego-cps findings` | Show the latest findings, read-only, as a table or in the alert format (`--json`); `--limit`, `--since`, `--min-severity`, `--source` and `--kind` filter them |
+| `protego-cps incidents` | Show the latest incidents, read-only; same filters but `--kind` |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
 | `protego-cps evaluate` | Measure detection quality on synthetic labelled data, or on a public dataset, and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features, `--adversarial` runs scenarios in which an attacker targets the detector or the pipeline (`--scenario` selects them), `--dataset hai\|batadal\|skab\|tep\|swat\|wadi` evaluates on a public CPS dataset |
 | `protego-cps keygen --out DIR` | Create an Ed25519 key pair for signing models; `--trust FILE` also adds the public key to a trusted keys file |

@@ -20,7 +20,7 @@ from protego_cps.storage.roles import GROUPS, Login
 
 pytestmark = pytest.mark.integration
 
-SERVICES = ("migrate", "ingest", "detect", "train", "prune")
+SERVICES = ("migrate", "ingest", "detect", "train", "prune", "view")
 CHECKPOINT = {"watermarks": {"sensor": 1}, "horizon": None, "state": {}}
 
 
@@ -192,6 +192,19 @@ def test_prune_deletes_old_records_findings_and_their_deliveries(stores):
     _denied(lambda: _save(prune, "prune-new"))
 
 
+def test_view_reads_findings_and_incidents_only(stores):
+    stores["ingest"].insert_records("sensor", [_record(40)])
+    _save(stores["detect"], "view-finding")
+    view = stores["view"]
+    assert [f["finding_id"] for f in view.recent_findings(5)][:1] == ["view-finding"]
+    assert view.recent_incidents(5, source_id="plc-1")
+    _denied(lambda: view.fetch_records("sensor"))
+    _denied(lambda: view.load_checkpoint())
+    _denied(lambda: view.pending_alerts("kafka", ["medium"]))
+    _denied(lambda: _save(view, "view-new"))
+    _denied(lambda: view.delete_before(datetime(2100, 1, 1)))
+
+
 def test_migrator_owns_new_objects(stores):
     migrate = stores["migrate"]
     assert migrate.migrate() == []
@@ -224,6 +237,7 @@ EXPECTED = {
     },
     "protego_train": {t: {"SELECT"} for t in RECORDS},
     "protego_prune": {t: {"SELECT", "DELETE"} for t in (*RECORDS, "anomalies", "incidents")},
+    "protego_view": {t: {"SELECT"} for t in ("anomalies", "incidents")},
 }
 
 

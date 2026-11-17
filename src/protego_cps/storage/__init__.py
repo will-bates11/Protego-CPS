@@ -8,7 +8,7 @@ backend selected by DB_MOCK.
 """
 
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -63,6 +63,23 @@ class Storage(Protocol):
     def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None: ...
 
     def list_incidents(self, source_id: str | None = None) -> list[dict[str, Any]]: ...
+
+    def recent_findings(
+        self,
+        limit: int,
+        since: datetime | None = None,
+        severities: Sequence[str] | None = None,
+        source_id: str | None = None,
+        kind: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def recent_incidents(
+        self,
+        limit: int,
+        since: datetime | None = None,
+        severities: Sequence[str] | None = None,
+        source_id: str | None = None,
+    ) -> list[dict[str, Any]]: ...
 
     def incident_alerts(self, incident_id: str) -> list[dict[str, Any]]: ...
 

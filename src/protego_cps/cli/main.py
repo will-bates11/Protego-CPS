@@ -20,6 +20,7 @@ import psycopg2
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from protego_cps import metrics, provenance, synthetic
+from protego_cps.cli import view
 from protego_cps.cli.arguments import parse_main as parse_args
 from protego_cps.cli.keygen import cmd_keygen
 from protego_cps.config.errors import ConfigError
@@ -842,6 +843,36 @@ def cmd_prune(args):
     return EXIT_OK
 
 
+# findings, incidents
+
+
+def cmd_findings(args):
+    found = get_storage().recent_findings(
+        args.limit,
+        since=view.since_time(args.since, _utcnow()),
+        severities=view.severities_from(args.min_severity),
+        source_id=args.source,
+        kind=args.kind,
+    )
+    output = view.findings_output(found, args.json)
+    if output:
+        print(output)
+    return EXIT_OK
+
+
+def cmd_incidents(args):
+    found = get_storage().recent_incidents(
+        args.limit,
+        since=view.since_time(args.since, _utcnow()),
+        severities=view.severities_from(args.min_severity),
+        source_id=args.source,
+    )
+    output = view.incidents_output(found, args.json)
+    if output:
+        print(output)
+    return EXIT_OK
+
+
 # demo
 
 
@@ -1013,6 +1044,8 @@ COMMANDS = {
     "migrate": cmd_migrate,
     "roles": cmd_roles,
     "prune": cmd_prune,
+    "findings": cmd_findings,
+    "incidents": cmd_incidents,
     "demo": cmd_demo,
     "evaluate": cmd_evaluate,
     "keygen": cmd_keygen,

@@ -10,7 +10,7 @@ import itertools
 import json
 import threading
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -276,6 +276,56 @@ class MockStorage:
         return sorted(
             chosen, key=lambda i: (pd.Timestamp(i["first_window_start"]), i["incident_id"])
         )
+
+    def recent_findings(
+        self,
+        limit: int,
+        since: datetime | None = None,
+        severities: Sequence[str] | None = None,
+        source_id: str | None = None,
+        kind: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """See PostgresStorage.recent_findings."""
+
+        def wanted(details):
+            if since is not None:
+                end = details.get("window_end")
+                if end is None or pd.Timestamp(end) < pd.Timestamp(since):
+                    return False
+            if severities is not None and details.get("severity") not in severities:
+                return False
+            if source_id is not None and details.get("source_id") != source_id:
+                return False
+            return kind is None or (details.get("kind") or "anomaly") == kind
+
+        with self._lock:
+            chosen = [
+                json.loads(json.dumps(entry["anomaly_details"]))
+                for entry in sorted(self.anomalies, key=lambda e: e["id"], reverse=True)
+                if isinstance(entry["anomaly_details"], dict) and wanted(entry["anomaly_details"])
+            ]
+        return chosen[: int(limit)]
+
+    def recent_incidents(
+        self,
+        limit: int,
+        since: datetime | None = None,
+        severities: Sequence[str] | None = None,
+        source_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """See PostgresStorage.recent_incidents."""
+        with self._lock:
+            chosen = [
+                dict(i)
+                for i in self.incidents.values()
+                if (since is None or pd.Timestamp(i["last_window_end"]) >= pd.Timestamp(since))
+                and (severities is None or i["severity"] in severities)
+                and (source_id is None or i["source_id"] == source_id)
+            ]
+        # Newest last window first, then by id, as PostgreSQL orders them.
+        chosen.sort(key=lambda i: i["incident_id"])
+        chosen.sort(key=lambda i: pd.Timestamp(i["last_window_end"]), reverse=True)
+        return chosen[: int(limit)]
 
     def incident_alerts(self, incident_id: str) -> list[dict[str, Any]]:
         """See PostgresStorage.incident_alerts."""

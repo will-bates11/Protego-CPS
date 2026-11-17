@@ -117,7 +117,7 @@ run_check() {
   if [[ $how == exec ]]; then
     cmd=("${COMPOSE[@]}" exec -T "$service" python -c "$CHECK" "$@")
   else
-    cmd=("${COMPOSE[@]}" --profile train --profile retention run --rm --no-deps -T
+    cmd=("${COMPOSE[@]}" --profile train --profile retention --profile view run --rm --no-deps -T
          --entrypoint python "$service" -c "$CHECK" "$@")
   fi
   if ! "${cmd[@]}"; then
@@ -160,6 +160,18 @@ run_check run pruner \
   "allow:DELETE FROM cps_data.sensor_data WHERE false" \
   "deny:INSERT INTO cps_data.sensor_data (timestamp) VALUES (now())" \
   "deny:CREATE TABLE cps_data.check_prune (x int)"
+
+echo "== view"
+run_check run view \
+  "exact:$(grants SELECT anomalies incidents)" \
+  "allow:SELECT * FROM cps_data.anomalies LIMIT 1" \
+  "allow:SELECT * FROM cps_data.incidents LIMIT 1" \
+  "deny:SELECT * FROM cps_data.sensor_data LIMIT 1" \
+  "deny:SELECT * FROM cps_data.alert_deliveries LIMIT 1" \
+  "deny:SELECT * FROM cps_data.detection_checkpoint LIMIT 1" \
+  "deny:UPDATE cps_data.anomalies SET anomaly_layer = 'x'" \
+  "deny:DELETE FROM cps_data.incidents" \
+  "deny:CREATE TABLE cps_data.check_view (x int)"
 
 echo "== ownership and data"
 "${COMPOSE[@]}" exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c "

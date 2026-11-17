@@ -169,6 +169,7 @@ services:
         --login protego_detector=detect:/app/keys/db/detect/password
         --login protego_trainer=train:/app/keys/db/train/password
         --login protego_pruner=prune:/app/keys/db/prune/password
+        --login protego_viewer=view:/app/keys/db/view/password
     depends_on:
       postgres:
         condition: service_healthy
@@ -186,6 +187,7 @@ services:
       - db_password_detect:/app/keys/db/detect
       - db_password_train:/app/keys/db/train
       - db_password_prune:/app/keys/db/prune
+      - db_password_view:/app/keys/db/view
     healthcheck:
       disable: true
     restart: "no"
@@ -289,6 +291,29 @@ services:
           memory: 2g
     profiles: ["train"]
 
+  # Shows findings and incidents, as protego_viewer, which can read findings
+  # and incidents and nothing else (`protego-cps findings`, `protego-cps
+  # incidents`; see "Viewing findings and incidents" in DEPLOYMENT.md):
+  #   docker compose --profile view run --rm view findings --min-severity medium
+  #   docker compose --profile view run --rm view incidents
+  view:
+    build: .
+    entrypoint: ["protego-cps"]
+    command: ["findings"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *app-environment
+      DB_USER: protego_viewer
+      DB_PASSWORD_FILE: /app/keys/db/view/password
+    volumes:
+      - db_password_view:/app/keys/db/view:ro
+    healthcheck:
+      disable: true
+    restart: "no"
+    profiles: ["view"]
+
   # Deletes records and findings older than RETENTION_DAYS once an hour, as
   # protego_pruner, the only role that can delete. Set RETENTION_DAYS in .env:
   #   docker compose --profile retention up -d
@@ -363,5 +388,6 @@ volumes:
   db_password_detect:
   db_password_train:
   db_password_prune:
+  db_password_view:
   # STIX bundle files for air-gapped transfer; mounted by the detection service only.
   stix_bundles:

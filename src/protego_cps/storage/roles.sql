@@ -11,6 +11,8 @@
 --                    checkpoint and alert deliveries   (`protego-cps detect --no-ingest`)
 --   protego_train    reads records                      (`protego-cps train`)
 --   protego_prune    deletes old records and findings   (`protego-cps prune`)
+--   protego_view     reads findings and incidents only  (`protego-cps findings`,
+--                    `protego-cps incidents`)
 --
 -- Apply it after `protego-cps migrate`, and again after every upgrade that adds
 -- migrations, as a superuser or as a role with CREATEROLE that owns the cps_data
@@ -31,7 +33,8 @@ DECLARE
     name text;
 BEGIN
     FOREACH name IN ARRAY ARRAY[
-        'protego_migrate', 'protego_ingest', 'protego_detect', 'protego_train', 'protego_prune'
+        'protego_migrate', 'protego_ingest', 'protego_detect', 'protego_train', 'protego_prune',
+        'protego_view'
     ] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = name) THEN
             EXECUTE format('CREATE ROLE %I NOLOGIN', name);
@@ -64,20 +67,21 @@ $$;
 -- Nobody else gets anything by default.
 REVOKE ALL ON SCHEMA cps_data FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA cps_data
-    FROM PUBLIC, protego_ingest, protego_detect, protego_train, protego_prune;
+    FROM PUBLIC, protego_ingest, protego_detect, protego_train, protego_prune, protego_view;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA cps_data
-    FROM PUBLIC, protego_ingest, protego_detect, protego_train, protego_prune;
+    FROM PUBLIC, protego_ingest, protego_detect, protego_train, protego_prune, protego_view;
 
 DO $$
 BEGIN
     EXECUTE format(
         'GRANT CONNECT ON DATABASE %I TO protego_ingest, protego_detect, protego_train, '
-        'protego_prune',
+        'protego_prune, protego_view',
         current_database()
     );
 END
 $$;
-GRANT USAGE ON SCHEMA cps_data TO protego_ingest, protego_detect, protego_train, protego_prune;
+GRANT USAGE ON SCHEMA cps_data
+    TO protego_ingest, protego_detect, protego_train, protego_prune, protego_view;
 
 -- Ingestion: add records. RETURNING id needs SELECT on that column only.
 GRANT INSERT, SELECT (id) ON cps_data.sensor_data, cps_data.network_data,
@@ -118,3 +122,7 @@ GRANT SELECT ON cps_data.sensor_data, cps_data.network_data, cps_data.applicatio
 -- findings through the foreign key), and incidents left without findings.
 GRANT SELECT, DELETE ON cps_data.sensor_data, cps_data.network_data,
     cps_data.application_data, cps_data.anomalies, cps_data.incidents TO protego_prune;
+
+-- Viewing: read findings and incidents, nothing else (not the records, the
+-- checkpoint or alert deliveries).
+GRANT SELECT ON cps_data.anomalies, cps_data.incidents TO protego_view;
