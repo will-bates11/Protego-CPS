@@ -135,7 +135,7 @@ def _service(storage, directory, clock, correlation, **shared):
     )
 
 
-def _instance(storage, directory, clock, correlation, name):
+def _instance(storage, directory, clock, correlation, name, lease=LEASE):
     def make(models, shard, fencing, activity):
         return _service(
             storage,
@@ -153,7 +153,7 @@ def _instance(storage, directory, clock, correlation, name):
         make,
         ModelSet(str(directory), TRUSTED),
         hop_seconds=hop_seconds(correlation),
-        lease_seconds=LEASE,
+        lease_seconds=lease,
         owner=name,
     )
 
@@ -498,6 +498,56 @@ def test_three_instances_on_postgres_find_what_one_service_finds(trained_dir, po
         clock.now += STEP
         step += 1
     assert sum(len(i.held()) for i in instances) == SHARDS
+    assert _postgres_summary(postgres[0]) == single
+
+
+@pytest.mark.integration
+def test_a_dead_instance_is_taken_over_on_postgres(trained_dir, postgres):
+    """As in memory, but with the database's clock: the lease runs out in real time."""
+    import time
+
+    lease = 6.0
+    single = _summary(_single_run(trained_dir, TUMBLING))
+    clock = Clock(T0)
+    instances = [
+        _instance(store, trained_dir, clock, TUMBLING, f"pg{n}", lease)
+        for n, store in enumerate(postgres)
+    ]
+    for instance in instances:
+        instance.renew()
+    for instance in instances:
+        instance.renew()
+        instance.run_cycle()
+    stored = 0
+    dead_at = T0 + timedelta(minutes=8)
+    died = taken_over = None
+    lost: dict[int, int] = {}
+    while clock.now <= T0 + timedelta(minutes=MINUTES + 3):
+        stored = _store_until(postgres[0], clock.now, stored)
+        if clock.now == dead_at:
+            # Killed: neither renews nor releases. Its leases run out by the
+            # database's clock while the others keep going.
+            lost = instances[0].held()
+            assert lost, "the instance that dies held shards"
+            died = time.monotonic()
+        for n, instance in enumerate(instances):
+            if n == 0 and clock.now >= dead_at:
+                continue
+            instance.renew()
+            instance.run_cycle()
+        survivors = {**instances[1].held(), **instances[2].held()}
+        if died is not None and taken_over is None:
+            if len(survivors) == SHARDS:
+                taken_over = time.monotonic() - died
+            elif time.monotonic() - died < lease:
+                # The lease has not run out yet: let time pass, not the plant.
+                time.sleep(0.5)
+                continue
+        clock.now += STEP
+    assert taken_over is not None and taken_over <= lease + 3.0
+    # Each of its shards was claimed again, with a higher fencing value.
+    for shard, fencing in lost.items():
+        assert survivors[shard] > fencing
     assert _postgres_summary(postgres[0]) == single
 
 
