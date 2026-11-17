@@ -68,6 +68,7 @@ schema name.
 
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -159,6 +160,15 @@ def _utcnow():
 _sleep = asyncio.sleep
 
 
+async def _wait(wake: asyncio.Event) -> None:
+    """Until the next detection cycle stored findings, or POLL_SECONDS."""
+    try:
+        await asyncio.wait_for(wake.wait(), timeout=POLL_SECONDS)
+    except TimeoutError:
+        pass
+    wake.clear()
+
+
 class OutboxExporter:
     """
     Deliver alerts from the alert outbox (cps_data.anomalies) to one
@@ -174,6 +184,11 @@ class OutboxExporter:
 
     Subclasses set `exporter` and `destination` (for logs), implement
     _send(finding, alert) and may override _deliver_batch.
+
+    With several detection instances, only the one holding the lead shard
+    delivers (see protego_cps.detection.leases): `active` says whether this
+    one does now. Two instances may both deliver briefly while the lead shard
+    changes hands; deliveries stay at least once, never lost.
     """
 
     exporter = ""
@@ -185,6 +200,7 @@ class OutboxExporter:
         self.severities = severities_at_least(min_severity)
         self.max_age = timedelta(hours=max_age_hours) if max_age_hours else None
         self.clock = clock
+        self.active: Callable[[], bool] = lambda: True
 
     @property
     def destination(self) -> str:
@@ -297,6 +313,9 @@ class OutboxExporter:
         """
         backoff = 1.0
         while True:
+            if not self.active():
+                await _wait(wake)
+                continue
             # Measured before delivering too: a send to an unreachable destination
             # can block for its timeout.
             await self._measure(storage)
@@ -318,11 +337,7 @@ class OutboxExporter:
                 backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
                 continue
             backoff = 1.0
-            try:
-                await asyncio.wait_for(wake.wait(), timeout=POLL_SECONDS)
-            except TimeoutError:
-                pass
-            wake.clear()
+            await _wait(wake)
 
 
 class AlertPublisher(OutboxExporter):

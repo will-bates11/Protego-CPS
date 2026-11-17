@@ -20,6 +20,11 @@ from protego_cps.findings import StoredFinding
 # same coordinates is not stored again.
 KAFKA_COLUMNS = ("kafka_topic", "kafka_partition", "kafka_offset", "kafka_timestamp")
 
+
+class LeaseLost(Exception):
+    """A shard's lease is held by another detection instance now (see detection.leases)."""
+
+
 # merge(stored finding, new finding) -> merged finding, or None if unchanged.
 MergeFunction = Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None]
 
@@ -37,6 +42,7 @@ class Storage(Protocol):
         after_id: int | None = None,
         limit: int | None = None,
         max_id: int | None = None,
+        shard: int | None = None,
     ) -> pd.DataFrame: ...
 
     def fetch_latest_per_source(
@@ -47,6 +53,7 @@ class Storage(Protocol):
         max_id: int,
         before: datetime | None = None,
         max_sources: int | None = None,
+        shard: int | None = None,
     ) -> pd.DataFrame: ...
 
     def insert_anomalies(self, anomalies: Iterable[Mapping[str, Any]]) -> None: ...
@@ -58,6 +65,7 @@ class Storage(Protocol):
         scope: str = "default",
         merge: MergeFunction | None = None,
         incident_gap_seconds: float | None = None,
+        fence: tuple[int, int | None] | None = None,
     ) -> list[StoredFinding]: ...
 
     def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None: ...
@@ -84,6 +92,28 @@ class Storage(Protocol):
     def incident_alerts(self, incident_id: str) -> list[dict[str, Any]]: ...
 
     def detection_progress(self) -> dict[str, Any]: ...
+
+    def max_record_ids(self) -> dict[str, int]: ...
+
+    def active_buckets(
+        self, layer: str, after: datetime, until: datetime, hop_seconds: float
+    ) -> set[datetime]: ...
+
+    # Leases of sharded detection (see protego_cps.detection.leases).
+
+    def join_detection(self, owner: str, lease_seconds: float) -> int: ...
+
+    def renew_leases(
+        self, owner: str, held: Mapping[int, int], lease_seconds: float
+    ) -> set[int]: ...
+
+    def claim_leases(self, owner: str, count: int, lease_seconds: float) -> dict[int, int]: ...
+
+    def release_leases(self, owner: str, held: Mapping[int, int]) -> None: ...
+
+    def leave_detection(self, owner: str) -> None: ...
+
+    def unowned_shards(self, longer_than_seconds: float) -> int: ...
 
     def pending_alerts(
         self, exporter: str, severities: Iterable[str], limit: int = 100

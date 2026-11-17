@@ -8,7 +8,10 @@ HTTP status endpoints for the detection and ingestion services.
   (detection only) and every consumer it runs is up; the JSON body lists
   each check. A detection service that has stopped receiving any record of a
   layer (see protego_cps.detection.feed) stays ready, since it still works,
-  but reports status "degraded" and the layers under "feed_lost".
+  but reports status "degraded" and the layers under "feed_lost". With
+  leases (sharded detection), it is ready only while its leases were renewed
+  within the lease period, and the body gives the shards it detects and how
+  many no instance has held for two lease periods ("shards").
 - /metrics: Prometheus text format.
 
 The listener has no authentication and serves no record content. It binds
@@ -33,10 +36,20 @@ class ServiceStatus:
     :param ingest: Whether this process runs Kafka consumers.
     :param detect: Whether this process runs the detection loop.
     :param layers: The layers whose consumers this process runs.
+    :param lease_seconds: DETECT_LEASE_SECONDS, when detection holds leases.
     """
 
-    def __init__(self, interval_seconds, ingest, clock=time.time, detect=True, layers=LAYERS):
+    def __init__(
+        self,
+        interval_seconds,
+        ingest,
+        clock=time.time,
+        detect=True,
+        layers=LAYERS,
+        lease_seconds=None,
+    ):
         self.interval = interval_seconds
+        self.lease_seconds = lease_seconds
         self.ingest = ingest
         self.detect = detect
         self.layers = tuple(layers)
@@ -59,6 +72,9 @@ class ServiceStatus:
             checks["detection_loop"] = self.live()
             for layer in LAYERS:
                 checks[f"model_{layer}"] = 1 in metrics.MODEL_LOADED.matching(layer=layer)
+            if self.lease_seconds:
+                renewed = metrics.LAST_LEASE_RENEWAL.value()
+                checks["leases"] = self.clock() - renewed <= self.lease_seconds
         if self.ingest:
             for layer in self.layers:
                 checks[f"consumer_{layer}"] = metrics.CONSUMER_UP.value(layer=layer) == 1
@@ -69,6 +85,15 @@ class ServiceStatus:
         if not self.detect:
             return []
         return [layer for layer in LAYERS if 1 in metrics.FEED_LOST.matching(layer=layer)]
+
+    def shards(self):
+        """Shards detected here and shards nobody detects (sharded detection only)."""
+        if not (self.detect and self.lease_seconds):
+            return None
+        return {
+            "owned": metrics.SHARDS_OWNED.value(),
+            "unowned": metrics.UNOWNED_SHARDS.value(),
+        }
 
     def ready(self):
         return all(self.checks().values())
@@ -99,7 +124,11 @@ def _handler(status):
                 ready = all(checks.values())
                 lost = status.feed_lost()
                 state = ("degraded" if lost else "ready") if ready else "not_ready"
-                body = json.dumps({"status": state, "checks": checks, "feed_lost": lost})
+                report = {"status": state, "checks": checks, "feed_lost": lost}
+                shards = status.shards()
+                if shards is not None:
+                    report["shards"] = shards
+                body = json.dumps(report)
                 self._send(200 if ready else 503, body, "application/json")
             elif path == "/metrics":
                 self._send(200, metrics.render(), "text/plain; version=0.0.4; charset=utf-8")

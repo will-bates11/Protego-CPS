@@ -11,15 +11,17 @@ import json
 import threading
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from protego_cps import incidents
+from protego_cps.detection.shards import SHARDS, shard_of
 from protego_cps.findings import StoredFinding, is_feed_event
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, check_layer
-from protego_cps.storage import KAFKA_COLUMNS, MergeFunction
+from protego_cps.storage import KAFKA_COLUMNS, LeaseLost, MergeFunction
 
 
 def _utcnow():
@@ -50,6 +52,15 @@ class MockStorage:
         self.deliveries: dict[tuple[str, str], dict[str, Any]] = {}
         # Kafka coordinates of the stored records, per layer.
         self._kafka_positions: dict[str, set[tuple[Any, ...]]] = {layer: set() for layer in FIELDS}
+        # Leases of sharded detection, timed by lease_clock (the database's
+        # clock in PostgreSQL): shard -> {"owner", "expires_at", "fencing"}.
+        self.lease_clock = _utcnow
+        self.leases: dict[int, dict[str, Any]] = {
+            shard: {"owner": None, "expires_at": datetime.min, "fencing": 0}
+            for shard in range(SHARDS)
+        }
+        # Running detection instances: owner -> until when.
+        self.instances: dict[str, datetime] = {}
 
     def insert_records(self, layer: str, records: Iterable[Mapping[str, Any]]) -> int:
         """
@@ -94,6 +105,7 @@ class MockStorage:
         after_id: int | None = None,
         limit: int | None = None,
         max_id: int | None = None,
+        shard: int | None = None,
     ) -> pd.DataFrame:
         """
         Return a layer's records ordered by id.
@@ -102,16 +114,25 @@ class MockStorage:
         :param after_id: Include records with id > after_id.
         :param max_id: Include records with id <= max_id.
         :param limit: Maximum number of rows.
+        :param shard: Only records of sources in this shard.
         """
         check_layer(layer)
         with self._lock:
+            stored: Iterable[dict[str, Any]] = self._rows[layer]
+            if after_id is not None:
+                # Ids grow with each row: only the rows after after_id, from the end.
+                newer = itertools.takewhile(
+                    lambda r: r["id"] > after_id, reversed(self._rows[layer])
+                )
+                stored = list(newer)[::-1]
             rows = [
                 r
-                for r in self._rows[layer]
+                for r in stored
                 if (since is None or r["timestamp"] >= since)
                 and (until is None or r["timestamp"] < until)
                 and (after_id is None or r["id"] > after_id)
                 and (max_id is None or r["id"] <= max_id)
+                and (shard is None or shard_of(r["source_id"]) == shard)
             ]
         if limit is not None:
             rows = rows[:limit]
@@ -137,6 +158,7 @@ class MockStorage:
         max_id: int,
         before: datetime | None = None,
         max_sources: int | None = None,
+        shard: int | None = None,
     ) -> pd.DataFrame:
         """See PostgresStorage.fetch_latest_per_source."""
         check_layer(layer)
@@ -144,7 +166,9 @@ class MockStorage:
             rows = [
                 r
                 for r in self._rows[layer]
-                if after_id < r["id"] <= max_id and (before is None or r["timestamp"] < before)
+                if after_id < r["id"] <= max_id
+                and (before is None or r["timestamp"] < before)
+                and (shard is None or shard_of(r["source_id"]) == shard)
             ]
         latest: dict[str, list[dict[str, Any]]] = {}
         for row in sorted(rows, key=lambda r: (r["timestamp"], r["id"])):
@@ -213,6 +237,7 @@ class MockStorage:
         scope: str = "default",
         merge: MergeFunction | None = None,
         incident_gap_seconds: float | None = None,
+        fence: tuple[int, int | None] | None = None,
     ) -> list[StoredFinding]:
         """Store findings and the detection checkpoint together (see PostgresStorage)."""
         # Round-trip through JSON, as the database does, so callers cannot keep
@@ -224,6 +249,10 @@ class MockStorage:
         )
         outcomes = []
         with self._lock:
+            if fence is not None:
+                shard, fencing = fence
+                if fencing is None or self.leases[shard]["fencing"] != fencing:
+                    raise LeaseLost(f"shard {shard} is detected by another instance now")
             for layer, details in items:
                 outcomes.append(self._store_finding(layer, details, merge, gap))
             self.checkpoints[scope] = saved
@@ -409,6 +438,79 @@ class MockStorage:
                     for layer, rows in self._rows.items()
                 },
             }
+
+    def max_record_ids(self) -> dict[str, int]:
+        """See PostgresStorage.max_record_ids."""
+        with self._lock:
+            return {
+                layer: max((r["id"] for r in rows), default=0) for layer, rows in self._rows.items()
+            }
+
+    def active_buckets(
+        self, layer: str, after: datetime, until: datetime, hop_seconds: float
+    ) -> set[datetime]:
+        """See PostgresStorage.active_buckets."""
+        check_layer(layer)
+        hop = pd.Timedelta(seconds=hop_seconds).value
+        with self._lock:
+            stamps = np.array([r["timestamp"] for r in self._rows[layer]], dtype="datetime64[ns]")
+        buckets = np.unique(stamps.astype(np.int64) // hop * hop)
+        low, high = pd.Timestamp(after).value, pd.Timestamp(until).value
+        chosen = buckets[(buckets > low) & (buckets <= high)]
+        return {pd.Timestamp(int(b)).to_pydatetime() for b in chosen}
+
+    # Leases, as in PostgresStorage, on lease_clock.
+
+    def join_detection(self, owner: str, lease_seconds: float) -> int:
+        now = self.lease_clock()
+        with self._lock:
+            self.instances[owner] = now + timedelta(seconds=lease_seconds)
+            return sum(1 for until in self.instances.values() if until > now)
+
+    def renew_leases(self, owner: str, held: Mapping[int, int], lease_seconds: float) -> set[int]:
+        now = self.lease_clock()
+        kept = set()
+        with self._lock:
+            for shard, fencing in held.items():
+                lease = self.leases[shard]
+                if lease["owner"] == owner and lease["fencing"] == fencing:
+                    lease["expires_at"] = now + timedelta(seconds=lease_seconds)
+                    kept.add(shard)
+        return kept
+
+    def claim_leases(self, owner: str, count: int, lease_seconds: float) -> dict[int, int]:
+        now = self.lease_clock()
+        claimed: dict[int, int] = {}
+        with self._lock:
+            for shard in sorted(self.leases):
+                if len(claimed) >= count:
+                    break
+                lease = self.leases[shard]
+                if lease["expires_at"] <= now:
+                    lease.update(
+                        owner=owner,
+                        expires_at=now + timedelta(seconds=lease_seconds),
+                        fencing=lease["fencing"] + 1,
+                    )
+                    claimed[shard] = lease["fencing"]
+        return claimed
+
+    def release_leases(self, owner: str, held: Mapping[int, int]) -> None:
+        now = self.lease_clock()
+        with self._lock:
+            for shard, fencing in held.items():
+                lease = self.leases[shard]
+                if lease["owner"] == owner and lease["fencing"] == fencing:
+                    lease.update(owner=None, expires_at=now)
+
+    def leave_detection(self, owner: str) -> None:
+        with self._lock:
+            self.instances.pop(owner, None)
+
+    def unowned_shards(self, longer_than_seconds: float) -> int:
+        cutoff = self.lease_clock() - timedelta(seconds=longer_than_seconds)
+        with self._lock:
+            return sum(1 for lease in self.leases.values() if lease["expires_at"] < cutoff)
 
     def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None:
         with self._lock:

@@ -136,9 +136,12 @@ run_check exec ingest \
 
 echo "== protego-cps (detection)"
 run_check exec protego-cps \
-  "exact:$(grants SELECT $RECORDS)$(grants SELECT,INSERT,UPDATE $OUTPUTS)" \
+  "exact:$(grants SELECT $RECORDS)$(grants SELECT,INSERT,UPDATE $OUTPUTS)$(grants SELECT,UPDATE detection_leases)$(grants SELECT,INSERT,UPDATE,DELETE detection_instances)" \
   "allow:SELECT * FROM cps_data.sensor_data LIMIT 1" \
   "allow:SELECT * FROM cps_data.anomalies LIMIT 1" \
+  "allow:SELECT shard FROM cps_data.detection_leases WHERE shard = 0 FOR SHARE" \
+  "deny:INSERT INTO cps_data.detection_leases (shard) VALUES (16)" \
+  "deny:DELETE FROM cps_data.detection_leases" \
   "deny:INSERT INTO cps_data.sensor_data (timestamp) VALUES (now())" \
   "deny:DELETE FROM cps_data.anomalies" \
   "deny:DROP TABLE cps_data.sensor_data" \

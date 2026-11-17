@@ -57,12 +57,15 @@ from protego_cps.detection.anomaly_detection import (
     remove_model,
     save_bundle,
 )
+from protego_cps.detection.correlation import hop_seconds
 from protego_cps.detection.evaluation import (
     evaluate,
     evaluate_device_classes,
     evaluate_history,
     evaluate_windowing,
 )
+from protego_cps.detection.leases import ShardedDetection
+from protego_cps.detection.model_set import ModelSet
 from protego_cps.detection.service import DetectionService
 from protego_cps.detection.stix_export import StixDirectory, StixExporter, TaxiiCollection
 from protego_cps.detection.syslog_export import SyslogExporter
@@ -585,7 +588,8 @@ def cmd_train(args):
 # detect
 
 
-def _service(storage, trusted_keys, model_dir=None):
+def _service(storage, trusted_keys, model_dir=None, **shared):
+    """:param shared: For one shard of sharded detection: models, shard, fencing, activity."""
     return DetectionService(
         storage,
         model_dir or MODEL_DIR,
@@ -601,6 +605,37 @@ def _service(storage, trusted_keys, model_dir=None):
         training_range_warn_minutes=SERVICE["training_range_warn_minutes"],
         silence_windows=SERVICE["silence_windows"],
         feed_loss_windows=SERVICE["feed_loss_windows"],
+        **shared,
+    )
+
+
+def _sharded(storage, trusted_keys, model_dir=None):
+    """Detection of the shards this instance holds leases on (see detection.leases)."""
+    models = ModelSet(
+        model_dir or MODEL_DIR,
+        trusted_keys,
+        DeviceClassifier(DEVICE_CLASSES),
+        FEATURES,
+        CLASS_FEATURES,
+    )
+
+    def make_service(models, shard, fencing, activity):
+        return _service(
+            storage,
+            trusted_keys,
+            model_dir,
+            models=models,
+            shard=shard,
+            fencing=fencing,
+            activity=activity,
+        )
+
+    return ShardedDetection(
+        storage,
+        make_service,
+        models,
+        hop_seconds(CORRELATION),
+        lease_seconds=SERVICE["detect_lease_seconds"],
     )
 
 
@@ -609,13 +644,26 @@ async def detect_forever(
 ):
     """
     Run ingestion (optional) and periodic detection until cancelled or a task fails.
-    :param service: The DetectionService; one with trusted_keys is created when None.
+    :param service: The detection to run cycles of; when None, sharded detection
+        with trusted_keys (see protego_cps.detection.leases), which takes its
+        shards' leases first and releases them when stopped. With sharded
+        detection, pruning and the exporters run only on the instance holding
+        the lead shard.
     :param publisher: Optional started AlertPublisher; it delivers stored findings
         in its own task, woken after each detection cycle.
     :param exporters: Further started exporters (see protego_cps.detection.alerts),
         each in its own task, likewise.
     """
-    service = service or _service(storage, trusted_keys)
+    sharded = None
+    if service is None:
+        service = sharded = _sharded(storage, trusted_keys)
+        await asyncio.to_thread(sharded.start)
+    # Work that is not per source runs once among instances.
+    leads = getattr(service, "leads", lambda: True)
+    for exporter in exporters:
+        exporter.active = leads
+    if publisher is not None:
+        publisher.active = leads
     interval = SERVICE["detect_interval_seconds"]
     retention_days = SERVICE["retention_days"]
     last_prune = None
@@ -632,19 +680,24 @@ async def detect_forever(
             if findings:
                 for event in due:
                     event.set()
-            if retention_days and (last_prune is None or time.monotonic() - last_prune >= 3600):
+            due_prune = last_prune is None or time.monotonic() - last_prune >= 3600
+            if retention_days and due_prune and leads():
                 await asyncio.to_thread(prune, storage, retention_days)
                 last_prune = time.monotonic()
             if not more:
                 await asyncio.sleep(interval)
 
-    async with asyncio.TaskGroup() as group:
-        if ingest:
-            for layer in LAYERS:
-                group.create_task(consume_layer(layer, storage=storage))
-        group.create_task(detection_loop())
-        for exporter, event in zip(delivering, due, strict=True):
-            group.create_task(exporter.run(storage, event))
+    try:
+        async with asyncio.TaskGroup() as group:
+            if ingest:
+                for layer in LAYERS:
+                    group.create_task(consume_layer(layer, storage=storage))
+            group.create_task(detection_loop())
+            for exporter, event in zip(delivering, due, strict=True):
+                group.create_task(exporter.run(storage, event))
+    finally:
+        if sharded is not None:
+            await asyncio.to_thread(sharded.stop)
 
 
 async def _serve(name, status, run):
@@ -721,7 +774,11 @@ async def _run_detect(ingest, trusted_keys):
         ingest,
         ", ".join(sorted(trusted_keys.keys)),
     )
-    status = ServiceStatus(SERVICE["detect_interval_seconds"], ingest)
+    status = ServiceStatus(
+        SERVICE["detect_interval_seconds"],
+        ingest,
+        lease_seconds=SERVICE["detect_lease_seconds"],
+    )
 
     async def run(storage):
         started = []

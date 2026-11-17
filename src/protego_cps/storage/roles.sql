@@ -100,11 +100,14 @@ END
 $$;
 
 -- Detection: read records; write findings, incidents, the checkpoint and alert
--- deliveries.
+-- deliveries; hold leases on shards (rows of every shard exist already) and
+-- record that it runs.
 GRANT SELECT ON cps_data.sensor_data, cps_data.network_data, cps_data.application_data
     TO protego_detect;
 GRANT SELECT, INSERT, UPDATE ON cps_data.anomalies, cps_data.detection_checkpoint,
     cps_data.alert_deliveries, cps_data.incidents TO protego_detect;
+GRANT SELECT, UPDATE ON cps_data.detection_leases TO protego_detect;
+GRANT SELECT, INSERT, UPDATE, DELETE ON cps_data.detection_instances TO protego_detect;
 DO $$
 BEGIN
     EXECUTE format(

@@ -103,24 +103,37 @@ class SilenceTracker:
     def threshold(self, state: _Source) -> int:
         return max(self.min_buckets, 2 * state.longest)
 
+    @property
+    def done(self) -> pd.Timestamp | None:
+        """The last bucket followed."""
+        return self._done
+
     def update(
         self,
         present: Mapping[str, Mapping[pd.Timestamp, Iterable[str]]],
         until: pd.Timestamp | None = None,
+        delivered: Mapping[str, Iterable[pd.Timestamp]] | None = None,
     ) -> tuple[list[Silence], list[Silence]]:
         """
         Follow the buckets that closed: those after the last one followed, up to until.
         :param present: Per layer, per bucket start, the sources with records in it.
         :param until: The last closed bucket; None follows every bucket given.
+        :param delivered: Per layer, buckets known to hold records of sources
+            not in `present`: with detection divided into shards, those of
+            other shards. They are evidence that the pipeline delivered.
         :return: (silences that started, silences that ended).
         """
+        delivered_sets = {
+            layer: {pd.Timestamp(b) for b in buckets}
+            for layer, buckets in (delivered or {}).items()
+        }
+        candidates = [pd.Timestamp(b) for by_bucket in present.values() for b in by_bucket]
+        candidates += [b for buckets in delivered_sets.values() for b in buckets]
         buckets = sorted(
             {
-                pd.Timestamp(b)
-                for by_bucket in present.values()
-                for b in by_bucket
-                if (self._done is None or pd.Timestamp(b) > self._done)
-                and (until is None or pd.Timestamp(b) <= until)
+                b
+                for b in candidates
+                if (self._done is None or b > self._done) and (until is None or b <= until)
             }
         )
         started: list[Silence] = []
@@ -132,11 +145,12 @@ class SilenceTracker:
             }
             anywhere = set().union(*seen.values()) if seen else set()
             for layer, sources in seen.items():
-                self._follow(layer, bucket, sources, anywhere, started, ended)
+                elsewhere = bucket in delivered_sets.get(layer, ())
+                self._follow(layer, bucket, sources, anywhere, elsewhere, started, ended)
             self._done = bucket
         return started, ended
 
-    def _follow(self, layer, bucket, sources, anywhere, started, ended):
+    def _follow(self, layer, bucket, sources, anywhere, elsewhere, started, ended):
         known = self._sources.setdefault(layer, {})
         for source in sources:
             state = known.get(source)
@@ -164,7 +178,7 @@ class SilenceTracker:
             if source in sources or state.last >= bucket:
                 continue
             # Evidence that records were delivered for this bucket.
-            if not (sources or source in anywhere):
+            if not (sources or elsewhere or source in anywhere):
                 continue
             if state.run == 0:
                 state.run_start = bucket

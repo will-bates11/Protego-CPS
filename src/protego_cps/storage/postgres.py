@@ -18,7 +18,7 @@ from psycopg2.extras import execute_values
 from protego_cps import incidents
 from protego_cps.findings import StoredFinding, is_feed_event
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, SCHEMA, TABLES, check_layer
-from protego_cps.storage import KAFKA_COLUMNS, MergeFunction
+from protego_cps.storage import KAFKA_COLUMNS, LeaseLost, MergeFunction
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,8 @@ _RETRYABLE = (psycopg2.OperationalError, psycopg2.InterfaceError)
 # concurrently starting services apply migrations one at a time.
 MIGRATION_LOCK_ID = 7_210_431_901
 _MIGRATION_FILE = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
+# Records of one shard's sources; matches the shard indexes of migration 0008.
+_SHARD_CONDITION = sql.SQL("cps_data.source_shard({}) = %s").format(sql.Identifier("source_id"))
 
 
 def migration_files() -> list[tuple[int, str, str]]:
@@ -43,9 +45,14 @@ def migration_files() -> list[tuple[int, str, str]]:
 
 
 class PostgresStorage:
-    def __init__(self, database, max_connections=4, connect_timeout=10, fields=None):
+    def __init__(self, database, max_connections=8, connect_timeout=10, fields=None):
         """
         :param database: Database settings dict (host, port, user, password, db_name).
+        :param max_connections: Connections opened at most. Each thread using the
+            storage at once holds one, and the pool refuses more rather than
+            waiting: the detection service uses up to one per layer consumer,
+            one for detection, one for its lease heartbeat and one per alert
+            exporter.
         :param fields: Mapping of layer to its measurement field names (defaults to
             the built-in fields). Records store them in the measurements column.
         """
@@ -129,11 +136,14 @@ class PostgresStorage:
         after_id: int | None = None,
         limit: int | None = None,
         max_id: int | None = None,
+        shard: int | None = None,
     ) -> pd.DataFrame:
         """
         Return a layer's records ordered by id, filtered by time window and/or id.
         :param after_id: Include records with id > after_id.
         :param max_id: Include records with id <= max_id.
+        :param shard: Only records of sources in this shard (see
+            protego_cps.detection.shards).
         """
         check_layer(layer)
         fields = self.fields[layer]
@@ -162,6 +172,9 @@ class PostgresStorage:
         if max_id is not None:
             conditions.append(sql.SQL("{} <= %s").format(sql.Identifier("id")))
             params.append(int(max_id))
+        if shard is not None:
+            conditions.append(_SHARD_CONDITION)
+            params.append(int(shard))
         where = (
             sql.SQL(" WHERE ") + sql.SQL(" AND ").join(conditions) if conditions else sql.SQL("")
         )
@@ -191,6 +204,7 @@ class PostgresStorage:
         max_id: int,
         before: datetime | None = None,
         max_sources: int | None = None,
+        shard: int | None = None,
     ) -> pd.DataFrame:
         """
         The latest `depth` records of each source, by timestamp and then id.
@@ -198,7 +212,8 @@ class PostgresStorage:
         Only records with after_id < id <= max_id and, if given, timestamp <
         before are considered. With max_sources, only the sources with the most
         recent such records are returned. Distinct sources are walked through the
-        (source_id, timestamp) index rather than by scanning the table.
+        (source_id, timestamp) index rather than by scanning the table. With
+        shard, only the sources in that shard.
         :return: DataFrame with the same columns as fetch_records, ordered by
             source, timestamp and id.
         """
@@ -231,6 +246,7 @@ class PostgresStorage:
             "  SELECT timestamp FROM {table} WHERE source_id = s.source_id AND {condition}"
             "  ORDER BY timestamp DESC, id DESC LIMIT 1) l"
             " WHERE s.source_id IS NOT NULL"
+            " AND (%(shard)s::integer IS NULL OR cps_data.source_shard(s.source_id) = %(shard)s)"
             " ORDER BY l.timestamp DESC, s.source_id LIMIT %(sources)s"
             ")"
             " SELECT {selected} FROM latest CROSS JOIN LATERAL ("
@@ -244,6 +260,7 @@ class PostgresStorage:
             "before": before,
             "sources": max_sources,
             "depth": int(depth),
+            "shard": None if shard is None else int(shard),
         }
 
         def operation(cur):
@@ -279,6 +296,7 @@ class PostgresStorage:
         scope: str = "default",
         merge: MergeFunction | None = None,
         incident_gap_seconds: float | None = None,
+        fence: tuple[int, int | None] | None = None,
     ) -> list[StoredFinding]:
         """
         Store a detection cycle's findings and the detection checkpoint in one transaction.
@@ -291,7 +309,12 @@ class PostgresStorage:
             "state": JSON-serializable dict}.
         :param incident_gap_seconds: Group findings into incidents with this gap
             (see protego_cps.incidents); None alerts on every finding.
+        :param fence: (shard, fencing value) of the lease the caller detects the
+            shard under (see protego_cps.detection.leases). Nothing is stored
+            unless the lease still carries that value; its row stays locked
+            until the transaction ends, so the shard cannot be claimed meanwhile.
         :return: What happened to each finding, in order.
+        :raises LeaseLost: The shard was claimed by another instance.
         """
         anomalies = list(anomalies)
         watermarks = json.dumps(checkpoint["watermarks"])
@@ -375,6 +398,8 @@ class PostgresStorage:
             return StoredFinding("revised", merged, previous=stored)
 
         def operation(cur):
+            if fence is not None:
+                self._check_fence(cur, *fence)
             outcomes = []
             plain = [a for a in anomalies if not a["details"].get("finding_id")]
             self._insert_anomalies(cur, plain)
@@ -706,6 +731,174 @@ class PostgresStorage:
             "latest_window_start": window.isoformat() if window is not None else None,
             "max_ids": ids,
         }
+
+    def max_record_ids(self) -> dict[str, int]:
+        """:return: {layer: highest stored record id, 0 if none}."""
+        queries = {
+            layer: sql.SQL("SELECT coalesce(max({}), 0) FROM {}.{}").format(
+                sql.Identifier("id"), sql.Identifier(SCHEMA), sql.Identifier(TABLES[layer])
+            )
+            for layer in TABLES
+        }
+
+        def operation(cur):
+            ids = {}
+            for layer, query in queries.items():
+                cur.execute(query)
+                ids[layer] = int(cur.fetchone()[0])
+            return ids
+
+        return self._run(operation)
+
+    def active_buckets(
+        self, layer: str, after: datetime, until: datetime, hop_seconds: float
+    ) -> set[datetime]:
+        """
+        Which buckets of hop_seconds, starting after `after` up to `until`
+        (bucket starts), hold any record of the layer. One index probe per
+        bucket, whatever the number of records.
+        """
+        check_layer(layer)
+        query = sql.SQL(
+            "SELECT b FROM generate_series(%(first)s::timestamp, %(last)s::timestamp, "
+            "make_interval(secs => %(hop)s)) AS b WHERE EXISTS (SELECT 1 FROM {}.{} "
+            "WHERE timestamp >= b AND timestamp < b + make_interval(secs => %(hop)s))"
+        ).format(sql.Identifier(SCHEMA), sql.Identifier(TABLES[layer]))
+        hop = float(hop_seconds)
+        first = pd.Timestamp(after) + pd.Timedelta(seconds=hop)
+        last = pd.Timestamp(until)
+        if first > last:
+            return set()
+        params = {"first": first.to_pydatetime(), "last": last.to_pydatetime(), "hop": hop}
+
+        def operation(cur):
+            cur.execute(query, params)
+            return {row[0] for row in cur.fetchall()}
+
+        return self._run(operation)
+
+    # Leases of sharded detection (migration 0008, protego_cps.detection.leases).
+    # Lease times come from the database clock, so instances on hosts whose
+    # clocks differ still agree on them.
+
+    def _check_fence(self, cur, shard, fencing):
+        cur.execute(
+            "SELECT fencing FROM cps_data.detection_leases WHERE shard = %s FOR SHARE", [shard]
+        )
+        row = cur.fetchone()
+        if row is None or fencing is None or int(row[0]) != int(fencing):
+            raise LeaseLost(f"shard {shard} is detected by another instance now")
+
+    def join_detection(self, owner: str, lease_seconds: float) -> int:
+        """
+        Record that this detection instance is running, until one lease period from now.
+        :return: The number of instances running (including this one).
+        """
+
+        def operation(cur):
+            cur.execute(
+                "INSERT INTO cps_data.detection_instances (owner, expires_at) VALUES "
+                "(%s, (now() AT TIME ZONE 'UTC') + make_interval(secs => %s)) "
+                "ON CONFLICT (owner) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+                [owner, float(lease_seconds)],
+            )
+            # Instances that stopped without leaving, long ago.
+            cur.execute(
+                "DELETE FROM cps_data.detection_instances "
+                "WHERE expires_at < (now() AT TIME ZONE 'UTC') - interval '1 day'"
+            )
+            cur.execute(
+                "SELECT count(*) FROM cps_data.detection_instances "
+                "WHERE expires_at > (now() AT TIME ZONE 'UTC')"
+            )
+            return int(cur.fetchone()[0])
+
+        return self._run(operation)
+
+    def renew_leases(self, owner: str, held: Mapping[int, int], lease_seconds: float) -> set[int]:
+        """
+        Extend the leases this instance holds with the given fencing values.
+        :return: The shards still held; any other was claimed by another instance.
+        """
+        if not held:
+            return set()
+        shards = [int(s) for s in held]
+        values = [int(held[s]) for s in held]
+
+        def operation(cur):
+            cur.execute(
+                "UPDATE cps_data.detection_leases l "
+                "SET expires_at = (now() AT TIME ZONE 'UTC') + make_interval(secs => %s) "
+                "FROM unnest(%s::integer[], %s::bigint[]) AS h(shard, fencing) "
+                "WHERE l.shard = h.shard AND l.fencing = h.fencing AND l.owner = %s "
+                "RETURNING l.shard",
+                [float(lease_seconds), shards, values, owner],
+            )
+            return {int(row[0]) for row in cur.fetchall()}
+
+        return self._run(operation)
+
+    def claim_leases(self, owner: str, count: int, lease_seconds: float) -> dict[int, int]:
+        """
+        Claim up to `count` shards whose leases have expired or were released.
+        Each claim raises the shard's fencing value.
+        :return: {shard: fencing value} of the shards claimed.
+        """
+        if count <= 0:
+            return {}
+
+        def operation(cur):
+            cur.execute(
+                "UPDATE cps_data.detection_leases l SET owner = %s, "
+                "expires_at = (now() AT TIME ZONE 'UTC') + make_interval(secs => %s), "
+                "fencing = l.fencing + 1 "
+                "WHERE l.shard IN (SELECT shard FROM cps_data.detection_leases "
+                "WHERE expires_at <= (now() AT TIME ZONE 'UTC') ORDER BY shard LIMIT %s "
+                "FOR UPDATE SKIP LOCKED) RETURNING l.shard, l.fencing",
+                [owner, float(lease_seconds), int(count)],
+            )
+            return {int(shard): int(fencing) for shard, fencing in cur.fetchall()}
+
+        return self._run(operation)
+
+    def release_leases(self, owner: str, held: Mapping[int, int]) -> None:
+        """Give up leases at once, so that another instance can claim them."""
+        if not held:
+            return
+        shards = [int(s) for s in held]
+        values = [int(held[s]) for s in held]
+
+        def operation(cur):
+            cur.execute(
+                "UPDATE cps_data.detection_leases l SET owner = NULL, "
+                "expires_at = (now() AT TIME ZONE 'UTC') "
+                "FROM unnest(%s::integer[], %s::bigint[]) AS h(shard, fencing) "
+                "WHERE l.shard = h.shard AND l.fencing = h.fencing AND l.owner = %s",
+                [shards, values, owner],
+            )
+
+        self._run(operation)
+
+    def leave_detection(self, owner: str) -> None:
+        """Record that this instance stopped, so the others take over its share at once."""
+
+        def operation(cur):
+            cur.execute("DELETE FROM cps_data.detection_instances WHERE owner = %s", [owner])
+
+        self._run(operation)
+
+    def unowned_shards(self, longer_than_seconds: float) -> int:
+        """:return: How many shards no instance has held for longer than the given time."""
+
+        def operation(cur):
+            cur.execute(
+                "SELECT count(*) FROM cps_data.detection_leases WHERE expires_at < "
+                "(now() AT TIME ZONE 'UTC') - make_interval(secs => %s)",
+                [float(longer_than_seconds)],
+            )
+            return int(cur.fetchone()[0])
+
+        return self._run(operation)
 
     def load_checkpoint(self, scope: str = "default") -> dict[str, Any] | None:
         """:return: The saved checkpoint for a scope, or None if there is none."""

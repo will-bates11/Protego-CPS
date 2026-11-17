@@ -170,6 +170,35 @@ def test_detect_reads_records_and_writes_findings_only(stores):
     _denied(lambda: detect.delete_before(datetime(2100, 1, 1)))
 
 
+def test_detect_holds_leases_and_reads_its_shard(stores):
+    # Sharded detection (issue #41) with the detection login's privileges only.
+    from protego_cps.detection.shards import SHARDS, shard_of
+
+    stores["ingest"].insert_records("sensor", [_record(20)])
+    detect = stores["detect"]
+    assert detect.join_detection("roles-check", 30) >= 1
+    held = detect.claim_leases("roles-check", 1, 30)
+    assert len(held) == 1
+    assert detect.renew_leases("roles-check", held, 30) == set(held)
+    [(shard, fencing)] = held.items()
+    checkpoint = {"watermarks": {"sensor": 2}, "horizon": None, "state": {}}
+    detect.save_cycle([], checkpoint, f"shard-{shard}", fence=(shard, fencing))
+    mine = detect.fetch_records("sensor", shard=shard_of("plc-1"))
+    assert not mine.empty and set(mine["source_id"]) == {"plc-1"}
+    assert detect.fetch_records("sensor", shard=(shard_of("plc-1") + 1) % SHARDS).empty
+    assert detect.max_record_ids()["sensor"] >= 1
+    detect.release_leases("roles-check", held)
+    detect.leave_detection("roles-check")
+    assert detect.unowned_shards(3600) >= 0
+    # Leases are only taken and given back; the shards cannot be changed.
+    _denied(
+        lambda: detect._run(
+            lambda cur: cur.execute("INSERT INTO cps_data.detection_leases (shard) VALUES (15)")
+        )
+    )
+    _denied(lambda: detect._run(lambda cur: cur.execute("DELETE FROM cps_data.detection_leases")))
+
+
 def test_train_reads_records_only(stores):
     stores["ingest"].insert_records("sensor", [_record(20)])
     train = stores["train"]
@@ -234,6 +263,8 @@ EXPECTED = {
     "protego_detect": {
         **{t: {"SELECT"} for t in RECORDS},
         **{t: {"SELECT", "INSERT", "UPDATE"} for t in OUTPUTS},
+        "detection_leases": {"SELECT", "UPDATE"},
+        "detection_instances": {"SELECT", "INSERT", "UPDATE", "DELETE"},
     },
     "protego_train": {t: {"SELECT"} for t in RECORDS},
     "protego_prune": {t: {"SELECT", "DELETE"} for t in (*RECORDS, "anomalies", "incidents")},
@@ -242,7 +273,7 @@ EXPECTED = {
 
 
 def test_exact_table_privileges(stores):
-    tables = [*RECORDS, *OUTPUTS, "schema_migrations"]
+    tables = [*RECORDS, *OUTPUTS, "detection_leases", "detection_instances", "schema_migrations"]
     for role, expected in EXPECTED.items():
         for table in tables:
             granted = {

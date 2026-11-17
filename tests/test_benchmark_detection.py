@@ -31,3 +31,8 @@ def test_unknown_variants_are_refused(capsys):
         benchmark.main(["--variants", "base,turbo"])
     assert exit_info.value.code == 2
     assert "unknown variants: turbo" in capsys.readouterr().err
+
+
+def test_a_small_case_measures_sharded_detection():
+    result = benchmark.run_case(4, 5, 3, "tumbling", False, False, sharded=True)
+    assert result["sharded"] is True and result["records_per_second_per_layer"] > 0
