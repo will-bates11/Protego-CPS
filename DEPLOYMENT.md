@@ -373,6 +373,25 @@ The false alarm episodes reported by `protego-cps evaluate --dataset` are incide
 | `/readyz` | 200 when live, every layer has a verified model (detection only) and every consumer the process runs is up; otherwise 503 with a JSON list of the failing checks. While the records of a layer have stopped arriving (see "Whole layers that stop"), a ready detection service still answers 200, with `status` `degraded` and the layers in `feed_lost` |
 | `/metrics` | Prometheus text format |
 
+### Prometheus with docker compose
+
+In the compose stack the status endpoints listen on loopback inside each container, so nothing outside the container can reach them. `docker-compose.monitoring.yml` adds a Prometheus that scrapes the ingestion and detection services (`monitoring/prometheus.yml`, every 30 seconds, jobs `protego-ingest` and `protego-detect`):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+# or set COMPOSE_FILE=docker-compose.yml:docker-compose.monitoring.yml in .env,
+# so that every compose command uses both files (add docker-compose.tls.yml too
+# with TLS; see "Kafka with TLS and SCRAM authentication")
+```
+
+- Both services also join `monitoring`, an internal network that only Prometheus shares, and bind their status endpoints to their alias on it (`ingest-status`, `protego-cps-status`). The network has no route out and no address for the Docker host (`com.docker.network.bridge.gateway_mode_ipv4=isolated`).
+- The endpoints have no authentication, so this keeps them reachable from Prometheus only: not from Kafka, PostgreSQL, the trainer or any other container on the default network, and not from the host. That was checked against a running stack on Docker Engine 29.9. On an engine without that network option, processes on the Docker host could reach the endpoints through the network's address; check yours with `curl -m 3 http://<monitoring address of ingest>:8000/metrics` from the host, which must fail. No host port is published for them in any case.
+- Prometheus's own interface (`http://127.0.0.1:9090`) has no authentication either, so it is published on loopback only, through a separate network. To reach it from elsewhere, use an SSH tunnel or a reverse proxy with authentication rather than publishing it more widely. Metrics are kept for `PROMETHEUS_RETENTION` (default `15d`) in the `prometheus_data` volume.
+- Prometheus is pinned by digest, like the other images; when updating it, take a release at least two weeks old.
+- The container health checks are unchanged: `protego-cps-health --service` connects to the address the endpoints are bound to.
+
+To scrape from an existing Prometheus elsewhere instead, the endpoints have to leave the host: bind them to a private interface reachable only by that Prometheus, never to a public one.
+
 `protego-cps-health --service` checks `/readyz` and is the image's `HEALTHCHECK`, so a detection container reports unhealthy until models are trained, and an ingestion container until its consumers are up. Without `--service`, `protego-cps-health` checks database connectivity, a Kafka metadata request (skip with `--skip-kafka`) and the runtime directories, and reports mock mode explicitly.
 
 Metrics (all prefixed `protego_`):
