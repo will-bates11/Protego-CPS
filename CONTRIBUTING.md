@@ -23,6 +23,7 @@ The Makefile is the source of truth; CI runs the same targets.
 | `make docker` | Builds the image and checks it runs unprivileged, contains only runtime files and passes the validate, health and evaluate commands |
 | `make lock-check` | Fails if `requirements.txt` no longer matches `pyproject.toml` |
 | `make ci` | All of the above |
+| `make image-scan` | After `make docker`: lists the image's packages with Syft and checks them with Grype against its vulnerability database (downloaded from `grype.anchore.io`); fails on a fixable high or critical vulnerability. Not part of `make ci`, since it needs that host; CI runs it on every push and weekly |
 | `make format` | Applies the formatter |
 
 Run `make ci` before pushing. Do not skip, disable or weaken a test or a security check to get a change through; fix the cause, or open an issue explaining why it cannot be fixed yet.
@@ -34,6 +35,19 @@ Runtime and development dependencies are declared in `pyproject.toml`. The conta
 - After changing dependencies in `pyproject.toml`, run `make lock` and commit `requirements.txt`.
 - `make lock-upgrade` moves every pin to the newest allowed version; run `make ci` afterwards.
 - Add a dependency only when the standard library or an existing dependency cannot reasonably do the job.
+- The image scanners (`SYFT_IMAGE`, `GRYPE_IMAGE` in the Makefile) are pinned by digest, and Dependabot does not see them. To update them, take a release at least two weeks old, pin its digest, check that Grype's bundled Syft version matches the Syft pin (`docker run --rm <grype image> version`), and run `make docker image-scan`.
+
+### Image scan exceptions
+
+A high or critical vulnerability with a fix fails `make image-scan`; the fix is usually a newer base image (Dependabot proposes base image digests weekly) or a newer package. When a vulnerability cannot be fixed yet, or does not apply to the image, add an exception to `security/image-scan-exceptions.json`:
+
+```json
+{"exceptions": [{"vulnerability": "CVE-2026-12345", "package": "libexample1",
+                 "reason": "Why it is accepted, and what would end the exception",
+                 "expires": "2027-01-31"}]}
+```
+
+Every field is required, the vulnerability is a CVE or GHSA id, and the package name is matched exactly. The exception holds through its `expires` day (UTC), after which the scan fails again until it is renewed after review or removed, so keep the date close (a few weeks). The exception and its reason appear in the scan's report.
 
 ## Database migrations
 

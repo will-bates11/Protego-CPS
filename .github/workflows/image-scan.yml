@@ -1,0 +1,30 @@
+name: Image scan
+
+# Scans the image's OS and Python packages for known vulnerabilities (see
+# `make image-scan`). Weekly as well as on changes, since new vulnerabilities
+# are published against packages the unchanged image already ships.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build image and smoke test
+        run: make docker
+      - name: Scan for known vulnerabilities
+        run: make image-scan PYTHON=python3

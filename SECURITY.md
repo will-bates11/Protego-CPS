@@ -40,3 +40,10 @@ Out of scope:
 - `roles.sql` gives each service a database role limited to what it uses: the detection service cannot write records and the trainer cannot write findings. The compose stack runs every service as its own login role; only the one-shot `db-init` holds the owner's credentials.
 - Configuration fails closed: missing secrets, placeholder passwords and invalid values stop the process with a message that never includes secret values.
 - The status server exposes readiness and metrics only, with no request input beyond the path, and binds to `127.0.0.1` by default.
+
+## Vulnerability scanning
+
+- **Python dependencies:** `pip-audit` checks the development environment and the hash-pinned `requirements.txt` the image installs from, in CI and in `make check`.
+- **The image:** `make image-scan` lists every package in the built image with Syft (the Debian 13 packages of the base image, the Python packages and the binaries it can identify) and matches them with Grype against its vulnerability database. CI runs it on every push and pull request, and weekly, because new vulnerabilities are published against packages the unchanged image already ships. It fails on a high or critical vulnerability for which a fixed version exists, unless `security/image-scan-exceptions.json` excepts it with a reason and an expiry date; an expired exception fails the scan too. Vulnerabilities without a fix, and lower severities, are reported in the log but do not fail it.
+- **The scanners:** Syft and Grype run from their release images, pinned by digest. Grype downloads its database on every run, refuses one more than five days old, and fails when it cannot check for an update, so an unreachable database never passes as a clean scan.
+- **Not scanned:** the images the compose stack pulls (Kafka, PostgreSQL), which their publishers maintain and which are pinned by digest and updated through Dependabot; files that no package manager installed and Syft cannot identify; and the host. A scan finds only vulnerabilities that are known and in Grype's database.
