@@ -365,3 +365,31 @@ def parse_generate(argv=None):
         help="number of simulated devices, each tagged with a source_id (default 0: none)",
     )
     return parser.parse_args(argv)
+
+
+BRIDGE_DESCRIPTION = """\
+Bridge an OT source to the ingestion topics: read it, and produce its readings
+as records to the layers' Kafka topics (see DEPLOYMENT.md, "Bridges").
+
+exit status:
+  0  stopped by SIGTERM or SIGINT
+  1  producing to Kafka failed, or the bridge could not start
+  2  configuration error (environment or mapping file)
+"""
+
+
+def parse_bridge(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="protego-cps-bridge",
+        description=BRIDGE_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    kinds = parser.add_subparsers(dest="kind", required=True, metavar="KIND")
+    mqtt = kinds.add_parser("mqtt", help="subscribe to an MQTT broker")
+    mqtt.add_argument(
+        "--mapping",
+        required=True,
+        metavar="FILE",
+        help="the broker and how its messages become records (JSON)",
+    )
+    return parser.parse_args(argv)

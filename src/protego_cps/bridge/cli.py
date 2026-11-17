@@ -1,0 +1,100 @@
+"""
+`protego-cps-bridge KIND --mapping FILE` (issue #45; MQTT in #112).
+
+Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka
+fails or the bridge cannot start, 2 for a configuration error (the
+environment, the mapping file, or the bridge's extra not installed).
+"""
+
+import asyncio
+import logging
+import signal
+import sys
+
+from protego_cps.bridge.mqtt_mapping import MappingError, load_mapping
+from protego_cps.cli.arguments import parse_bridge
+from protego_cps.config.settings import CLASS_FEATURES, FEATURES, KAFKA, LOGGING, STATUS
+from protego_cps.logging_setup import configure_logging
+from protego_cps.status_server import start_status_server
+
+logger = logging.getLogger(__name__)
+
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_CONFIG = 2
+
+
+def fields_by_layer(features=None, class_features=None) -> dict[str, set[str]]:
+    """The field names records may carry per layer: the layer's, and device classes' own."""
+    features = FEATURES if features is None else features
+    class_features = CLASS_FEATURES if class_features is None else class_features
+    fields = {layer: set(definition.fields) for layer, definition in features.items()}
+    for layers in class_features.values():
+        for layer, definition in layers.items():
+            fields.setdefault(layer, set()).update(definition.fields)
+    return fields
+
+
+async def _run_mqtt(mapping) -> int:
+    from protego_cps.bridge.mqtt import BridgeStatus, MqttBridge
+    from protego_cps.kafka_client import create_producer
+
+    producer = create_producer()
+    bridge = MqttBridge(mapping, producer, KAFKA["topics"], KAFKA["max_message_bytes"])
+    started = False
+    status = BridgeStatus(bridge, lambda: started)
+    server = start_status_server(status, STATUS["bind"], STATUS["port"]) if STATUS["port"] else None
+    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        if task is None:
+            break
+        try:
+            loop.add_signal_handler(sig, task.cancel)
+        except NotImplementedError:
+            break
+    try:
+        await producer.start()
+        started = True
+        await bridge.run()
+    except asyncio.CancelledError:
+        logger.info("MQTT bridge stopped")
+        return EXIT_OK
+    except Exception as e:
+        logger.error("MQTT bridge failed: %s: %s", type(e).__name__, e)
+        return EXIT_FAILURE
+    finally:
+        started = False
+        await producer.stop()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+    return EXIT_OK
+
+
+def main(argv=None) -> int:
+    args = parse_bridge(argv)
+    configure_logging(LOGGING["log_level"], LOGGING["log_file"])
+    try:
+        import paho.mqtt.client  # noqa: F401
+    except ImportError:
+        print(
+            "Configuration error: the MQTT bridge needs its extra: pip install 'protego-cps[mqtt]'",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+    try:
+        mapping = load_mapping(args.mapping, fields_by_layer())
+    except MappingError as e:
+        print(f"Configuration error: mapping file {args.mapping}: {e}", file=sys.stderr)
+        return EXIT_CONFIG
+    logger.info(
+        "MQTT bridge: %d subscription(s) on %s:%d",
+        len(mapping.subscriptions),
+        mapping.broker.host,
+        mapping.broker.port,
+    )
+    try:
+        return asyncio.run(_run_mqtt(mapping))
+    except KeyboardInterrupt:
+        return EXIT_OK

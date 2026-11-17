@@ -744,6 +744,65 @@ and no other principal with Write on `sensors_gw1` (do not grant Write on all to
 
 Limits: a producer can still write records for every source allowed on its own topics, so a compromised gateway can impersonate every device behind it; `protego-cps-generate`, the synthetic data generator, writes the `KAFKA_TOPIC_*` topics only. In the adversarial evaluation, the spoofer's records written from a topic not allowed to carry the attacked source are rejected, so diluting it no longer hides the sustained attack (see "Adversarial evaluation").
 
+## Bridges from OT sources
+
+Records enter only through the layers' Kafka topics. A bridge reads an OT source and produces its readings there, as the JSON messages ingestion validates: `protego-cps-bridge <kind> --mapping FILE`. Each bridge is its own process, so OT protocol libraries and OT network access stay out of the detection and ingestion services, and a bridge can run close to the OT network (for example in a DMZ) with only Kafka access onwards. The MQTT bridge exists (#112); OPC UA (#113) and Modbus (#114) are planned.
+
+A bridge needs the Kafka settings (`KAFKA_*`, the same TLS and SASL options as the other services), `FEATURES_FILE` and `DEVICE_CLASSES_FILE` when they are used (to know the layers' field names), `STATUS_BIND`/`STATUS_PORT` and `LOG_*`; it never connects to the database and needs none of its settings. Its dependencies are an optional extra, not in the detection image: `pip install 'protego-cps[mqtt]'`, or the bridge image built from the same Dockerfile with the MQTT lock, `docker build --build-arg REQUIREMENTS=requirements-mqtt.txt -t protego-cps-bridge .`. Run it with `DB_MOCK=true` in its environment so that `protego-cps-health --service` (the image's health check) needs no database settings either.
+
+Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka fails or the bridge cannot start (for its supervisor to restart it), 2 for a configuration error, reported in one line: the environment, the mapping file, or the extra not installed.
+
+### MQTT
+
+`protego-cps-bridge mqtt --mapping mqtt.json` subscribes to the topic filters of the mapping and never publishes. MQTT 3.1.1 and 5. Each MQTT message must be a JSON object holding one record of one source:
+
+```json
+{
+  "broker": {
+    "host": "broker.plant.example", "port": 8883, "protocol": "5",
+    "client_id": "protego-bridge-1",
+    "tls": {"ca_file": "/etc/protego/mqtt/ca.pem",
+            "cert_file": "/etc/protego/mqtt/bridge.pem", "key_file": "/etc/protego/mqtt/bridge.key"},
+    "username": "protego-bridge", "password_file": "/etc/protego/mqtt/password"
+  },
+  "subscriptions": [
+    {"topic": "plant/+/process", "qos": 1, "layer": "sensor",
+     "source_id": {"topic_level": 1},
+     "fields": {"sensor_1": "temp", "sensor_2": "pressure", "sensor_3": "flow.value"},
+     "timestamp": {"path": "ts", "format": "iso8601"}}
+  ]
+}
+```
+
+| Key | Meaning |
+|-----|---------|
+| `broker.host`, `broker.port` | The broker; port 8883 by default (1883 with `insecure_plaintext`) |
+| `broker.protocol` | `"5"` (default) or `"3.1.1"` |
+| `broker.client_id` | Required and fixed: the broker keeps the bridge's session, and the messages not yet acknowledged, across restarts under it |
+| `broker.tls.ca_file` | Required: the broker's certificate is verified against it, and its host name checked; TLS 1.2 or newer |
+| `broker.tls.cert_file`, `key_file` | A client certificate, for brokers that authenticate by certificate |
+| `broker.username`, `password_file` | User name and password authentication; the password is read from the file, never written in the mapping |
+| `broker.insecure_plaintext` | `true` connects without TLS (instead of `tls`): readings and the password cross the network in clear text and the broker is not authenticated. Logged as a warning at every start; for labs only |
+| `broker.keepalive_seconds`, `session_expiry_seconds` | 60 and 3600 by default; the session expiry (MQTT 5) is how long the broker keeps undelivered messages while the bridge is down |
+| `subscriptions[].topic` | An MQTT topic filter (`+` and `#` allowed); a message is mapped by the first filter matching its topic |
+| `subscriptions[].qos` | 1 (default) or 0. With 1, delivery is at least once (below); with 0, messages sent while the bridge is down are lost |
+| `subscriptions[].layer` | `sensor`, `network` or `application` |
+| `subscriptions[].source_id` | `{"value": "plc-1"}` (fixed), `{"topic_level": 1}` (a level of the topic, from 0, within the filter and before any `#`), or `{"path": "device.id"}` (in the payload) |
+| `subscriptions[].fields` | Field name to a dotted path in the payload (a part that is a whole number indexes a list). The names must be fields of the layer (`FEATURES_FILE`, or a device class's own fields); the value must be a number, or a string holding one |
+| `subscriptions[].timestamp` | `{"path": ..., "format": "iso8601" \| "epoch_s" \| "epoch_ms"}`; ISO 8601 times without an offset are UTC. Without it the receive time is the event time. Ingestion's bounds on event times still apply |
+| `subscriptions[].kafka_topic` | The Kafka topic to produce to, instead of the layer's `KAFKA_TOPIC_*`; for example a topic `SOURCE_TOPICS_FILE` binds the sources to (see "Binding sources to producers") |
+| `max_payload_bytes` | Largest message accepted, 65536 by default |
+
+Each record is checked exactly as ingestion will check it, so a record ingestion would reject (a missing field of the layer, an invalid `source_id`) is never produced. It goes to the layer's topic keyed by its `source_id`, with its event time as the Kafka timestamp. A message that cannot become a record (not JSON, a missing or non-numeric field, an invalid timestamp, an unmapped topic, too large) is dropped and counted in `protego_bridge_messages_total{bridge="mqtt", outcome=<reason>}`, and logged as one warning per batch and reason with the first topic, never the payload.
+
+Delivery is at least once with QoS 1: a message is acknowledged to the broker only after Kafka has accepted its record (or it was dropped), in the order the messages arrived. While the bridge is down the broker keeps its session and the unacknowledged messages; when it comes back they are delivered again. A bridge stopped between Kafka accepting a record and the acknowledgement therefore produces that record twice, with two Kafka positions; ingestion stores both. When Kafka is slow the bridge stops reading from the broker, which holds the messages, instead of buffering without bound; when producing fails the bridge exits with status 1.
+
+Status endpoints (`STATUS_PORT`): `/readyz` is ready while the bridge is connected to the broker (`mqtt_connected`) and its Kafka producer is started (`kafka_producer`). Metrics: `protego_bridge_messages_total{bridge, outcome}` (`produced`, or the reason a message was dropped), `protego_bridge_connected{bridge}` and `protego_bridge_last_produced_timestamp_seconds{bridge}`; alert when the last one gets old.
+
+On the broker, give the bridge's user subscribe rights to its topic filters only (no publish rights), and on Kafka, write rights to its topics only (see "Binding sources to producers").
+
+Not supported yet: one reading per message (a topic per tag, which needs combining several messages into one record) and Sparkplug B payloads (#117).
+
 ## Detection models
 
 Each layer has one shared model file (`<layer>_model.skops`), plus optional per-class model files (see "Device classes"), each holding a fitted scikit-learn pipeline in skops format:

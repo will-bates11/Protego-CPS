@@ -26,11 +26,25 @@ PG_TEST_PORT ?= 55432
 PG_TEST_CONTAINER = protego-cps-test-pg
 PG_TEST_PASSWORD = protego-integration-test
 
-# Runs pytest with $(1) as arguments while the PostgreSQL container is up.
-# TEST_NO_SKIPS turns any skipped test into a failure, so a missing database
-# can never pass silently.
+# The MQTT bridge tests (issue #112) run against a throwaway Eclipse Mosquitto
+# broker, configured by tests/mqtt_broker.py with test certificates.
+MQTT_IMAGE ?= eclipse-mosquitto:2.0.22@sha256:81a6193ae693942a3231cd3ac52875b02b7e3a19da671b2fb4b55cc874c5b279
+MQTT_TEST_CONTAINER = protego-cps-test-mqtt
+MQTT_TEST_DIR = $(CURDIR)/build/mqtt-test
+MQTT_TLS_PORT ?= 58883
+MQTT_CERT_PORT ?= 58884
+MQTT_PLAIN_PORT ?= 51883
+
+# Runs pytest with $(1) as arguments while the PostgreSQL and MQTT containers
+# are up. TEST_NO_SKIPS turns any skipped test into a failure, so a missing
+# database or broker can never pass silently.
 define with_postgres
-@docker rm -f $(PG_TEST_CONTAINER) >/dev/null 2>&1 || true
+@docker rm -f $(PG_TEST_CONTAINER) $(MQTT_TEST_CONTAINER) >/dev/null 2>&1 || true
+rm -rf $(MQTT_TEST_DIR) && $(PYTHON) tests/mqtt_broker.py $(MQTT_TEST_DIR)
+docker run -d --rm --name $(MQTT_TEST_CONTAINER) -v $(MQTT_TEST_DIR):/mosquitto/config \
+	-p 127.0.0.1:$(MQTT_TLS_PORT):8883 -p 127.0.0.1:$(MQTT_CERT_PORT):8884 \
+	-p 127.0.0.1:$(MQTT_PLAIN_PORT):1883 $(MQTT_IMAGE) \
+	sh -c 'mosquitto_passwd -U /mosquitto/config/passwd && exec mosquitto -c /mosquitto/config/mosquitto.conf' >/dev/null
 docker run -d --rm --name $(PG_TEST_CONTAINER) \
 	-e POSTGRES_USER=cps_user -e POSTGRES_DB=cps_data -e POSTGRES_PASSWORD=$(PG_TEST_PASSWORD) \
 	-p 127.0.0.1:$(PG_TEST_PORT):5432 $(PG_IMAGE) >/dev/null
@@ -39,10 +53,17 @@ docker run -d --rm --name $(PG_TEST_CONTAINER) \
 		&& ready=1 && break; \
 	sleep 1; \
 done; \
-if [ $$ready -ne 1 ]; then docker rm -f $(PG_TEST_CONTAINER) >/dev/null; echo "PostgreSQL did not start"; exit 1; fi
+if [ $$ready -ne 1 ]; then docker rm -f $(PG_TEST_CONTAINER) $(MQTT_TEST_CONTAINER) >/dev/null; echo "PostgreSQL did not start"; exit 1; fi
+@ready=0; for i in $$(seq 1 30); do \
+	docker logs $(MQTT_TEST_CONTAINER) 2>&1 | grep -q 'running' && ready=1 && break; \
+	sleep 1; \
+done; \
+if [ $$ready -ne 1 ]; then docker logs $(MQTT_TEST_CONTAINER); docker rm -f $(PG_TEST_CONTAINER) $(MQTT_TEST_CONTAINER) >/dev/null; echo "Mosquitto did not start"; exit 1; fi
 TEST_NO_SKIPS=1 TEST_DB_HOST=127.0.0.1 TEST_DB_PORT=$(PG_TEST_PORT) TEST_DB_PASSWORD=$(PG_TEST_PASSWORD) \
+	TEST_MQTT_HOST=127.0.0.1 TEST_MQTT_DIR=$(MQTT_TEST_DIR) TEST_MQTT_TLS_PORT=$(MQTT_TLS_PORT) \
+	TEST_MQTT_CERT_PORT=$(MQTT_CERT_PORT) TEST_MQTT_PLAIN_PORT=$(MQTT_PLAIN_PORT) \
 	$(PYTHON) -m pytest -p no:cacheprovider $(1); \
-	status=$$?; docker rm -f $(PG_TEST_CONTAINER) >/dev/null; exit $$status
+	status=$$?; docker rm -f $(PG_TEST_CONTAINER) $(MQTT_TEST_CONTAINER) >/dev/null; exit $$status
 endef
 
 # Every test, including the database tests, with coverage. Nothing may be skipped.
@@ -61,6 +82,7 @@ unit:
 audit:
 	$(PYTHON) -m pip_audit --skip-editable
 	$(PYTHON) -m pip_audit --strict --disable-pip --require-hashes -r requirements.txt
+	$(PYTHON) -m pip_audit --strict --disable-pip --require-hashes -r requirements-mqtt.txt
 
 # requirements.txt pins every runtime and build dependency with hashes for the
 # image (Linux, Python 3.14). It is generated inside that image so the pins
@@ -69,24 +91,33 @@ audit:
 LOCK_IMAGE ?= python:3.14.10-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
 PIP_TOOLS_VERSION ?= 7.6.1
 DOCKER_LOCK_ARGS ?=
-LOCK_COMPILE = pip-compile --quiet --generate-hashes --allow-unsafe --all-build-deps --strip-extras --output-file requirements.txt pyproject.toml
+# $(1): extra pip-compile options; $(2): the lock file. The MQTT bridge's lock
+# (requirements-mqtt.txt, the core plus the "mqtt" extra) starts from the
+# core's pins, so both pin the core alike.
+LOCK_COMPILE = pip-compile --quiet --generate-hashes --allow-unsafe --all-build-deps --strip-extras
 define run_lock
 docker run --rm $(DOCKER_LOCK_ARGS) -v "$(CURDIR)":/src:ro $(LOCK_IMAGE) sh -c \
 	'pip install --quiet --root-user-action=ignore --disable-pip-version-check pip-tools==$(PIP_TOOLS_VERSION) >/dev/null \
-	 && cp -r /src /work && cd /work && rm -rf src/*.egg-info && $(LOCK_COMPILE) $(1) >&2 && cat requirements.txt'
+	 && cp -r /src /work && cd /work && rm -rf src/*.egg-info \
+	 && { [ -f $(2) ] || cp requirements.txt $(2); } \
+	 && $(LOCK_COMPILE) $(1) --output-file $(2) pyproject.toml >&2 && cat $(2)'
 endef
 
 # Regenerate after changing dependencies in pyproject.toml; existing pins are kept.
 lock:
-	$(call run_lock,) > requirements.txt.new && mv requirements.txt.new requirements.txt
+	$(call run_lock,,requirements.txt) > requirements.txt.new && mv requirements.txt.new requirements.txt
+	$(call run_lock,--extra mqtt,requirements-mqtt.txt) > requirements-mqtt.txt.new && mv requirements-mqtt.txt.new requirements-mqtt.txt
 
 # Move every pin to the newest version pyproject.toml allows.
 lock-upgrade:
-	$(call run_lock,--upgrade) > requirements.txt.new && mv requirements.txt.new requirements.txt
+	$(call run_lock,--upgrade,requirements.txt) > requirements.txt.new && mv requirements.txt.new requirements.txt
+	rm -f requirements-mqtt.txt
+	$(call run_lock,--extra mqtt,requirements-mqtt.txt) > requirements-mqtt.txt.new && mv requirements-mqtt.txt.new requirements-mqtt.txt
 
-# Fails when requirements.txt no longer matches pyproject.toml.
+# Fails when a lock no longer matches pyproject.toml.
 lock-check:
-	$(call run_lock,) | diff -u requirements.txt - && echo "requirements.txt is in sync"
+	$(call run_lock,,requirements.txt) | diff -u requirements.txt - && echo "requirements.txt is in sync"
+	$(call run_lock,--extra mqtt,requirements-mqtt.txt) | diff -u requirements-mqtt.txt - && echo "requirements-mqtt.txt is in sync"
 
 # Builds the image and checks that it runs as a non-root user, contains only
 # the runtime directories in /app, and passes the validate, health and a
@@ -101,6 +132,12 @@ docker:
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-validate
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-health --skip-kafka
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps evaluate --windows 20 > /dev/null
+	# The detection image has no bridge dependencies; the bridge variant has them.
+	! docker run --rm protego-cps:ci python -c 'import paho'
+	docker build --build-arg REQUIREMENTS=requirements-mqtt.txt -t protego-cps-bridge:ci .
+	test "$$(docker run --rm protego-cps-bridge:ci id -u)" != "0"
+	docker run --rm protego-cps-bridge:ci python -c 'import paho.mqtt.client'
+	docker run --rm protego-cps-bridge:ci protego-cps-bridge mqtt --help > /dev/null
 
 # Scans the OS and Python packages of the image `make docker` built for
 # known vulnerabilities (issue #103): Syft lists them (a software bill of

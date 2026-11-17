@@ -10,12 +10,15 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 WORKDIR /src
 # Copy only what the package build needs, so local files such as .env can
 # never end up in the image.
-COPY requirements.txt pyproject.toml README.md LICENSE ./
+COPY requirements.txt requirements-mqtt.txt pyproject.toml README.md LICENSE ./
 COPY src ./src
 # Every dependency, including the build backend, comes from the hash-pinned
-# lock; nothing unpinned is downloaded.
+# lock; nothing unpinned is downloaded. REQUIREMENTS=requirements-mqtt.txt
+# builds the MQTT bridge's image (the core plus its extra); the default image
+# has no bridge dependencies.
+ARG REQUIREMENTS=requirements.txt
 RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --require-hashes -r requirements.txt \
+    && /opt/venv/bin/pip install --require-hashes -r "$REQUIREMENTS" \
     && /opt/venv/bin/pip install --no-deps --no-build-isolation .
 
 # Runtime stage: unprivileged user, application virtual environment only.
