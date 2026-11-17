@@ -1,0 +1,70 @@
+# Prometheus for the compose stack (issue #100). Optional:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+#
+# (or COMPOSE_FILE=docker-compose.yml:docker-compose.monitoring.yml in .env).
+#
+# The status endpoints have no authentication. Without this file they listen
+# on loopback inside each container only. With it, the ingestion and
+# detection services also join "monitoring", an internal network shared only
+# with Prometheus, without a route out or an address for the host, and bind
+# their status endpoints to their alias on that network. They are then
+# reachable from Prometheus only: not from the other services on the default
+# network, nor from the Docker host or beyond. Prometheus's own interface,
+# which has no authentication either, is published on 127.0.0.1 only, through
+# a separate network. See "Monitoring" in DEPLOYMENT.md.
+services:
+  ingest:
+    environment:
+      STATUS_BIND: ingest-status
+    networks:
+      default:
+      monitoring:
+        aliases: [ingest-status]
+
+  protego-cps:
+    environment:
+      STATUS_BIND: protego-cps-status
+    networks:
+      default:
+      monitoring:
+        aliases: [protego-cps-status]
+
+  prometheus:
+    image: prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - monitoring
+      # The internal network cannot publish ports; this one carries the
+      # interface on 127.0.0.1 only.
+      - prometheus_ui
+    ports:
+      - "127.0.0.1:9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+networks:
+  monitoring:
+    internal: true
+    driver_opts:
+      # No address for the host on this network either, so processes on the
+      # Docker host cannot reach the endpoints through it.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  prometheus_ui: {}
+
+volumes:
+  prometheus_data:

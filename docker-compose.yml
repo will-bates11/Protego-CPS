@@ -73,7 +73,8 @@ x-app-environment: &app-environment
   TRAINING_RANGE_WARN_MINUTES: ${TRAINING_RANGE_WARN_MINUTES:-60}
   # Retention is the pruner's job (profile "retention"); the other roles cannot delete.
   RETENTION_DAYS: "0"
-  # Status endpoints stay inside the container unless published.
+  # Status endpoints stay inside the container; docker-compose.monitoring.yml
+  # lets a Prometheus on an internal network scrape them.
   STATUS_BIND: 127.0.0.1
   STATUS_PORT: 8000
 

@@ -1,0 +1,13 @@
+# Scrapes the ingestion and detection services of the compose stack, with
+# docker-compose.monitoring.yml (see "Monitoring" in DEPLOYMENT.md).
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+
+scrape_configs:
+  - job_name: protego-ingest
+    static_configs:
+      - targets: ["ingest-status:8000"]
+  - job_name: protego-detect
+    static_configs:
+      - targets: ["protego-cps-status:8000"]
