@@ -276,3 +276,64 @@ def test_detection_loop_publishes_findings(storage, monkeypatch):
     assert storage.deliveries[("f1", "kafka")]["status"] == "published"
     assert metrics.DETECTION_CYCLES.value() >= 2
     assert metrics.LAST_CYCLE.value() > 0
+
+
+def test_readiness_needs_renewed_leases():
+    # Sharded detection (issue #41): an instance whose leases lapsed is not ready.
+    clock = Clock(1000.0)
+    status = ServiceStatus(10, ingest=False, clock=clock, lease_seconds=30)
+    _all_ready(ingest=False)
+    assert status.checks()["leases"] is False and not status.ready()
+    metrics.LAST_LEASE_RENEWAL.set(990.0)
+    metrics.SHARDS_OWNED.set(32)
+    metrics.UNOWNED_SHARDS.set(2)
+    assert status.ready()
+    assert status.shards() == {"owned": 32, "unowned": 2}
+    clock.now = 1021.0
+    assert status.checks()["leases"] is False
+    # Without leases (ingestion only) there is no such check.
+    assert "leases" not in ServiceStatus(10, ingest=False, clock=clock).checks()
+    assert ServiceStatus(10, ingest=False, clock=clock).shards() is None
+
+
+def test_only_the_lead_instance_delivers_alerts_and_prunes(storage, monkeypatch):
+    monkeypatch.setitem(main.SERVICE, "detect_interval_seconds", 0.01)
+    monkeypatch.setitem(main.SERVICE, "retention_days", 30.0)
+    pruned = []
+    monkeypatch.setattr(main, "prune", lambda store, days: pruned.append(days))
+    monkeypatch.setattr("protego_cps.detection.alerts.POLL_SECONDS", 0.01)
+    producer = FakeProducer()
+    publisher = AlertPublisher("cps_alerts", "low", producer_factory=lambda: producer)
+    finding = FINDING | {"finding_id": "f2", "revision": 1, "alert_revision": 1}
+    storage.save_cycle(
+        [{"layer": "sensor,network", "details": finding}],
+        {"watermarks": {}, "horizon": None, "state": {}},
+    )
+
+    class Follower:
+        """Another instance holds the lead shard."""
+
+        lead = False
+
+        def leads(self):
+            return self.lead
+
+        def run_cycle(self):
+            return [], False
+
+    service = Follower()
+
+    async def run_briefly():
+        task = asyncio.create_task(
+            main.detect_forever(storage, ingest=False, service=service, publisher=publisher)
+        )
+        await asyncio.sleep(0.15)
+        assert producer.sent == [] and pruned == []
+        service.lead = True  # it takes the lead shard over
+        await asyncio.sleep(0.15)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_briefly())
+    assert len(producer.sent) == 1 and pruned == [30.0]

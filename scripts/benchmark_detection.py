@@ -15,8 +15,10 @@ Usage (from the repository, with the development install):
 
 --postgres stores records and findings in PostgreSQL (TEST_DB_HOST,
 TEST_DB_PORT, TEST_DB_USER, TEST_DB_PASSWORD, TEST_DB_NAME; the cps_data
-schema is dropped and recreated) instead of in memory. Prints one JSON object
-per case.
+schema is dropped and recreated) instead of in memory. --sharded runs one
+instance of sharded detection, as `protego-cps detect` does (a service per
+shard, see protego_cps.detection.leases), instead of one service for every
+source. Prints one JSON object per case.
 """
 
 import argparse
@@ -35,7 +37,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from protego_cps import synthetic
 from protego_cps.detection.anomaly_detection import fit_bundle, model_path, save_bundle
+from protego_cps.detection.correlation import hop_seconds
+from protego_cps.detection.leases import ShardedDetection
+from protego_cps.detection.model_set import ModelSet
 from protego_cps.detection.service import DetectionService
+from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import DEFAULTS, LayerFeatures
 from protego_cps.layers import FIELDS, LAYERS
 from protego_cps.model_signing import Signer, TrustedKeys
@@ -115,7 +121,39 @@ def _storage(postgres):
     return store
 
 
-def run_case(sources, per_window, windows, mode, history, classes, postgres=False, seed=0):
+def _detection(storage, model_dir, signer, correlation, clock, classes, features, sharded):
+    options = {
+        "clock": clock,
+        "device_classes": CLASSES if classes else None,
+        "features": features,
+    }
+    trusted = TrustedKeys.of(signer.public_key())
+    if not sharded:
+        return DetectionService(storage, model_dir, trusted, correlation, **options)
+    models = ModelSet(model_dir, trusted, DeviceClassifier(options.pop("device_classes")), features)
+    options.pop("features")
+
+    def make(models, shard, fencing, activity):
+        return DetectionService(
+            storage,
+            model_dir,
+            trusted,
+            correlation,
+            models=models,
+            shard=shard,
+            fencing=fencing,
+            activity=activity,
+            **options,
+        )
+
+    detection = ShardedDetection(storage, make, models, hop_seconds(correlation))
+    detection.renew()
+    return detection
+
+
+def run_case(
+    sources, per_window, windows, mode, history, classes, postgres=False, seed=0, sharded=False
+):
     """
     One benchmark case: `sources` sources each sending `per_window` records per
     layer in each of `windows` 60-second windows.
@@ -129,14 +167,15 @@ def run_case(sources, per_window, windows, mode, history, classes, postgres=Fals
         _train(model_dir, signer, features, classes, rng)
         storage = _storage(postgres)
         clock = {"now": START}
-        service = DetectionService(
+        service = _detection(
             storage,
             model_dir,
-            TrustedKeys.of(signer.public_key()),
+            signer,
             correlation,
-            clock=lambda: clock["now"],
-            device_classes=CLASSES if classes else None,
-            features=features,
+            lambda: clock["now"],
+            classes,
+            features,
+            sharded,
         )
         names = _sources(sources, classes)
         step = timedelta(seconds=60 / per_window)
@@ -151,7 +190,8 @@ def run_case(sources, per_window, windows, mode, history, classes, postgres=Fals
                 storage.insert_records(layer, rows)
             clock["now"] = window_start + timedelta(seconds=61)
             began = time.perf_counter()
-            service.run_until_caught_up()
+            while service.run_cycle()[1]:
+                pass
             elapsed = time.perf_counter() - began
             # The first window also loads models and builds state; reported apart.
             if w > 0:
@@ -169,6 +209,7 @@ def run_case(sources, per_window, windows, mode, history, classes, postgres=Fals
         "history": history,
         "device_classes": classes,
         "storage": "postgres" if postgres else "memory",
+        "sharded": sharded,
         "records_per_second_per_layer": round(per_layer, 1) if per_layer else None,
         "records_per_second_all_layers": round(3 * per_layer, 1) if per_layer else None,
         "median_cycle_seconds": round(float(np.median(cycles)), 4) if cycles else None,
@@ -189,6 +230,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0].strip())
     parser.add_argument("--quick", action="store_true", help="one small case per variant")
     parser.add_argument("--postgres", action="store_true", help="store in PostgreSQL")
+    parser.add_argument("--sharded", action="store_true", help="one instance of sharded detection")
     parser.add_argument(
         "--variants",
         default="base,sliding,history,classes",
@@ -215,6 +257,7 @@ def main(argv=None):
             history,
             classes,
             postgres=args.postgres,
+            sharded=args.sharded,
         )
         print(json.dumps({"variant": variant, **result}), flush=True)
     return 0

@@ -22,6 +22,11 @@ resumes from it: records are not scored twice, findings are not stored or
 published twice, and windows that were still open are rebuilt by scoring
 their records again.
 
+With several detection instances, each runs one service per shard of the
+sources it holds (see protego_cps.detection.leases): the service reads only
+that shard's records and keeps that shard's checkpoint, and its writes are
+fenced by the shard's lease.
+
 Correlation windows can span cycles, so anomalous records and per-window
 record counts wait in a buffer until their window has closed (window end plus
 a grace period of one window, by wall-clock time) and are only then
@@ -30,7 +35,6 @@ on their own as a separate finding for that window.
 """
 
 import logging
-import os
 import time
 from collections import Counter
 from datetime import UTC, datetime
@@ -40,15 +44,6 @@ import numpy as np
 import pandas as pd
 
 from protego_cps import metrics
-from protego_cps.detection.anomaly_detection import (
-    LEGACY_SUFFIX,
-    MODEL_SUFFIX,
-    ModelIntegrityError,
-    ModelMismatchError,
-    load_layer_model,
-    manifest_path,
-    model_path,
-)
 from protego_cps.detection.correlation import (
     FindingLinker,
     FindingMerger,
@@ -58,11 +53,13 @@ from protego_cps.detection.correlation import (
     window_totals,
 )
 from protego_cps.detection.feed import FeedWatch
+from protego_cps.detection.model_set import ModelSet
 from protego_cps.detection.outside_share import OutsideShare
 from protego_cps.detection.repeats import RepeatTracker
+from protego_cps.detection.shards import LEAD_SHARD, checkpoint_scope, split_checkpoint
 from protego_cps.detection.silence import SilenceTracker
 from protego_cps.device_classes import DeviceClassifier
-from protego_cps.feature_config import DEFAULTS, beyond_limits, model_features, separate_classes
+from protego_cps.feature_config import beyond_limits, model_features
 from protego_cps.findings import (
     escalated,
     finding_id,
@@ -148,11 +145,21 @@ class DetectionService:
         training_range_warn_minutes=60.0,
         silence_windows=2,
         feed_loss_windows=0,
+        models=None,
+        shard=None,
+        fencing=None,
+        activity=None,
     ):
         self.storage = storage
-        self.model_dir = model_dir
+        # Shared with the services of an instance's other shards, if any.
+        if models is None:
+            models = ModelSet(
+                model_dir, trusted_keys, DeviceClassifier(device_classes), features, class_features
+            )
+        self.models = models
+        self.model_dir = models.model_dir
         # TrustedKeys: the public keys models must be signed with.
-        self.trusted_keys = trusted_keys
+        self.trusted_keys = models.trusted_keys
         self.window_seconds = correlation["window_seconds"]
         self.min_layers = correlation["min_layers"]
         self.alpha = correlation.get("alpha", "auto")
@@ -176,29 +183,37 @@ class DetectionService:
         self._horizon: pd.Timestamp | None = None
         self.max_records = max_records
         self.clock = clock
-        self.classifier = DeviceClassifier(device_classes)
+        self.classifier = models.classifier
         # Layer -> LayerFeatures; models trained with another definition are refused.
-        self.features = dict(features or DEFAULTS)
+        self.features = models.features
         # Class -> layer -> LayerFeatures, for device classes with their own fields.
-        self.class_features = {
-            name: dict(layers)
-            for name, layers in (class_features or {}).items()
-            if name in self.classifier.classes
-        }
+        self.class_features = models.class_features
         # Per layer, the classes whose fields differ: only their own models score them.
-        self._separate = {
-            layer: separate_classes(self.features, self.class_features, layer) for layer in LAYERS
-        }
+        self._separate = models.separate
         # Per (layer, class with its own features there, or None), each source's
         # latest records, to continue history features.
         self._tails: dict[tuple[str, str | None], pd.DataFrame] = {}
         # (layer, class or None) whose records were reported as not scored.
         self._unscored_warned: set[tuple[str, str | None]] = set()
-        self.bundles = {}
+        self.bundles = models.bundles
         # (layer, device class) -> bundle, for classes with a verified model.
-        self.class_bundles: dict[tuple[str, str], dict[str, Any]] = {}
-        # Keyed by (layer, device class or None).
-        self._model_mtimes: dict[tuple[str, str | None], int] = {}
+        self.class_bundles = models.class_bundles
+        # The model generations this service has taken account of (see ModelSet).
+        self._generations: dict[tuple[str, str | None], int] = {}
+        # Sharded detection (see protego_cps.detection.shards): the shard whose
+        # sources this service detects, or None for every source; the fencing
+        # value of its lease, which its writes must still match; and a function
+        # telling which buckets had records of any shard (see _with_silences).
+        self.shard = shard
+        self.fencing = fencing
+        self._activity = activity
+        self.scope = CHECKPOINT_SCOPE if shard is None else checkpoint_scope(shard)
+        # Per (metric name, labels), the gauge values this service would report;
+        # with shards, the instance reports them combined over its shards.
+        self.gauges: dict[tuple[str, tuple[tuple[str, Any], ...]], float] = {}
+        # The lead shard watches whole-layer feeds over every shard's records:
+        # the highest record id per layer at the previous cycle.
+        self._feed_ids: dict[str, int] | None = None
         self.watermarks = {layer: 0 for layer in LAYERS}
         # Highest training record id per layer; such records are never scored.
         self._trained_until = {layer: 0 for layer in LAYERS}
@@ -220,9 +235,6 @@ class DetectionService:
         self._totals: dict[str, Counter[tuple[str, pd.Timestamp]]] = {
             layer: Counter() for layer in LAYERS
         }
-        self._waiting_logged = False
-        # Pickle models of earlier versions already reported as not used.
-        self._legacy_hinted: set[str] = set()
         self._busy_warned = False
         # Layers already warned about coarsely reported readings (see _report_rounding).
         self._rounding_warned: set[str] = set()
@@ -246,177 +258,40 @@ class DetectionService:
         )
         # Layers whose records stop arriving altogether (FEED_LOSS_WINDOWS; see
         # protego_cps.detection.feed); judged on the service's own clock.
-        self._feed = (
-            FeedWatch(feed_loss_windows * self.window_seconds) if feed_loss_windows else None
-        )
+        # With shards, the lead shard's service watches the feeds of all of them.
+        watches_feed = feed_loss_windows and shard in (None, LEAD_SHARD)
+        self._feed = FeedWatch(feed_loss_windows * self.window_seconds) if watches_feed else None
         self._seen_layers: set[str] = set()
 
     # Models
 
     def load_models(self) -> bool:
         """
-        Load any model whose manifest changed since it was last loaded.
-
-        A model that fails verification or does not match its layer is not
-        used. A previously verified model for that layer stays in use, so a
-        tampered or half-written replacement never replaces a good model.
-        When the trusted keys change, models signed by a key that was removed
-        stop being used at once, and every model is verified again.
+        Load any model whose manifest changed since it was last loaded (see ModelSet.load).
         :return: True when every layer has a model.
         """
-        if self.trusted_keys.refresh():
-            self._revoke_untrusted()
-        for layer in LAYERS:
-            bundle = self._load_if_changed(layer, None)
-            if bundle is None:
+        ready = self.models.load()
+        for (layer, device_class), generation in self.models.generations.items():
+            if self._generations.get((layer, device_class)) == generation:
                 continue
-            self.bundles[layer] = bundle
-            metrics.MODEL_LOADED.clear(layer=layer)
-            metrics.MODEL_LOADED.set(1, layer=layer, key_id=bundle["key_id"])
-            trained_at = bundle.get("trained_at")
-            if trained_at:
-                metrics.MODEL_TRAINED.set(
-                    pd.Timestamp(trained_at).tz_localize("UTC").timestamp(), layer=layer
-                )
-        for layer in LAYERS:
-            for device_class in self.classifier.classes:
-                self._load_class_model(layer, device_class)
-        missing = [layer for layer in LAYERS if not self._layer_ready(layer)]
-        ready = not missing
-        if not ready and not self._waiting_logged:
-            logger.warning(
-                "Waiting for models (%s); run `protego-cps train`. Ingestion continues.",
-                ", ".join(missing),
-            )
-            self._waiting_logged = True
-        if ready:
-            self._waiting_logged = False
+            self._generations[(layer, device_class)] = generation
+            # Never score records the model was trained on.
+            self._trained_until[layer] = self.models.trained_until[layer]
+            self.watermarks[layer] = max(self.watermarks[layer], self._trained_until[layer])
+            # A new model may cover what the previous one did not: start afresh.
+            self._outside_warned.discard(layer)
+            self._outside_share[layer].reset()
+            self._gauge(metrics.SOURCES_OUTSIDE_TRAINING, 0, layer=layer)
         return ready
 
-    def _layer_ready(self, layer):
+    def _gauge(self, metric, value, **labels):
         """
-        A layer can be scored with its shared model, or, where classes have
-        their own fields, with one of their models.
+        Set a gauge. With shards, only note the value: the instance reports
+        it combined over its shards (see protego_cps.detection.leases).
         """
-        return layer in self.bundles or any(
-            (layer, name) in self.class_bundles for name in self._separate[layer]
-        )
-
-    def _revoke_untrusted(self):
-        """Stop using models whose signing key is no longer trusted; re-verify all models."""
-        loaded: list[tuple[tuple[str, str | None], dict[str, Any]]] = [
-            ((layer, None), bundle) for layer, bundle in self.bundles.items()
-        ]
-        loaded += list(self.class_bundles.items())
-        for (layer, device_class), bundle in loaded:
-            if bundle["key_id"] in self.trusted_keys:
-                continue
-            name = layer if device_class is None else f"{layer} ({device_class})"
-            logger.error(
-                "Not using %s model any more: its signing key %s was removed from "
-                "MODEL_TRUSTED_KEYS_FILE",
-                name,
-                bundle["key_id"],
-            )
-            metrics.MODEL_REJECTED.inc(layer=layer, reason="revoked")
-            if device_class is None:
-                del self.bundles[layer]
-                metrics.MODEL_LOADED.clear(layer=layer)
-            else:
-                del self.class_bundles[(layer, device_class)]
-                metrics.CLASS_MODEL_LOADED.clear(layer=layer, device_class=device_class)
-        # Models rejected under the old keys may verify under the new ones.
-        self._model_mtimes.clear()
-
-    def _load_if_changed(self, layer, device_class):
-        """
-        Load a model whose manifest changed since it was last seen.
-        :return: The verified bundle, or None when unchanged, missing or rejected.
-        """
-        path = model_path(self.model_dir, layer, device_class)
-        key = (layer, device_class)
-        try:
-            mtime = os.stat(manifest_path(path)).st_mtime_ns
-        except FileNotFoundError:
-            self._hint_legacy(path, layer)
-            return None
-        if self._model_mtimes.get(key) == mtime:
-            return None
-        self._model_mtimes[key] = mtime
-        name = layer if device_class is None else f"{layer} ({device_class})"
-        try:
-            bundle = load_layer_model(
-                layer,
-                path,
-                trusted_keys=self.trusted_keys,
-                device_class=device_class,
-                features=model_features(self.features, self.class_features, layer, device_class),
-            )
-        except FileNotFoundError as e:
-            logger.error("Not using %s model: %s", name, e)
-            metrics.MODEL_REJECTED.inc(layer=layer, reason="missing_model")
-            return None
-        except (ModelIntegrityError, ModelMismatchError) as e:
-            logger.error("Not using %s model: %s", name, e)
-            metrics.MODEL_REJECTED.inc(layer=layer, reason=e.reason)
-            return None
-        # Never score records the model was trained on.
-        trained_until = bundle.get("train_last_id") or 0
-        self._trained_until[layer] = max(self._trained_until[layer], trained_until)
-        self.watermarks[layer] = max(self.watermarks[layer], trained_until)
-        logger.info(
-            "Loaded %s model trained at %s on %s records, signed by key %s",
-            name,
-            bundle.get("trained_at"),
-            bundle.get("train_rows"),
-            bundle["key_id"],
-        )
-        if "training_range" not in bundle:
-            logger.info(
-                "%s model was trained before training ranges were recorded; retrain it to "
-                "report readings outside its training range",
-                name,
-            )
-        # A new model may cover what the previous one did not: start afresh.
-        self._outside_warned.discard(layer)
-        self._outside_share[layer].reset()
-        metrics.SOURCES_OUTSIDE_TRAINING.set(0, layer=layer)
-        return bundle
-
-    def _hint_legacy(self, path, layer):
-        """Say once why a pickle model left by an earlier version is not used."""
-        legacy = path[: -len(MODEL_SUFFIX)] + LEGACY_SUFFIX
-        if legacy in self._legacy_hinted or not os.path.exists(manifest_path(legacy)):
-            return
-        self._legacy_hinted.add(legacy)
-        logger.error(
-            "Not using %s: pickle models are no longer loaded. Run `protego-cps models "
-            "convert` where models are trained, or retrain (see DEPLOYMENT.md, Upgrading)",
-            legacy,
-        )
-        metrics.MODEL_REJECTED.inc(layer=layer, reason="pickle")
-
-    def _load_class_model(self, layer, device_class):
-        key = (layer, device_class)
-        path = model_path(self.model_dir, layer, device_class)
-        if not os.path.exists(manifest_path(path)):
-            # Removed, for example by training when the class had too few records.
-            if self.class_bundles.pop(key, None) is not None:
-                logger.info(
-                    "%s model for device class %s was removed; its sources use the shared model",
-                    layer,
-                    device_class,
-                )
-                metrics.CLASS_MODEL_LOADED.clear(layer=layer, device_class=device_class)
-            self._model_mtimes.pop(key, None)
-            return
-        bundle = self._load_if_changed(layer, device_class)
-        if bundle is not None:
-            self.class_bundles[key] = bundle
-            metrics.CLASS_MODEL_LOADED.clear(layer=layer, device_class=device_class)
-            metrics.CLASS_MODEL_LOADED.set(
-                1, layer=layer, device_class=device_class, key_id=bundle["key_id"]
-            )
+        self.gauges[(metric.name, tuple(sorted(labels.items())))] = value
+        if self.shard is None:
+            metric.set(value, **labels)
 
     # Detection
 
@@ -544,7 +419,7 @@ class DetectionService:
         more = False
         for layer in LAYERS:
             records = self.storage.fetch_records(
-                layer, after_id=self.watermarks[layer], limit=self.max_records
+                layer, after_id=self.watermarks[layer], limit=self.max_records, shard=self.shard
             )
             if records.empty:
                 self._backlog[layer] = False
@@ -556,7 +431,7 @@ class DetectionService:
             more = more or full
             self._absorb(layer, records)
         for layer in LAYERS:
-            metrics.DETECTION_BACKLOG.set(1 if self._backlog[layer] else 0, layer=layer)
+            self._gauge(metrics.DETECTION_BACKLOG, 1 if self._backlog[layer] else 0, layer=layer)
         if more:
             if self._backlog_since is None:
                 self._backlog_since = self._monotonic()
@@ -778,7 +653,7 @@ class DetectionService:
                     100 * change.share,
                     minutes,
                 )
-        metrics.SOURCES_OUTSIDE_TRAINING.set(tracker.reported, layer=layer)
+        self._gauge(metrics.SOURCES_OUTSIDE_TRAINING, tracker.reported, layer=layer)
 
     # Checkpoint
 
@@ -794,6 +669,8 @@ class DetectionService:
             state["linked"] = self._linker.state()
         if self._feed is not None:
             state["feed"] = self._feed.state()
+            if self._feed_ids is not None:
+                state["feed_ids"] = dict(self._feed_ids)
         return {
             "watermarks": dict(self.watermarks),
             "horizon": self._horizon.isoformat() if self._horizon is not None else None,
@@ -840,7 +717,13 @@ class DetectionService:
         up to the horizon were evaluated and are not evaluated again.
         """
         self._restored = True
-        saved = self.storage.load_checkpoint(CHECKPOINT_SCOPE)
+        saved = self.storage.load_checkpoint(self.scope)
+        if saved is None and self.shard is not None:
+            # The first sharded run after a single service: each shard continues
+            # from that service's checkpoint, with its own sources' state.
+            single = self.storage.load_checkpoint(CHECKPOINT_SCOPE)
+            if single is not None:
+                saved = split_checkpoint(single, self.shard)
         if saved is None:
             saved = self._checkpoint_from_findings()
         if saved is None:
@@ -878,6 +761,11 @@ class DetectionService:
         self._restore_silence(state)
         if self._feed is not None and "feed" in state:
             self._feed.restore(state["feed"])
+        if self.shard is not None and isinstance(state.get("feed_ids"), dict):
+            try:
+                self._feed_ids = {layer: int(state["feed_ids"][layer]) for layer in LAYERS}
+            except (KeyError, TypeError, ValueError):
+                self._feed_ids = None
         if self._linker.lookback and same_windows and "linked" in state:
             if not self._linker.restore(state["linked"]):
                 logger.warning(
@@ -899,6 +787,7 @@ class DetectionService:
                     after_id=after,
                     max_id=self.watermarks[layer],
                     limit=self.max_records,
+                    shard=self.shard,
                 )
                 if records.empty:
                     break
@@ -923,7 +812,7 @@ class DetectionService:
         if self._silence.restore(state["silence"]):
             silent = {layer: self._silence.silent(layer) for layer in LAYERS}
             for layer, count in silent.items():
-                metrics.SOURCES_SILENT.set(count, layer=layer)
+                self._gauge(metrics.SOURCES_SILENT, count, layer=layer)
             logger.info("Resumed silence tracking: sources silent now %s", silent)
 
     def _rebuild_repeats(self, before):
@@ -958,6 +847,7 @@ class DetectionService:
                         max_id=self.watermarks[layer],
                         before=before.to_pydatetime(),
                         max_sources=MAX_HISTORY_SOURCES,
+                        shard=self.shard,
                     )
                 ]
             count = 0
@@ -984,6 +874,7 @@ class DetectionService:
                 after_id=after,
                 max_id=self.watermarks[layer],
                 limit=min(self.max_records, REPEAT_REBUILD_RECORDS - fetched),
+                shard=self.shard,
             )
             if records.empty:
                 return
@@ -1042,6 +933,7 @@ class DetectionService:
                     max_id=self.watermarks[layer],
                     before=before.to_pydatetime(),
                     max_sources=MAX_HISTORY_SOURCES,
+                    shard=self.shard,
                 )
                 if group is not None:
                     sources = tail["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
@@ -1093,10 +985,10 @@ class DetectionService:
             if self._backlog[layer] and layer in self._scored_until
         ]
         if not behind or not self.backlog_max_seconds:
-            metrics.DETECTION_LAG.set(0)
+            self._gauge(metrics.DETECTION_LAG, 0)
             return clock_cutoff
         scored_cutoff = min(behind).to_pydatetime() - window
-        metrics.DETECTION_LAG.set(max((clock_cutoff - scored_cutoff).total_seconds(), 0.0))
+        self._gauge(metrics.DETECTION_LAG, max((clock_cutoff - scored_cutoff).total_seconds(), 0.0))
         now = self._monotonic()
         lasting = now - (self._backlog_since if self._backlog_since is not None else now)
         if lasting > self.backlog_max_seconds:
@@ -1245,7 +1137,19 @@ class DetectionService:
             for (source, bucket), n in counts.items():
                 if n:
                     present[layer].setdefault(pd.Timestamp(bucket), set()).add(str(source))
-        started, ended = self._silence.update(present, horizon)
+        delivered = None
+        if self._activity is not None:
+            # This shard's records alone would take a bucket in which none of its
+            # sources sent anything for an outage, and miss a source that went
+            # silent in every layer; other shards' records say otherwise.
+            local = [b for by_bucket in present.values() for b in by_bucket]
+            after = self._silence.done
+            if after is None and local:
+                after = min(local) - pd.Timedelta(seconds=self.hop)
+            until = horizon if horizon is not None else max(local, default=None)
+            if after is not None and until is not None and until > after:
+                delivered = self._activity(after, until)
+        started, ended = self._silence.update(present, horizon, delivered)
         for s in started:
             metrics.SOURCE_SILENCES.inc(layer=s.layer)
             logger.warning(
@@ -1263,7 +1167,7 @@ class DetectionService:
                 s.end.isoformat() if s.end is not None else "",
             )
         for layer in LAYERS:
-            metrics.SOURCES_SILENT.set(self._silence.silent(layer), layer=layer)
+            self._gauge(metrics.SOURCES_SILENT, self._silence.silent(layer), layer=layer)
 
         window = pd.Timedelta(seconds=self.window_seconds)
         known = {(f["source_id"], f["window_start"]) for f in findings}
@@ -1390,9 +1294,10 @@ class DetectionService:
         outcomes = self.storage.save_cycle(
             [{"layer": ",".join(f["layers"]), "details": f} for f in findings],
             checkpoint,
-            CHECKPOINT_SCOPE,
+            self.scope,
             merge=self._merge,
             incident_gap_seconds=self.incident_gap_seconds,
+            fence=None if self.shard is None else (self.shard, self.fencing),
         )
         self._saved_checkpoint = checkpoint
         reported = []
@@ -1455,13 +1360,24 @@ class DetectionService:
         """This cycle's losses and recoveries of whole layers' feeds (see detection.feed)."""
         if self._feed is None:
             return []
-        events = self._feed.update(self._seen_layers, self.clock())
+        seen = self._seen_layers
+        if self.shard is not None:
+            # This shard's records say nothing of the others': a layer is fed
+            # when any shard's records grew since the previous cycle. Without a
+            # previous count (first cycle), nothing is judged yet.
+            ids = self.storage.max_record_ids()
+            previous = self._feed_ids
+            self._feed_ids = {layer: int(ids.get(layer, 0)) for layer in LAYERS}
+            if previous is None:
+                return []
+            seen = {layer for layer in LAYERS if self._feed_ids[layer] > previous[layer]}
+        events = self._feed.update(seen, self.clock())
         for event in events:
             if event["kind"] == "feed_lost":
                 metrics.FEED_LOSSES.inc(layer=event["layers"][0])
         lost = set(self._feed.lost_layers())
         for layer in LAYERS:
-            metrics.FEED_LOST.set(1 if layer in lost else 0, layer=layer)
+            self._gauge(metrics.FEED_LOST, 1 if layer in lost else 0, layer=layer)
         return events
 
     def run_until_caught_up(self, flush: bool = False) -> list[dict[str, Any]]:

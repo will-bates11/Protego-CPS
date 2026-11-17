@@ -253,6 +253,28 @@ DETECTION_LAG = gauge(
     "How far window closing is held behind the clock while catching up; 0 when caught up.",
 )
 DETECTION_CYCLES = counter("protego_detection_cycles_total", "Detection cycles completed.")
+SHARDS_OWNED = gauge(
+    "protego_detection_shards_owned", "Shards of the sources this detection instance detects."
+)
+UNOWNED_SHARDS = gauge(
+    "protego_unowned_shards",
+    "Shards no detection instance has held for longer than two lease periods; their "
+    "sources are not being detected.",
+)
+DETECTION_INSTANCES = gauge(
+    "protego_detection_instances", "Detection instances running, as last seen by this one."
+)
+LEASES_LOST = counter(
+    "protego_detection_leases_lost_total",
+    "Shards this instance lost to another because its lease expired.",
+)
+LEASE_FAILURES = counter(
+    "protego_detection_lease_failures_total", "Lease renewals that failed (database errors)."
+)
+LAST_LEASE_RENEWAL = gauge(
+    "protego_detection_last_lease_renewal_timestamp_seconds",
+    "Unix time this detection instance last renewed its leases.",
+)
 LAST_CYCLE = gauge(
     "protego_last_detection_cycle_timestamp_seconds",
     "Unix time of the last completed detection cycle.",
