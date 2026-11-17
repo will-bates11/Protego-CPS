@@ -577,6 +577,66 @@ def test_a_subset_of_configurations_reports_the_full_runs_numbers(hai_fixture):
         evaluate_dataset(dataset, DETECTION, {"alpha": "auto"}, configurations=("nope",))
 
 
+@pytest.mark.parametrize("configuration", ["per_record", "dynamics", "plant_dynamics"])
+def test_records_built_in_chunks_equal_the_whole(hai_fixture, configuration):
+    """Each piece carries the earlier records its history needs (#108)."""
+    from protego_cps.detection import dataset_evaluation as de
+
+    dataset = hai.load(str(hai_fixture))
+    for source, features in model_definitions(dataset, configuration, 20).items():
+        for frame in (dataset.train, dataset.test.reset_index(drop=True)):
+            whole = de._records(frame, source, features)
+            # Pieces smaller than the history (lags up to 30, rolling 20) and
+            # boundaries inside and across the dataset's files.
+            for size in (7, 25, 1000, 2999, 3001):
+                pieces = list(de._chunks(frame, source, features, size))
+                assert len(pieces) == -(-len(frame) // size)
+                pd.testing.assert_frame_equal(pd.concat(pieces), whole)
+            # Sampled in pieces, as the whole was sampled before.
+            positions = np.linspace(0, len(whole) - 1, 500).round().astype(int)
+            sampled = de._sampled_records(frame, source, features, 500)
+            pd.testing.assert_frame_equal(sampled, whole.iloc[positions])
+            assert de._sampled_records(frame, source, features, 10**9).equals(whole)
+
+
+def test_rolling_features_are_built_whole(hai_fixture):
+    """Their rounding depends on every earlier record (#109), so pieces would differ."""
+    from protego_cps.detection import dataset_evaluation as de
+
+    dataset = hai.load(str(hai_fixture))
+    for configuration in ("history", "per_stage", "device_classes"):
+        for source, features in model_definitions(dataset, configuration, 20).items():
+            (whole,) = de._chunks(dataset.train, source, features, 50)
+            pd.testing.assert_frame_equal(whole, de._records(dataset.train, source, features))
+
+
+def test_frames_with_missing_readings_are_built_whole(hai_fixture):
+    from protego_cps.detection import dataset_evaluation as de
+
+    dataset = hai.load(str(hai_fixture))
+    source, features = next(iter(model_definitions(dataset, "dynamics", 20).items()))
+    frame = dataset.train.copy()
+    frame.loc[frame.index[100], features.fields[0]] = np.nan
+    (whole,) = de._chunks(frame, source, features, 50)
+    pd.testing.assert_frame_equal(whole, de._records(frame, source, features))
+
+
+def test_reports_do_not_depend_on_the_chunk_size(hai_fixture, monkeypatch):
+    from protego_cps.detection import dataset_evaluation as de
+
+    dataset = hai.load(str(hai_fixture))
+    configurations = ("per_record", "per_stage", "dynamics", "plant_dynamics")
+    monkeypatch.setattr(de, "CHUNK_RECORDS", 10**9)
+    whole = evaluate_dataset(
+        dataset, DETECTION, {"alpha": "auto"}, train_max_records=4000, configurations=configurations
+    )
+    monkeypatch.setattr(de, "CHUNK_RECORDS", 37)
+    chunked = evaluate_dataset(
+        dataset, DETECTION, {"alpha": "auto"}, train_max_records=4000, configurations=configurations
+    )
+    assert chunked == whole
+
+
 def test_configuration_names_are_one_list():
     from protego_cps.detection import dataset_configurations, dataset_evaluation
 

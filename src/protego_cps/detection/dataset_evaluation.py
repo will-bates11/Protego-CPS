@@ -169,27 +169,90 @@ def model_definitions(
     raise ValueError(f"Unknown configuration {configuration!r}")
 
 
-def _records(frame: pd.DataFrame, source: str, features: LayerFeatures) -> pd.DataFrame:
-    """One source's records, with history computed within each file (segment)."""
+def _records(
+    frame: pd.DataFrame,
+    source: str,
+    features: LayerFeatures,
+    start: int = 0,
+    stop: int | None = None,
+) -> pd.DataFrame:
+    """
+    One source's records, with history computed within each file (segment).
+    :param start: With stop, only frame's rows start to stop (by position),
+        with the ids and index labels (their positions) they have in the whole
+        frame; history then sees only these rows.
+    """
+    stop = len(frame) if stop is None else stop
+    part = frame.iloc[start:stop]
     records = pd.DataFrame(
         {
-            "id": np.arange(1, len(frame) + 1),
-            "timestamp": frame["timestamp"].to_numpy(),
-            "source_id": source + "@" + frame["segment"].astype(str).to_numpy(),
-        }
+            "id": np.arange(start + 1, stop + 1),
+            "timestamp": part["timestamp"].to_numpy(),
+            "source_id": source + "@" + part["segment"].astype(str).to_numpy(),
+        },
+        index=pd.RangeIndex(start, stop),
     )
     for field in features.fields:
-        records[field] = frame[field].to_numpy(dtype=float)
+        records[field] = part[field].to_numpy(dtype=float)
     if features.history:
         records = add_history(records, LAYER, features)
     return records
 
 
-def _sample(records: pd.DataFrame, limit: int) -> pd.DataFrame:
-    """At most `limit` records, evenly spaced, so every period of training is represented."""
-    if len(records) <= limit:
-        return records
-    return records.iloc[np.linspace(0, len(records) - 1, limit).round().astype(int)]
+# Records whose features are built and scored at once. History features of
+# every tag over a whole split (HAI's training split has 921,603 records) and
+# their scoring set the evaluation's peak memory (#108); in chunks it stays
+# bounded, with the same results.
+CHUNK_RECORDS = 50_000
+
+
+def _chunks(frame: pd.DataFrame, source: str, features: LayerFeatures, size: int | None = None):
+    """
+    _records(frame, source, features) in consecutive pieces of at most `size`
+    records, each identical to the same rows of the whole.
+
+    History features look back at most history_depth() records of the same
+    source, so each piece is built with that many earlier records before it,
+    which are then dropped. Lags fall back to a source's first known value,
+    which a piece may not see when readings are missing; a frame with missing
+    readings is therefore built whole. So is a definition with rolling means or
+    standard deviations: pandas updates them record by record, so their
+    rounding depends on every earlier record of the source, and pieces would
+    give slightly different values from a whole split (#109); the published
+    figures were measured on whole splits.
+    """
+    size = size or CHUNK_RECORDS
+    depth = features.history_depth() if features.history else 0
+    rolling = any(kind in ("rolling_mean", "rolling_std") for kind, _ in features.history)
+    whole = (
+        len(frame) <= size
+        or rolling
+        or frame[list(features.fields)].isna().to_numpy().any()
+        and bool(features.history)
+    )
+    if whole:
+        yield _records(frame, source, features)
+        return
+    for start in range(0, len(frame), size):
+        stop = min(start + size, len(frame))
+        records = _records(frame, source, features, max(0, start - depth), stop)
+        yield records.loc[start:]
+
+
+def _sample_positions(length: int, limit: int) -> np.ndarray:
+    """At most `limit` positions, evenly spaced, so every period of training is represented."""
+    if length <= limit:
+        return np.arange(length)
+    return np.linspace(0, length - 1, limit).round().astype(int)
+
+
+def _sampled_records(
+    frame: pd.DataFrame, source: str, features: LayerFeatures, limit: int
+) -> pd.DataFrame:
+    """The training records of _records, sampled to at most `limit`, built in chunks."""
+    positions = _sample_positions(len(frame), limit)
+    kept = [part[part.index.isin(positions)] for part in _chunks(frame, source, features)]
+    return pd.concat(kept) if len(kept) > 1 else kept[0]
 
 
 def _overlaps(finding, start, end):
@@ -357,20 +420,21 @@ def evaluate_configuration(
             len(features.fields),
             len(features.feature_names(LAYER)),
         )
-        train = _sample(_records(dataset.train, source, features), train_max_records)
+        train = _sampled_records(dataset.train, source, features, train_max_records)
         pipeline, calibration = fit_layer(LAYER, detection, train, features)
-        records = _records(test, source, features)
-        scored = score_records(pipeline, records)
+        trained_range = training_range(LAYER, train, features)
+        scored_chunks, outside_chunks = [], []
+        for records in _chunks(test, source, features):
+            scored_chunks.append(score_records(pipeline, records))
+            outside_chunks.append(outside_training(records, trained_range).any(axis=1))
+        scored = pd.concat(scored_chunks) if len(scored_chunks) > 1 else scored_chunks[0]
         flagged |= scored["is_anomaly"].to_numpy(dtype=bool)
-        model_outside = np.asarray(
-            outside_training(records, training_range(LAYER, train, features)).any(axis=1),
-            dtype=bool,
-        )
+        model_outside = np.asarray(np.concatenate(outside_chunks), dtype=bool)
         outside |= model_outside
         # Normal data only: warnings there are about operation, not attacks. A
         # deployed service sees each stage as one source over time, across the
         # dataset's files, so the replay does too.
-        replay = records[normal].assign(source_id=source)
+        replay = scored[normal].assign(source_id=source)
         sources += 1
         warned += len(warned_sources(replay, model_outside[normal], warn_minutes * 60, warn_share))
         scored_parts.append(scored)
