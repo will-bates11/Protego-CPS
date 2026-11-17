@@ -204,6 +204,70 @@ def test_rolling_std_and_missing_timestamps():
     assert history["interval_seconds"].isna().all()
 
 
+ROLLING = LayerFeatures(fields=("level",), history=(("rolling_mean", 20), ("rolling_std", 20)))
+
+
+def _direct(values, size):
+    """Each window's mean and population deviation, computed on its own values."""
+    means = [np.nan] * (size - 1) + [
+        np.mean(values[i - size + 1 : i + 1]) for i in range(size - 1, len(values))
+    ]
+    stds = [np.nan] * (size - 1) + [
+        np.std(values[i - size + 1 : i + 1]) for i in range(size - 1, len(values))
+    ]
+    return np.array(means), np.array(stds)
+
+
+def test_rolling_features_depend_on_their_window_only():
+    """A long varying stretch must not leave rounding in later windows (#109)."""
+    rng = np.random.default_rng(0)
+    varying = rng.normal(250.0, 40.0, 50_000)
+    constant = np.full(200, 251.3)
+    values = np.concatenate([varying, constant, rng.normal(250.0, 0.001, 200)])
+    frame = pd.DataFrame({"level": values, "source_id": "tank-1"})
+    history = add_history(frame, "sensor", ROLLING)
+    means, stds = _direct(values, 20)
+    np.testing.assert_allclose(history["level_mean_20"], means, rtol=1e-9, equal_nan=True)
+    np.testing.assert_allclose(history["level_std_20"], stds, rtol=1e-9, atol=1e-12, equal_nan=True)
+    # The constant stretch is exactly constant: deviation 0, mean the value.
+    stretch = slice(50_000 + 19, 50_000 + 200)
+    assert (history["level_std_20"].to_numpy()[stretch] == 0.0).all()
+    assert (history["level_mean_20"].to_numpy()[stretch] == 251.3).all()
+
+
+def test_rolling_features_are_the_same_from_any_starting_point():
+    """Training sees whole windows, the service short batches: same values for the same records."""
+    rng = np.random.default_rng(1)
+    values = np.concatenate([rng.normal(10.0, 3.0, 5_000), np.full(100, 7.25)])
+    frame = pd.DataFrame({"level": values, "source_id": "tank-1"})
+    whole = add_history(frame, "sensor", ROLLING)
+    tail = add_history(frame.iloc[-150:], "sensor", ROLLING)
+    for column in ("level_mean_20", "level_std_20"):
+        np.testing.assert_array_equal(
+            whole[column].to_numpy()[-131:], tail[column].to_numpy()[-131:]
+        )
+
+
+def test_rolling_windows_stay_within_a_source_and_skip_missing_readings():
+    frame = pd.DataFrame(
+        {
+            "level": [1.0, 2.0, 3.0, 10.0, 20.0, np.nan, 40.0, 50.0, 60.0],
+            "source_id": ["a", "a", "a", "b", "b", "b", "b", "b", "b"],
+        }
+    )
+    three = LayerFeatures(fields=("level",), history=(("rolling_mean", 3), ("rolling_std", 3)))
+    history = add_history(frame, "sensor", three)
+    # a: one full window; b: windows with the missing reading are NaN.
+    means = history["level_mean_3"].to_numpy()
+    assert np.isnan(means[:2]).all() and means[2] == pytest.approx(2.0)
+    assert np.isnan(means[3:8]).all() and means[8] == pytest.approx(50.0)
+    stds = history["level_std_3"].to_numpy()
+    assert stds[2] == pytest.approx(np.std([1.0, 2.0, 3.0])) and np.isnan(stds[7])
+    # A source with fewer records than the window gets NaN only.
+    short = add_history(frame.iloc[:2], "sensor", three)
+    assert short["level_mean_3"].isna().all() and short["level_std_3"].isna().all()
+
+
 def test_derive_features_uses_precomputed_history():
     frame = _records([(0, 1.0, 2.0), (1, 3.0, 2.0)])
     enriched = add_history(frame, "sensor", CUSTOM)
