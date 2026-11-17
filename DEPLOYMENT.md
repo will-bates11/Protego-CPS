@@ -39,6 +39,21 @@ docker compose --profile train run --rm trainer
 # Then let the generator send anomalies too (1% of rounds by default)
 docker compose --profile testdata up -d
 
+# See what detection found: the latest findings and incidents, read-only
+# (more in "Viewing findings and incidents"), and the alerts as they are published
+docker compose exec -T -e PGOPTIONS='-c default_transaction_read_only=on' postgres \
+  sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT anomaly_details->>'window_start' AS window_start,
+       coalesce(anomaly_details->>'source_id', '(feed)') AS source,
+       anomaly_details->>'severity' AS severity, anomaly_layer AS layers
+FROM cps_data.anomalies ORDER BY id DESC LIMIT 20;
+SELECT left(incident_id, 12) AS incident, source_id, severity, findings, last_window_end
+FROM cps_data.incidents ORDER BY last_window_end DESC LIMIT 20;
+SQL
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic cps_alerts --from-beginning \
+  --formatter-property print.key=true
+
 # Optionally delete data older than RETENTION_DAYS (set it in .env), hourly
 docker compose --profile retention up -d
 
@@ -478,6 +493,53 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
 Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY` and those not alerted on, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; incidents are in `cps_data.incidents`.
 
 The same alerts can also go to a SIEM over syslog and to a threat-intelligence platform as STIX 2.1, below. Each destination is a further exporter over the same stored alerts, with its own delivery records (`exporter` `syslog` or `stix`): each gets the at-least-once delivery, ordering, backoff, `ALERT_MAX_AGE_HOURS` expiry and per-exporter metrics described above, and a slow or unreachable destination never holds back another, or detection. `ALERT_MIN_SEVERITY` applies to all of them, and each exports only alertable findings: those that open or escalate an incident, and feed events.
+
+### Viewing findings and incidents
+
+Findings and incidents are in PostgreSQL (`cps_data.anomalies`, one row per finding with the alert fields in `anomaly_details`, and `cps_data.incidents`), and alerts go to the alert topic and any configured exporter. In the compose stack, run these queries inside the PostgreSQL container, in a read-only session, so a mistyped statement cannot change anything (the container's superuser is the database owner):
+
+```bash
+docker compose exec -T -e PGOPTIONS='-c default_transaction_read_only=on' postgres \
+  sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' < findings.sql
+```
+
+The latest findings (`findings.sql`), feed events included:
+
+```sql
+SELECT anomaly_details->>'window_start' AS window_start,
+       coalesce(anomaly_details->>'source_id', '(feed)') AS source,
+       anomaly_details->>'kind' AS kind,
+       anomaly_details->>'severity' AS severity,
+       anomaly_details->>'correlated' AS correlated,
+       anomaly_layer AS layers,
+       revision,
+       left(incident_id, 12) AS incident
+FROM cps_data.anomalies
+ORDER BY id DESC
+LIMIT 20;
+```
+
+The latest incidents:
+
+```sql
+SELECT left(incident_id, 12) AS incident, source_id, severity, correlated,
+       findings, first_window_start, last_window_end
+FROM cps_data.incidents
+ORDER BY last_window_end DESC
+LIMIT 20;
+```
+
+`SELECT jsonb_pretty(anomaly_details) FROM cps_data.anomalies WHERE finding_id = '...'` shows one finding in full: the fields of the alert format below, including the per-layer counts and the ids of its anomalous records. Outside compose, connect as a role that can read findings (`protego_detect`'s members can; see "Database roles") and keep the session read-only the same way.
+
+The alerts published to the alert topic (`ALERT_TOPIC`, `cps_alerts` in compose), from the first one on, keyed by source; it waits for new ones until stopped with Ctrl-C:
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic cps_alerts --from-beginning \
+  --formatter-property print.key=true
+```
+
+Only findings of at least `ALERT_MIN_SEVERITY` that open or escalate an incident are published (see "Alerts"), so the topic holds fewer entries than the table. With `docker-compose.tls.yml`, the broker's plaintext listener is `127.0.0.1:9095` inside its container; use `--bootstrap-server 127.0.0.1:9095` there.
 
 ### Syslog and CEF
 

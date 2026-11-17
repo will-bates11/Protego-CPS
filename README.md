@@ -66,7 +66,7 @@ docker compose up -d
 docker compose logs -f protego-cps
 ```
 
-Then train once enough data has been ingested: `docker compose --profile train run --rm trainer`. The detection service picks up the models automatically.
+Then train once enough data has been ingested: `docker compose --profile train run --rm trainer`. The detection service picks up the models automatically. DEPLOYMENT.md ("Viewing findings and incidents") shows how to see what it finds: read-only queries for the latest findings and incidents, and a consumer for the alert topic.
 
 **See [DEPLOYMENT.md](DEPLOYMENT.md) for comprehensive production deployment instructions.**
 
