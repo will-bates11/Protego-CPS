@@ -1372,9 +1372,21 @@ Limits: without an export, reproduction needs the training records still stored,
 ### Availability and Scaling
 
 1. **One detection service per database.** Each `protego-cps detect` instance scores every newly stored record, so a second instance would duplicate every finding and alert. Run exactly one, under a supervisor that restarts it (the compose stack uses `restart: unless-stopped`; the service exits with status 1 on consumer or storage failures so it gets restarted).
-2. **Ingestion throughput**: run ingestion separately from detection. Start the detection instance with `protego-cps detect --no-ingest` and one or more `protego-cps ingest` processes (see "Running ingestion separately"). Ingestion processes share the consumer group, so Kafka divides each topic's partitions between them: give each topic at least as many partitions as processes consuming it, since processes beyond the partition count stay idle. Raising `INGEST_BATCH_SIZE` also increases throughput.
-3. **Kafka**: run at least three brokers with replication for fault tolerance. The consumers use one consumer group, so multiple partitions per topic are consumed correctly.
-4. **PostgreSQL**: use a replicated primary with backups (see "Backup"), and set `RETENTION_DAYS` so tables do not grow without bound.
+2. **Detection throughput** (#41): one detection instance keeps up with roughly 1,000 to 1,500 sources at the default `DETECT_INTERVAL_SECONDS` of 30. A cycle's time grows with the number of sources more than with the number of records, at about 6 ms per source, so many sources sending little cost more than few sources sending much. Measured with `scripts/benchmark_detection.py` (below), which drives the real detection service on synthetic data with the default `deviation` detector and times only its catch-up after each 60-second window (fetching, history, scoring, correlation, storing findings), on 4 cores of an Intel Xeon at 2.1 GHz, Python 3.12, with PostgreSQL 18 in a container on the same host:
+
+   | Sources x records per source per window, each layer | Records per second per layer, in memory | PostgreSQL | Median cycle, PostgreSQL |
+   |---|---|---|---|
+   | 10 x 60 | 6,300 | 5,100 | 0.12 s |
+   | 100 x 12 | 3,100 | 3,100 | 0.36 s |
+   | 100 x 60 | 12,200 | 11,000 | 0.52 s |
+   | 1000 x 5 | 1,600 | 1,600 | 3.1 s |
+   | 1000 x 12 | 1,900 | 1,900 | 6.3 s |
+   | 3000 x 5 | 870 | 770 | 19.7 s |
+
+   At 1,000 sources and more, sliding windows cost about 15 to 20% more, and history features (`delta`, `rolling_mean`, `rolling_std`) and device classes 10% or less; in the smaller cases each of the three varied by up to about 20%, within the noise of cycles under half a second. Peak memory stayed below 0.6 GB. At 3,000 sources one cycle takes about a third of the 60 s window it scores: detection still keeps up, but with less room for a burst or a slower host, and cycles longer than `DETECT_INTERVAL_SECONDS` delay findings. The figures depend on the host; measure on yours with `DB_MOCK=true python scripts/benchmark_detection.py` (in memory) or with `--postgres` and `TEST_DB_*` set (this drops and recreates the `cps_data` schema of that database, so use a scratch one). Spreading sources over several detection instances is not implemented yet (see item 1).
+3. **Ingestion throughput**: run ingestion separately from detection. Start the detection instance with `protego-cps detect --no-ingest` and one or more `protego-cps ingest` processes (see "Running ingestion separately"). Ingestion processes share the consumer group, so Kafka divides each topic's partitions between them: give each topic at least as many partitions as processes consuming it, since processes beyond the partition count stay idle. Raising `INGEST_BATCH_SIZE` also increases throughput.
+4. **Kafka**: run at least three brokers with replication for fault tolerance. The consumers use one consumer group, so multiple partitions per topic are consumed correctly.
+5. **PostgreSQL**: use a replicated primary with backups (see "Backup"), and set `RETENTION_DAYS` so tables do not grow without bound.
 
 ### Monitoring and Logging
 
