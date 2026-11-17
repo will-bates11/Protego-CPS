@@ -18,7 +18,13 @@ from protego_cps import metrics, synthetic
 from protego_cps.detection import service as service_module
 from protego_cps.detection.anomaly_detection import model_path, train_layer
 from protego_cps.detection.correlation import hop_seconds
-from protego_cps.detection.leases import BucketActivity, ShardedDetection, fair_share
+from protego_cps.detection.leases import (
+    BucketActivity,
+    ShardedDetection,
+    StartRefused,
+    fair_share,
+    refuse_beside_single_service,
+)
 from protego_cps.detection.model_set import ModelSet
 from protego_cps.detection.service import CHECKPOINT_SCOPE, DetectionService
 from protego_cps.detection.shards import (
@@ -609,3 +615,60 @@ def test_postgres_shard_function_matches_python(postgres):
         return dict(cur.fetchall())
 
     assert postgres[0]._run(shards) == {name: shard_of(name) for name in names}
+
+
+# Upgrading from a single detection service (issue #110)
+
+
+def test_sharded_detection_refuses_to_start_beside_a_running_single_service():
+    storage = MockStorage()
+    storage.checkpoint_saved[CHECKPOINT_SCOPE] = T0
+
+    def still_running(seconds):
+        # The earlier version saves its checkpoint again while we wait.
+        storage.checkpoint_saved[CHECKPOINT_SCOPE] = T0 + timedelta(seconds=seconds)
+
+    with pytest.raises(StartRefused, match="earlier version is still running"):
+        refuse_beside_single_service(storage, 65, sleep=still_running)
+
+
+def test_sharded_detection_starts_once_the_single_service_stopped():
+    storage = MockStorage()
+    storage.checkpoint_saved[CHECKPOINT_SCOPE] = T0
+    waited = []
+    refuse_beside_single_service(storage, 65, sleep=waited.append)
+    assert waited == [65]
+
+
+def test_the_check_is_skipped_when_it_cannot_apply():
+    def never(seconds):
+        raise AssertionError("must not wait")
+
+    # A new database, or one sharded detection already runs on.
+    refuse_beside_single_service(MockStorage(), 65, sleep=never)
+    storage = MockStorage()
+    storage.checkpoint_saved[CHECKPOINT_SCOPE] = T0
+    storage.checkpoint_saved[checkpoint_scope(3)] = T0
+    refuse_beside_single_service(storage, 65, sleep=never)
+
+
+def test_an_instance_passing_the_check_meanwhile_lets_the_others_start():
+    storage = MockStorage()
+    storage.checkpoint_saved[CHECKPOINT_SCOPE] = T0
+
+    def another_instance_started(seconds):
+        # Another sharded instance passed and saved its first shard, which
+        # also leaves the old checkpoint row as it was; nothing is refused.
+        storage.checkpoint_saved[checkpoint_scope(0)] = T0 + timedelta(seconds=1)
+
+    refuse_beside_single_service(storage, 65, sleep=another_instance_started)
+
+
+@pytest.mark.integration
+def test_checkpoint_times_on_postgres(postgres):
+    store = postgres[0]
+    assert store.checkpoint_times() == {}
+    store.save_cycle([], {"watermarks": {}, "horizon": None, "state": {}}, CHECKPOINT_SCOPE)
+    first = store.checkpoint_times()[CHECKPOINT_SCOPE]
+    store.save_cycle([], {"watermarks": {"sensor": 1}, "horizon": None, "state": {}}, "default")
+    assert store.checkpoint_times()[CHECKPOINT_SCOPE] >= first

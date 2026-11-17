@@ -64,7 +64,11 @@ from protego_cps.detection.evaluation import (
     evaluate_history,
     evaluate_windowing,
 )
-from protego_cps.detection.leases import ShardedDetection
+from protego_cps.detection.leases import (
+    ShardedDetection,
+    StartRefused,
+    refuse_beside_single_service,
+)
 from protego_cps.detection.model_set import ModelSet
 from protego_cps.detection.service import DetectionService
 from protego_cps.detection.stix_export import StixDirectory, StixExporter, TaxiiCollection
@@ -656,6 +660,11 @@ async def detect_forever(
     """
     sharded = None
     if service is None:
+        # Two detection intervals: an earlier version still running saves its
+        # checkpoint at least once in that time.
+        await asyncio.to_thread(
+            refuse_beside_single_service, storage, 2 * SERVICE["detect_interval_seconds"] + 5
+        )
         service = sharded = _sharded(storage, trusted_keys)
         await asyncio.to_thread(sharded.start)
     # Work that is not per source runs once among instances.
@@ -734,7 +743,7 @@ async def _serve(name, status, run):
         for error in group.exceptions:
             logger.error("%s failed: %s: %s", name, type(error).__name__, error)
         return EXIT_FAILURE
-    except OSError as e:
+    except (OSError, StartRefused) as e:
         logger.error("%s could not start: %s", name, e)
         return EXIT_FAILURE
     finally:

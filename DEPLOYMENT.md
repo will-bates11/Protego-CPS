@@ -330,7 +330,7 @@ Several `protego-cps detect --no-ingest` instances can share one database, for a
 
 A single instance holds all 16 shards. Each shard's detection has a fixed cost per cycle beyond the work on its records; see "Availability and Scaling" for the measured cost.
 
-Upgrading from a version with one detection service: stop it before starting the new version, since the old version knows nothing of leases. Migration 0008 adds the shard function, the indexes and the lease tables; building the indexes reads every record and blocks storing records until done (minutes on hundreds of millions of rows). Each shard starts from the single service's checkpoint with the state of its own sources, so nothing is reported again.
+Upgrading from a version with one detection service: stop it before starting the new version, since the old version knows nothing of leases. A new instance checks: on the first sharded start (no shard has a checkpoint yet), it watches the single service's checkpoint for two `DETECT_INTERVAL_SECONDS` plus 5 seconds, and if it is saved again meanwhile, logs that an earlier version is still running and exits with status 1, so its supervisor retries until the old service is stopped. A single service that is waiting for models saves nothing and is not noticed. Migration 0008 adds the shard function, the lease tables and an index per record table; the indexes are built with `CREATE INDEX CONCURRENTLY`, so ingestion keeps storing records while they are built (minutes on hundreds of millions of rows). Each shard starts from the single service's checkpoint with the state of its own sources, so nothing is reported again.
 
 ### Running ingestion separately
 
@@ -642,7 +642,7 @@ services:
 
 ## Schema migrations
 
-The database schema is defined by numbered SQL migrations shipped with the application (`src/protego_cps/storage/migrations/`). `protego-cps migrate` applies any that are missing and records them in `cps_data.schema_migrations`. Each migration runs in its own transaction under a PostgreSQL advisory lock, so services starting at the same time apply it exactly once. Databases created by the earlier `database_setup.sql` script are adopted: the baseline migration only creates what is missing.
+The database schema is defined by numbered SQL migrations shipped with the application (`src/protego_cps/storage/migrations/`). `protego-cps migrate` applies any that are missing and records them in `cps_data.schema_migrations`. One process at a time applies migrations, holding a PostgreSQL advisory lock for the whole run while the others wait for it, so services starting at the same time apply each migration exactly once. Each migration runs in its own transaction, except one whose first line is `-- protego: no-transaction` (0008), which runs statement by statement so that it can build indexes concurrently, without blocking writes; each of its statements can run again if the migration stops part way, and an index left invalid by a failed build is built again. Databases created by the earlier `database_setup.sql` script are adopted: the baseline migration only creates what is missing.
 
 By default `protego-cps detect` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, use the database roles below, set `DB_AUTO_MIGRATE=false` for the services, and run `protego-cps migrate` as the migrator during deployments.
 
