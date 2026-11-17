@@ -9,6 +9,7 @@ commands that use it.
 
 import argparse
 
+from protego_cps.cli import view
 from protego_cps.detection.adversarial_scenarios import SCENARIOS
 from protego_cps.layers import LAYERS
 
@@ -39,6 +40,47 @@ def _positive_int(value):
     if number < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
     return number
+
+
+def _limit(value):
+    number = int(value)
+    if not 1 <= number <= view.MAX_LIMIT:
+        raise argparse.ArgumentTypeError(f"must be 1 to {view.MAX_LIMIT}")
+    return number
+
+
+def _since(value):
+    try:
+        return view.parse_since(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def _source(value):
+    if not value or len(value) > 255:
+        raise argparse.ArgumentTypeError("must be 1 to 255 characters")
+    return value
+
+
+def _view_arguments(parser, noun):
+    parser.add_argument(
+        "--limit",
+        type=_limit,
+        default=20,
+        help=f"show at most this many, newest first (1 to {view.MAX_LIMIT}, default 20)",
+    )
+    parser.add_argument(
+        "--since",
+        type=_since,
+        metavar="AGE_OR_TIME",
+        help=f"only {noun} whose window ends after this: an age (30m, 24h, 7d) or an "
+        "ISO 8601 time (UTC unless it has an offset)",
+    )
+    parser.add_argument(
+        "--min-severity", choices=view.SEVERITIES, help=f"only {noun} of this severity or higher"
+    )
+    parser.add_argument("--source", type=_source, help=f"only {noun} of this source_id")
+    parser.add_argument("--json", action="store_true", help="print one JSON object per line")
 
 
 def parse_main(argv=None):
@@ -114,6 +156,21 @@ def parse_main(argv=None):
         metavar="FILE",
         help="public keys the model may be signed with (default: MODEL_TRUSTED_KEYS_FILE)",
     )
+    findings = commands.add_parser(
+        "findings",
+        help="show the latest stored findings (read-only)",
+        description="Show the latest stored findings, newest first, without changing anything. "
+        "With --json, each line is the finding in the alert format (protego-cps.alert.v1).",
+    )
+    _view_arguments(findings, "findings")
+    findings.add_argument("--kind", choices=view.FINDING_KINDS, help="only findings of this kind")
+    incidents = commands.add_parser(
+        "incidents",
+        help="show the latest incidents (read-only)",
+        description="Show the latest incidents, by the end of their last window, newest first, "
+        "without changing anything.",
+    )
+    _view_arguments(incidents, "incidents")
     commands.add_parser("migrate", help="apply pending database schema migrations")
     roles = commands.add_parser(
         "roles",
@@ -126,7 +183,7 @@ def parse_main(argv=None):
         action="append",
         metavar="NAME=SERVICE:PASSWORD_FILE",
         help="create or update login role NAME as a member of SERVICE's group only "
-        "(migrate, ingest, detect, train or prune), with the password in PASSWORD_FILE; "
+        "(migrate, ingest, detect, train, prune or view), with the password in PASSWORD_FILE; "
         "repeat for several",
     )
     roles.add_argument(

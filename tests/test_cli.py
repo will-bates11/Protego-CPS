@@ -82,6 +82,8 @@ COMMANDS = (
     "migrate",
     "roles",
     "prune",
+    "findings",
+    "incidents",
     "demo",
     "evaluate",
     "keygen",

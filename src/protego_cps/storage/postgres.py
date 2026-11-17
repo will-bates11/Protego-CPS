@@ -5,7 +5,7 @@ PostgreSQL storage for the cps_data schema, defined by the SQL files in migratio
 import json
 import logging
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from importlib import resources
 from typing import Any
@@ -490,6 +490,93 @@ class PostgresStorage:
             return self._incident_rows(cur)
 
         return self._run(operation)
+
+    def recent_findings(
+        self,
+        limit: int,
+        since: datetime | None = None,
+        severities: Sequence[str] | None = None,
+        source_id: str | None = None,
+        kind: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        The latest stored findings, newest first, in a read-only transaction
+        (`protego-cps findings`; protego_view may run it).
+        :param since: Only findings whose window ends at or after this (naive UTC).
+        :param severities: Only these severities.
+        :param kind: Only this kind ("anomaly", "feed_lost", "feed_restored");
+            findings stored before kinds existed are anomalies.
+        :return: Each finding's stored details: the fields of the alert format.
+        """
+        conditions: list[sql.Composable] = []
+        params: list[Any] = []
+        if since is not None:
+            conditions.append(sql.SQL("(anomaly_details->>'window_end')::timestamp >= %s"))
+            params.append(since)
+        if severities is not None:
+            conditions.append(sql.SQL("anomaly_details->>'severity' = ANY(%s)"))
+            params.append(list(severities))
+        if source_id is not None:
+            conditions.append(sql.SQL("anomaly_details->>'source_id' = %s"))
+            params.append(source_id)
+        if kind is not None:
+            conditions.append(sql.SQL("coalesce(anomaly_details->>'kind', 'anomaly') = %s"))
+            params.append(kind)
+        query = sql.SQL(
+            "SELECT anomaly_details FROM {schema}.anomalies{where} ORDER BY id DESC LIMIT %s"
+        ).format(schema=sql.Identifier(SCHEMA), where=self._where(conditions))
+
+        def operation(cur):
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(query, [*params, int(limit)])
+            return [dict(row[0]) for row in cur.fetchall() if isinstance(row[0], dict)]
+
+        return self._run(operation)
+
+    def recent_incidents(
+        self,
+        limit: int,
+        since: datetime | None = None,
+        severities: Sequence[str] | None = None,
+        source_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        The latest incidents, by the end of their last window, newest first,
+        in a read-only transaction (`protego-cps incidents`).
+        :param since: Only incidents whose last window ends at or after this.
+        """
+        conditions: list[sql.Composable] = []
+        params: list[Any] = []
+        if since is not None:
+            conditions.append(sql.SQL("last_window_end >= %s"))
+            params.append(since)
+        if severities is not None:
+            conditions.append(sql.SQL("severity = ANY(%s)"))
+            params.append(list(severities))
+        if source_id is not None:
+            conditions.append(sql.SQL("source_id = %s"))
+            params.append(source_id)
+        query = sql.SQL(
+            "SELECT {columns} FROM {schema}.incidents{where} "
+            "ORDER BY last_window_end DESC, incident_id LIMIT %s"
+        ).format(
+            columns=sql.SQL(", ").join(map(sql.Identifier, self._INCIDENT_COLUMNS)),
+            schema=sql.Identifier(SCHEMA),
+            where=self._where(conditions),
+        )
+
+        def operation(cur):
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(query, [*params, int(limit)])
+            return self._incident_rows(cur)
+
+        return self._run(operation)
+
+    @staticmethod
+    def _where(conditions):
+        if not conditions:
+            return sql.SQL("")
+        return sql.SQL(" WHERE ") + sql.SQL(" AND ").join(conditions)
 
     def incident_alerts(self, incident_id: str) -> list[dict[str, Any]]:
         """An incident's alertable findings (those that opened or escalated it), in alert order."""

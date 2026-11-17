@@ -37,7 +37,7 @@ Out of scope:
 
 - Kafka messages are untrusted: each is size-limited, parsed as JSON and validated field by field; invalid messages are logged without their content and skipped.
 - Model files are skops files, loaded without pickle and only from an exact list of allowed types, so loading a model cannot run code. They are only loaded after their manifest's Ed25519 signature, their SHA-256 and their signed metadata have been verified. The trainer holds the private key; the detection service holds public keys only and refuses to start with a private key setting, so compromising it does not give the power to create models. Anyone who holds the private key, or can change the trusted keys file, can make the detection service use a model that detects nothing; protect both.
-- `roles.sql` gives each service a database role limited to what it uses: the detection service cannot write records and the trainer cannot write findings. The compose stack runs every service as its own login role; only the one-shot `db-init` holds the owner's credentials.
+- `roles.sql` gives each service a database role limited to what it uses: the detection service cannot write records, the trainer cannot write findings, and the viewer (`protego-cps findings`, `protego-cps incidents`) can only read findings and incidents. The compose stack runs every service as its own login role; only the one-shot `db-init` holds the owner's credentials.
 - Configuration fails closed: missing secrets, placeholder passwords and invalid values stop the process with a message that never includes secret values.
 - The status server exposes readiness and metrics only, with no request input beyond the path, and binds to `127.0.0.1` by default.
 

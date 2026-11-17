@@ -38,9 +38,10 @@ COPY --from=build /opt/venv /opt/venv
 # directory it is mounted on, so these start out usable by the application
 # user only.
 RUN mkdir -p logs models stix keys/signing keys/trusted \
-        keys/db/ingest keys/db/detect keys/db/train keys/db/prune \
+        keys/db/ingest keys/db/detect keys/db/train keys/db/prune keys/db/view \
     && chown -R protego:protego logs models stix keys \
-    && chmod 700 stix keys/signing keys/db/ingest keys/db/detect keys/db/train keys/db/prune
+    && chmod 700 stix keys/signing keys/db/ingest keys/db/detect keys/db/train keys/db/prune \
+        keys/db/view
 
 USER 10001:10001
 

@@ -75,6 +75,7 @@ This starts:
 - The test data generator, only with `--profile testdata`
 - The trainer (`protego-cps train`) as `protego_trainer`, only when run with `--profile train`
 - The pruner (`protego-cps prune`, hourly) as `protego_pruner`, only with `--profile retention`
+- The viewer (`protego-cps findings` and `protego-cps incidents`, one-off) as `protego_viewer`, only with `--profile view` (see "Viewing findings and incidents")
 
 Notes:
 - Compose refuses to start if `DB_PASSWORD` is missing from `.env`. `DB_USER` and `DB_PASSWORD` are the database owner's (a superuser in the postgres image) and only `db-init` uses them. Every other service connects as its own login role, with a random password that `db-init` writes into a volume only that service mounts (`db_password_ingest`, `db_password_detect`, `db_password_train`, `db_password_prune`, read-only in the service). To give a service a new password, remove its container, `db-init` and its volume, then start the stack again; `db-init` writes and sets a new one (for the detection service: `docker compose rm -sf protego-cps db-init && docker volume rm protego-cps_db_password_detect && docker compose up -d`).
@@ -496,6 +497,22 @@ The same alerts can also go to a SIEM over syslog and to a threat-intelligence p
 
 ### Viewing findings and incidents
 
+`protego-cps findings` and `protego-cps incidents` show the latest findings and incidents, newest first, without changing anything. In the compose stack they run in the `view` service, as `protego_viewer`, which can read findings and incidents and nothing else:
+
+```bash
+docker compose --profile view run --rm view findings
+docker compose --profile view run --rm view findings --min-severity medium --since 24h
+docker compose --profile view run --rm view findings --source plc-7 --json
+docker compose --profile view run --rm view incidents --limit 50
+```
+
+- `--limit N`: at most N, newest first (1 to 1000, default 20).
+- `--since AGE_OR_TIME`: only those whose window (for incidents, the last window) ends after an age such as `30m`, `24h` or `7d`, or after an ISO 8601 time (UTC unless it has an offset).
+- `--min-severity low|medium|high`, `--source SOURCE_ID`, and for findings `--kind anomaly|feed_lost|feed_restored`. Filters combine.
+- `--json`: one JSON object per line. A finding is printed in the alert format (`protego-cps.alert.v1`, see "Alerts"), whatever was alerted; an incident with `incident_id`, `source_id`, `severity`, `correlated`, `findings` (its number of findings), `first_window_start` and `last_window_end`. Without it, a table; control characters in stored text are shown as `?`, so a crafted source id cannot drive the terminal.
+
+The queries run in read-only transactions, so the commands cannot write even as a role that could. Outside compose, give them a login in `protego_view` (see "Database roles"). They exit 0, also when nothing matches, 2 on invalid arguments or configuration, and 4 when the database cannot be reached.
+
 Findings and incidents are in PostgreSQL (`cps_data.anomalies`, one row per finding with the alert fields in `anomaly_details`, and `cps_data.incidents`), and alerts go to the alert topic and any configured exporter. In the compose stack, run these queries inside the PostgreSQL container, in a read-only session, so a mistyped statement cannot change anything (the container's superuser is the database owner):
 
 ```bash
@@ -620,8 +637,9 @@ By default `protego-cps detect` and `train` run the migrations at startup, which
 | `protego_detect` | `protego-cps detect --no-ingest` | `SELECT` on the record tables; `SELECT, INSERT, UPDATE` on `anomalies`, `incidents`, `detection_checkpoint` and `alert_deliveries` |
 | `protego_train` | `protego-cps train` | `SELECT` on the record tables |
 | `protego_prune` | `protego-cps prune` | `SELECT, DELETE` on the record tables, `anomalies` and `incidents` (deliveries follow their findings, and incidents are deleted with their last finding) |
+| `protego_view` | `protego-cps findings`, `protego-cps incidents` | `SELECT` on `anomalies` and `incidents` only: not the records, the checkpoint or alert deliveries |
 
-The detection role cannot write records, the trainer cannot write findings, and ingestion cannot read records or touch findings. `tests/test_database_roles.py` checks the exact privileges of each role and that each service's operations succeed or are refused accordingly.
+The detection role cannot write records, the trainer cannot write findings, ingestion cannot read records or touch findings, and the viewer can only read findings and incidents. `tests/test_database_roles.py` checks the exact privileges of each role and that each service's operations succeed or are refused accordingly.
 
 `protego-cps roles` applies `roles.sql` through the configured connection, and with `--login NAME=SERVICE:PASSWORD_FILE` creates or updates the login role each service connects as. It needs the database owner or a superuser, and it is idempotent, so run it after `protego-cps migrate` and again after every upgrade that adds migrations. The compose stack does this in `db-init`; for a manual deployment:
 
@@ -633,7 +651,8 @@ protego-cps roles --create-passwords \
   --login protego_ingester=ingest:/etc/protego/db/ingester \
   --login protego_detector=detect:/etc/protego/db/detector \
   --login protego_trainer=train:/etc/protego/db/trainer \
-  --login protego_pruner=prune:/etc/protego/db/pruner
+  --login protego_pruner=prune:/etc/protego/db/pruner \
+  --login protego_viewer=view:/etc/protego/db/viewer
 
 # Then each service with its own login, for example
 DB_USER=protego_detector DB_PASSWORD_FILE=/etc/protego/db/detector DB_AUTO_MIGRATE=false \

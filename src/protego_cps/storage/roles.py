@@ -24,6 +24,7 @@ GROUPS = {
     "detect": "protego_detect",
     "train": "protego_train",
     "prune": "protego_prune",
+    "view": "protego_view",
 }
 _NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 MIN_PASSWORD_LENGTH = 16
