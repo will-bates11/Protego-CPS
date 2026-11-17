@@ -30,9 +30,11 @@ def _config(*entries, today=TODAY):
     return exceptions.grype_config(json.dumps({"exceptions": list(entries)}), today)
 
 
-def test_the_repository_file_is_valid_and_current():
+def test_the_repository_file_is_well_formed():
+    # Expiry is the scan's to enforce, not the test suite's: checked as of a
+    # date before any exception, so the tests do not start failing on a date.
     text = (ROOT / "security" / "image-scan-exceptions.json").read_text(encoding="utf-8")
-    config, expired = exceptions.grype_config(text, date.today())
+    config, expired = exceptions.grype_config(text, date.min)
     assert expired == [] and isinstance(config["ignore"], list)
 
 

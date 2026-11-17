@@ -66,7 +66,7 @@ audit:
 # image (Linux, Python 3.14). It is generated inside that image so the pins
 # match it on any development platform. DOCKER_LOCK_ARGS passes extra
 # `docker run` options, for example a proxy.
-LOCK_IMAGE ?= python:3.14.10-slim@sha256:3cabfd7d7aaf394e6040e79fa1eec6ca1c52b74ed9188650472695d9a9326999
+LOCK_IMAGE ?= python:3.14.10-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
 PIP_TOOLS_VERSION ?= 7.6.1
 DOCKER_LOCK_ARGS ?=
 LOCK_COMPILE = pip-compile --quiet --generate-hashes --allow-unsafe --all-build-deps --strip-extras --output-file requirements.txt pyproject.toml
