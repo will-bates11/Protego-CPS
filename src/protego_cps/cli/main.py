@@ -235,21 +235,28 @@ def train_models(
             )
     classifier = DeviceClassifier(DEVICE_CLASSES)
 
-    # (layer, device class or None) -> (records, how many lacked a field), per model.
-    selected_records: dict[tuple[str, str | None], tuple[Any, int]] = {}
+    def model_selection(records, layer, device_class, separate=()):
+        """A model's records, how many lacked a field, and how many were beyond its limits."""
+        features = model_features(FEATURES, CLASS_FEATURES, layer, device_class)
+        chosen, skipped = provenance.model_records(
+            records, list(features.fields), classifier, device_class, separate
+        )
+        within, beyond = provenance.within_limits(chosen, features.limits)
+        return within, skipped, beyond
+
+    # (layer, device class or None) -> (records, how many lacked a field, how many
+    # were beyond the physical limits), per model.
+    selected_records: dict[tuple[str, str | None], tuple[Any, int, int]] = {}
     short = []
     for layer, selected in selections.items():
         separate = separate_classes(FEATURES, CLASS_FEATURES, layer)
-        shared = provenance.model_records(
-            selected.records, list(FEATURES[layer].fields), classifier, None, separate
-        )
+        shared = model_selection(selected.records, layer, None, separate)
         if len(shared[0]) >= minimum:
             selected_records[(layer, None)] = shared
         elif not separate:
             short.append(f"{layer} has {len(shared[0])}")
         for device_class in classifier.classes:
-            fields = list(model_features(FEATURES, CLASS_FEATURES, layer, device_class).fields)
-            subset = provenance.model_records(selected.records, fields, classifier, device_class)
+            subset = model_selection(selected.records, layer, device_class)
             if len(subset[0]) >= minimum:
                 selected_records[(layer, device_class)] = subset
             elif device_class in separate:
@@ -296,19 +303,28 @@ def train_models(
             f"Not enough records since {since.isoformat()} to train "
             f"(need {minimum}): {'; '.join(short)}"
         )
-    for (layer, model_class), (_, skipped) in selected_records.items():
+    for (layer, model_class), (_, skipped, beyond) in selected_records.items():
+        where = "" if model_class is None else f" (device class {model_class})"
         if skipped:
             logger.warning(
                 "%s: %d records lack configured fields and are not used for training%s",
                 layer,
                 skipped,
-                "" if model_class is None else f" (device class {model_class})",
+                where,
+            )
+        if beyond:
+            logger.warning(
+                "%s: %d records have a reading beyond the configured physical limits and are "
+                "not used for training%s; check those sources for a fault or an attack",
+                layer,
+                beyond,
+                where,
             )
 
     def features_of(layer, device_class):
         return model_features(FEATURES, CLASS_FEATURES, layer, device_class)
 
-    def origin(layer, used, skipped, device_class=None, screened=None):
+    def origin(layer, used, skipped, beyond, device_class=None, screened=None):
         return provenance.build(
             run=run,
             commit=BUILD["commit"],
@@ -325,12 +341,14 @@ def train_models(
             separate=()
             if device_class is not None
             else separate_classes(FEATURES, CLASS_FEATURES, layer),
+            limits=features_of(layer, device_class).limits,
+            beyond=beyond,
         )
 
     trusted = TrustedKeys.of(signer.public_key())
     fitted: list[tuple[str, dict[str, Any], str, str | None, Any]] = []
     refused: list[str] = []
-    for (layer, model_class), (frame, skipped) in selected_records.items():
+    for (layer, model_class), (frame, skipped, beyond) in selected_records.items():
         features = features_of(layer, model_class)
         path = model_path(model_dir, layer, model_class)
         label = layer if model_class is None else f"{layer} model for device class {model_class}"
@@ -364,7 +382,7 @@ def train_models(
             DETECTION,
             device_class=model_class,
             features=features,
-            provenance=origin(layer, frame, skipped, model_class, screened),
+            provenance=origin(layer, frame, skipped, beyond, model_class, screened),
             repeat_lookback=SERVICE["replay_lookback_records"],
             repeat_long_hours=SERVICE["replay_long_hours"],
             repeat_tolerance=SERVICE["replay_tolerance_steps"],

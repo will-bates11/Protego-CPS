@@ -35,16 +35,27 @@ false.
   "rolling_mean" and "rolling_std" over the source's last "records" records
   (2 to 1000, including the current one). "interval" adds the seconds since
   the source's previous record, once per layer.
+- "limits", per field: the physical range it can take, {"low": number,
+  "high": number}, either bound optional (issue #105). A reading beyond them
+  is impossible in normal operation whatever the data says: training leaves
+  such records out, and the detection service flags them as strong
+  anomalies. Limits are facts about the plant rather than part of the model,
+  so the detection service applies the ones configured now; the pipeline's
+  feature definition (as_dict) leaves them out.
 
 Layers not in the file keep their defaults. Field names are lowercase letters,
 digits and "_", starting with a letter, at most 63 characters.
 """
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
+import pandas as pd
 
 from protego_cps.layers import FIELDS, LAYERS
 
@@ -68,6 +79,8 @@ MAX_HISTORY = 16
 MIN_ROLLING, MAX_ROLLING = 2, 1000
 MAX_FILE_BYTES = 256 * 1024
 RELATIONS = ("linear",)
+# (field, low or None, high or None)
+Limit = tuple[str, float | None, float | None]
 
 
 @dataclass(frozen=True)
@@ -82,6 +95,8 @@ class LayerFeatures:
     relations: str | None = None
     # With relations: judge records outside the training regime by values instead.
     relation_envelope: bool = True
+    # Physical limits of some fields, in field order; not part of as_dict.
+    limits: tuple[Limit, ...] = ()
 
     def history_names(self) -> tuple[str, ...]:
         names: list[str] = []
@@ -137,6 +152,10 @@ class LayerFeatures:
             data["relation_envelope"] = False
         return data
 
+    def limits_dict(self) -> dict[str, dict[str, float]]:
+        """The limits in the form of the features file (and of model provenance)."""
+        return limits_as_dict(self.limits)
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "LayerFeatures":
         return cls(
@@ -157,7 +176,7 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
     """Validate one layer's definition. :raises ValueError: Saying why it is invalid."""
     if not isinstance(data, dict):
         raise ValueError(f'{layer} must be an object with "fields", "history" or "relations"')
-    unknown = set(data) - {"fields", "history", "relations", "relation_envelope"}
+    unknown = set(data) - {"fields", "history", "relations", "relation_envelope", "limits"}
     if unknown:
         raise ValueError(f"{layer} has unknown keys: {', '.join(sorted(unknown))}")
 
@@ -225,11 +244,82 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
         history=tuple(history),
         relations=relations,
         relation_envelope=envelope,
+        limits=parse_limits(f"{layer}.limits", data.get("limits", {}), fields),
     )
     names = features.feature_names(layer)
     if len(set(names)) != len(names):
         raise ValueError(f"{layer}: a field name clashes with a derived feature name")
     return features
+
+
+def _bound(name, value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{name} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number
+
+
+def parse_limits(name: str, data: Any, fields: tuple[str, ...]) -> tuple[Limit, ...]:
+    """
+    Validate physical limits, {field: {"low": number, "high": number}}.
+    :param fields: The fields limits may be given for.
+    :return: (field, low, high) in field order.
+    :raises ValueError: Saying why they are invalid.
+    """
+    if not isinstance(data, dict):
+        raise ValueError(f'{name} must be an object of {{"low": ..., "high": ...}} by field')
+    unknown = [field for field in data if field not in fields]
+    if unknown:
+        raise ValueError(f"{name}: {str(unknown[0])[:70]!r} is not one of the layer's fields")
+    found = {}
+    for field, bounds in data.items():
+        if not isinstance(bounds, dict) or not bounds or set(bounds) - {"low", "high"}:
+            raise ValueError(f'{name}.{field} must be an object with "low", "high" or both')
+        low = _bound(f"{name}.{field}.low", bounds.get("low"))
+        high = _bound(f"{name}.{field}.high", bounds.get("high"))
+        if low is None and high is None:
+            raise ValueError(f'{name}.{field} needs "low", "high" or both')
+        if low is not None and high is not None and not low < high:
+            raise ValueError(f"{name}.{field}: low must be below high")
+        found[field] = (low, high)
+    return tuple((field, *found[field]) for field in fields if field in found)
+
+
+def limits_as_dict(limits: tuple[Limit, ...]) -> dict[str, dict[str, float]]:
+    """Limits in the form parse_limits reads."""
+    result: dict[str, dict[str, float]] = {}
+    for field, low, high in limits:
+        bounds = {}
+        if low is not None:
+            bounds["low"] = low
+        if high is not None:
+            bounds["high"] = high
+        result[field] = bounds
+    return result
+
+
+def beyond_limits(records: Any, limits: tuple[Limit, ...]) -> Any:
+    """
+    Which readings lie beyond their field's limits.
+    :param records: A DataFrame with the limited fields as columns (missing
+        columns and values are never beyond).
+    :return: A boolean array of shape (records, limits), in the order of limits.
+    """
+    result = np.zeros((len(records), len(limits)), dtype=bool)
+    for i, (field, low, high) in enumerate(limits):
+        if field not in records:
+            continue
+        values = pd.to_numeric(records[field], errors="coerce").to_numpy(dtype=float)
+        with np.errstate(invalid="ignore"):
+            if low is not None:
+                result[:, i] |= values < low
+            if high is not None:
+                result[:, i] |= values > high
+    return result
 
 
 def parse_features(text: str) -> dict[str, LayerFeatures]:

@@ -208,6 +208,11 @@ RECORDS_REPEATED = counter(
     "Records repeating earlier records of their source: replayed readings.",
     ["layer"],
 )
+RECORDS_BEYOND_LIMITS = counter(
+    "protego_records_beyond_limits_total",
+    "Records with a reading beyond its field's configured physical limits.",
+    ["layer"],
+)
 SOURCES_SILENT = gauge(
     "protego_sources_silent",
     "Sources sending nothing in the layer while records keep arriving from elsewhere.",

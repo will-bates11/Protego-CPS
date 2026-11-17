@@ -98,6 +98,7 @@ def window_totals(
 def _layer_window(group, total, calibration, alpha):
     count = int(len(group))
     repeated = int(group["repeated"].sum()) if "repeated" in group else 0
+    beyond = int(group["beyond_limits"].sum()) if "beyond_limits" in group else 0
     min_score = float(group["score"].min())
     total = max(int(total), count)
     if calibration is None:
@@ -108,8 +109,9 @@ def _layer_window(group, total, calibration, alpha):
         level = fp_rate if alpha == "auto" else alpha
         # Probability of at least `count` false positives among `total` records.
         p_value = float(binom.sf(count - 1, total, fp_rate))
-        # A replayed reading (see protego_cps.detection.repeats) counts as strong.
-        strong = min_score <= calibration["strong_threshold"] or repeated > 0
+        # A replayed reading (see protego_cps.detection.repeats), or one beyond
+        # its field's physical limits, counts as strong.
+        strong = min_score <= calibration["strong_threshold"] or repeated > 0 or beyond > 0
         # Small tolerance: with one record the tail probability equals fp_rate exactly.
         significant = strong or p_value <= level * (1 + 1e-9)
     ids = group["id"].astype(int).tolist() if "id" in group else []
@@ -120,6 +122,7 @@ def _layer_window(group, total, calibration, alpha):
         "p_value": p_value,
         "strong": bool(strong),
         "repeated": repeated,
+        "beyond_limits": beyond,
         "record_ids": ids[:MAX_RECORD_IDS],
     }
 

@@ -39,7 +39,7 @@ severity or makes it correlated. Consumers deduplicate on
                                       they count towards correlated and severity
       "linked_findings": ["..."],     the finding_ids they come from
       "per_layer": {layer: {count, records, min_score, p_value, strong, repeated,
-                            record_ids}},
+                            beyond_limits, record_ids}},
       "model_versions": {layer: trained_at},  of the model that scored each layer
       "model_runs": {layer: run_id},  the training run of that model (verify it with
                                       `protego-cps verify-model`); null for a model
