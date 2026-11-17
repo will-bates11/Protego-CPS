@@ -48,6 +48,7 @@ def test_all_three_layers_in_one_window_is_high_severity():
         "p_value": None,
         "strong": False,
         "repeated": 0,
+        "beyond_limits": 0,
         "record_ids": [21, 22],
     }
 

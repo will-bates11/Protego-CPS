@@ -335,6 +335,8 @@ Nothing in the records alone tells such a window apart from normal operation, so
 
 Each list holds at most 10 entries, the most striking first, beside the full `count`, and the report also gives the number of records and sources and `flagged_share`, the share of all training records the new model flags. A finding is not proof of a problem: a source that legitimately runs differently from the others, or a planned stop, is reported too. Check each one, and retrain on another window if it was an attack, fault or test. The report needs no setting.
 
+Physical limits per field (see "Physical limits") guard every training, the first included, independently of the data: records with impossible readings are left out.
+
 ### Finding identity and revisions
 
 Each stored finding has `anomaly_layer` set to its significant layers (for example `sensor,network`; empty for a finding that only reports a silence) and `anomaly_details` holding the finding as JSON (window, severity, correlated flag, and per-layer counts, lowest scores and record ids).
@@ -381,6 +383,7 @@ Metrics (all prefixed `protego_`):
 | `records_duplicate_total` | layer | Redelivered messages already stored |
 | `event_times_replaced_total` | layer, reason | Records stored at the ingest time because their event time was more than `INGEST_MAX_PAST_SKEW_SECONDS` before it (`past`) or five minutes after it (`future`): check the producers' clocks |
 | `records_repeated_total` | layer | Records repeating earlier records of their source, singly or as a run (see "Replayed readings"): investigate the sources the warning names |
+| `records_beyond_limits_total` | layer | Records with a reading beyond its field's configured physical limits (see "Physical limits"): a fault or an attack at the sources the warning names |
 | `records_late_total` | layer | Records kept with an event time more than one correlation window before ingestion |
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
@@ -440,7 +443,7 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "silent_layers": [],
   "linked_layers": [],
   "linked_findings": [],
-  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "record_ids": [1042]}},
+  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "beyond_limits": 0, "record_ids": [1042]}},
   "model_versions": {"sensor": "2026-01-01T00:00:05"},
   "model_runs": {"sensor": "3f6c1e..."},
   "incident_id": "9a40d2...",
@@ -727,11 +730,26 @@ By default each layer has its built-in fields (see the message format in the REA
 - `fields`: the numeric fields every message for the layer must carry; messages without them are rejected. Names are lowercase letters, digits and `_`, starting with a letter, up to 63 characters (not `id`, `timestamp`, `source_id` and a few other reserved names), at most 128 per layer. Omit `fields` to keep the built-in fields and their derived values; custom fields have no derived values of their own.
 - `history`, up to 16 entries: `delta` (change since the source's previous record), `lag` (the value `records` records earlier, 1 to 1000; before a source has that many, its earliest known value), `rolling_mean` and `rolling_std` over the source's last `records` records (2 to 1000, including the current record), each computed per field, and `interval` (seconds since the source's previous record), once per layer.
 - `relations`: `"linear"` replaces each field by how far it is from what the layer's other fields imply, and with `lag` features also from earlier values (see "Relations between tags"). Omit it to model the values themselves.
+- `limits`: the physical range of some fields, `{"<field>": {"low": <number>, "high": <number>}}`, either bound optional, `low` below `high`, for the layer's fields (built-in or its own). See "Physical limits".
 - Layers not in the file keep their defaults. The file is validated at startup (at most 256 KiB).
+
+### Physical limits
+
+Some readings are impossible whatever the data shows: a negative level, a valve position above 100%, a temperature beyond what the sensor can measure. Unlike the training range, which the data sets, limits are facts about the plant, so they also hold for the first training, when no model is in service to screen the training records (#105). Limits are optional, per field, in `FEATURES_FILE` or in a device class's own features (`DEVICE_CLASSES_FILE`):
+
+```json
+{"sensor": {"limits": {"sensor_1": {"low": 0, "high": 100}, "sensor_3": {"high": 80.5}}}}
+```
+
+- **Training** leaves out every record with a reading beyond its limits, and logs how many per model. The model's provenance records the limits applied (`config.limits`) and the number of records left out (`data.beyond_limits`), so `verify-model` and `train --reproduce` select the same records whatever is configured later. Records left out count against `TRAIN_MIN_RECORDS`.
+- **Detection** flags a record with a reading beyond its limits as anomalous whatever the model scores, and as a strong anomaly, so it makes its layer significant in its window; the finding's per-layer `beyond_limits` counts such records. `protego_records_beyond_limits_total{layer}` counts them, and each cycle with any logs one warning naming the fields and sources. The detection service applies the limits configured when it starts, not those a model was trained with, and adding or changing limits needs no retraining (the models' inputs are unchanged). A reading equal to a limit is within it, and a missing reading is never beyond one.
+- Ingestion still stores such records: rejecting them would hide what they show.
+
+Set limits at what the plant cannot do, not at what it usually does: a limit inside normal operation flags every record that crosses it.
 
 History is computed per `source_id` in event-time order. A source's first records, before enough earlier ones exist, get missing values, which are imputed. The detection service keeps the latest records of up to 10,000 sources between cycles to continue their history, and restores them from the database after a restart. A source that drops out of the 10,000 most recently seen starts its history afresh when it returns.
 
-Changing the definition changes the models' inputs, so retrain afterwards: until then the detection service refuses the old models and reports not ready. Give the trainer and the detection service the same file, and update producers first, since messages without the new fields are rejected. Records store only the fields configured when they arrived. Training leaves out records that lack any configured field (and logs how many), so a model for new fields can be trained once enough records with them have been ingested (`TRAIN_MIN_RECORDS` within `TRAIN_WINDOW_HOURS`).
+Changing the definition changes the models' inputs, so retrain afterwards (limits alone excepted, see "Physical limits"): until then the detection service refuses the old models and reports not ready. Give the trainer and the detection service the same file, and update producers first, since messages without the new fields are rejected. Records store only the fields configured when they arrived. Training leaves out records that lack any configured field (and logs how many), so a model for new fields can be trained once enough records with them have been ingested (`TRAIN_MIN_RECORDS` within `TRAIN_WINDOW_HOURS`).
 
 Choose history features sparingly. `protego-cps evaluate --history` compares per-record features with the mean and standard deviation of the last 20 readings on a sensor, over slow drifts (the process value creeps up by 1.7 standard deviations, so every reading stays plausible) and frozen sensors (one normal reading repeated). Over five seeds with the default (deviation) detector, the per-record model detected none of the 92 drifts and 96 freezes, and the history model detected all of them, with 0.25% of normal readings flagged. Using 10 readings instead of 20 detected fewer (92% of drifts, 71% of freezes). With `DETECTOR=isolation_forest` the history model detected 77% of drifts and 71% of freezes, and adding more history features detected fewer, because every extra feature dilutes Isolation Forest.
 
@@ -1210,6 +1228,7 @@ Every model trained by `protego-cps train` records, in its signed manifest, whic
 - `environment`: the Python, numpy, pandas, scikit-learn, scipy and skops versions.
 - `data`: the training query (`since`, `until`, `limit`, and `max_id`, the highest record id it returned), how many records it returned (`fetched`), how many were left out for lacking a configured field (`skipped`) and used (`used`), the first and last id used, and `sha256`, a digest of the records used: id, timestamp, `source_id` and every field value, in id order, with values written exactly. When the model in service screened the training records (see "Training"), `screened` holds what identifies that model and the ids of the records it left out; `used` and `sha256` count the rest.
 - `first_training`: for a model trained with no model in service, the report on its training window (see "Training").
+- With physical limits configured for the model's fields, `config.limits` holds them and `data.beyond_limits` how many records they left out; `used` and `sha256` count the rest (see "Physical limits").
 - `config`: a digest of the device classes in force and the model's class. The detection settings and feature definition are signed fields of the manifest already.
 - `seed`: the random state.
 

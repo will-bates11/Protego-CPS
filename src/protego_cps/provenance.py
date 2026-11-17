@@ -41,6 +41,7 @@ import numpy as np
 import pandas as pd
 
 from protego_cps.device_classes import DeviceClassifier
+from protego_cps.feature_config import Limit, beyond_limits, limits_as_dict, parse_limits
 from protego_cps.layers import DEFAULT_SOURCE_ID
 
 TRAINING_DATA_DOMAIN = "protego-cps.training-data.v1"
@@ -336,6 +337,19 @@ def model_records(
     return records[complete], int((~complete).sum())
 
 
+def within_limits(records: pd.DataFrame, limits: tuple[Limit, ...]) -> tuple[pd.DataFrame, int]:
+    """
+    Leave out records with a reading beyond its field's physical limits (see
+    protego_cps.feature_config): impossible in normal operation, so they are
+    a fault or an attack, not something to learn.
+    :return: (the records within them, how many were left out).
+    """
+    if not limits or records.empty:
+        return records, 0
+    beyond = beyond_limits(records, limits).any(axis=1)
+    return records[~beyond], int(beyond.sum())
+
+
 def build(
     *,
     run: dict[str, str],
@@ -351,10 +365,14 @@ def build(
     seed: int,
     screened: dict[str, Any] | None = None,
     separate: tuple[str, ...] = (),
+    limits: tuple[Limit, ...] = (),
+    beyond: int = 0,
 ) -> dict[str, Any]:
     """
     The provenance of one model, for its signed metadata.
     :param skipped: How many of its sources' records lacked one of its fields.
+    :param limits: The physical limits applied to its records (within_limits),
+        and `beyond` how many records they left out.
     :param separate: For a shared model, the device classes whose records it
         left out because they carry other fields (see model_records).
     :param screened: When the model in service screened the records (see
@@ -384,6 +402,9 @@ def build(
     }
     if separate:
         provenance["config"]["separate_classes"] = list(separate)
+    if limits:
+        provenance["config"]["limits"] = limits_as_dict(limits)
+        provenance["data"]["beyond_limits"] = int(beyond)
     if screened is not None:
         provenance["data"]["screened"] = {
             "by": dict(screened["by"]),
@@ -440,6 +461,7 @@ def check_training_data(
         recorded_classes = config["device_classes_sha256"]
         separate = [str(name) for name in config.get("separate_classes", [])]
         excluded = {int(i) for i in (data.get("screened") or {}).get("excluded_ids", [])}
+        limits = parse_limits("limits", config.get("limits", {}), tuple(fields))
     except (KeyError, TypeError, ValueError) as e:
         return DataCheck("unavailable", f"the recorded provenance is malformed ({e})")
     if training_data is not None:
@@ -474,6 +496,8 @@ def check_training_data(
     used, _ = model_records(
         selected.records, fields, DeviceClassifier(device_classes), device_class, separate
     )
+    # Left out for readings beyond the physical limits in force at training.
+    used, _ = within_limits(used, limits)
     if excluded:
         # Left out by the model in service when this model was trained.
         used = used[~used["id"].isin(excluded)]

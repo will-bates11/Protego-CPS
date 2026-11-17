@@ -62,7 +62,7 @@ from protego_cps.detection.outside_share import OutsideShare
 from protego_cps.detection.repeats import RepeatTracker
 from protego_cps.detection.silence import SilenceTracker
 from protego_cps.device_classes import DeviceClassifier
-from protego_cps.feature_config import DEFAULTS, model_features, separate_classes
+from protego_cps.feature_config import DEFAULTS, beyond_limits, model_features, separate_classes
 from protego_cps.findings import (
     escalated,
     finding_id,
@@ -503,12 +503,14 @@ class DetectionService:
                 part["device_class"] = device_class
                 self._mark_outside(part, subset, bundle)
                 self._mark_repeated(layer, part, subset, bundle)
+                self._mark_beyond_limits(layer, part, subset, device_class)
                 parts.append(part)
         if not parts:
             empty = score_records(None, records.iloc[:0])
             empty["device_class"] = pd.Series(dtype=object)
             self._mark_outside(empty, records.iloc[:0], {})
             empty["repeated"] = pd.Series(dtype=bool)
+            self._mark_beyond_limits(layer, empty, records.iloc[:0], None)
             return empty
         return pd.concat(parts).sort_index()
 
@@ -576,10 +578,13 @@ class DetectionService:
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
             self._report_repeated(layer, scored)
+            self._report_beyond_limits(layer, scored)
             self._report_rounding(layer, scored)
             self._report_outside(layer, scored)
         # Only counted; correlation and the checkpoint never see them.
-        scored = scored.drop(columns=["outside_training", "outside_fields"], errors="ignore")
+        scored = scored.drop(
+            columns=["outside_training", "outside_fields", "beyond_fields"], errors="ignore"
+        )
         # Correlation needs every window's record count, not only its anomalies.
         self._totals[layer].update(window_totals(scored, self.hop))
         busiest = self._busiest_window(layer)
@@ -651,6 +656,51 @@ class DetectionService:
         flags = self._repeats.check(layer, records, fields, bundle.get("repeats"))
         scored["repeated"] = flags & ~scored["outside_training"].to_numpy(dtype=bool)
         scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | scored["repeated"]
+
+    def _mark_beyond_limits(self, layer, scored, records, device_class):
+        """
+        Add "beyond_limits" (a reading beyond its field's configured physical
+        limits, see protego_cps.feature_config) and "beyond_fields" (those
+        fields) to scored records. Such a reading is impossible in normal
+        operation, so the record is anomalous whatever its score, and a strong
+        anomaly in correlation. The limits in force now apply, whatever the
+        model was trained with.
+        """
+        limits = model_features(self.features, self.class_features, layer, device_class).limits
+        fields: list[tuple[str, ...]] = [()] * len(scored)
+        if not limits or scored.empty:
+            scored["beyond_limits"] = False
+            scored["beyond_fields"] = fields
+            return
+        beyond = beyond_limits(records, limits)
+        flagged = beyond.any(axis=1)
+        names = np.array([field for field, _, _ in limits], dtype=object)
+        for i in np.flatnonzero(flagged):
+            fields[i] = tuple(names[beyond[i]])
+        scored["beyond_limits"] = flagged
+        scored["beyond_fields"] = fields
+        scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | flagged
+
+    def _report_beyond_limits(self, layer, scored):
+        if "beyond_limits" not in scored:
+            return
+        beyond = scored[scored["beyond_limits"].eq(True)]
+        if beyond.empty:
+            return
+        metrics.RECORDS_BEYOND_LIMITS.inc(len(beyond), layer=layer)
+        fields = sorted({field for names in beyond["beyond_fields"] for field in names})
+        sources = (
+            sorted(set(beyond["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)))
+            if "source_id" in beyond
+            else []
+        )
+        logger.warning(
+            "%d %s records have readings beyond the configured physical limits (fields: %s)%s",
+            len(beyond),
+            layer,
+            ", ".join(fields[:10]),
+            f"; sources: {', '.join(sources[:10])}" if sources else "",
+        )
 
     def _model_fields(self, layer, bundle):
         """The fields a model was trained on (a class's own, or the layer's)."""
