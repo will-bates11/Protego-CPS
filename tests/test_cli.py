@@ -25,6 +25,7 @@ def test_declared_entry_points_resolve():
         "protego-cps-health",
         "protego-cps-validate",
         "protego-cps-generate",
+        "protego-cps-bridge",
     }
     for target in declared.values():
         module_name, func_name = target.split(":")

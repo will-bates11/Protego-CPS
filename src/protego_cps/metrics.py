@@ -280,6 +280,21 @@ LAST_CYCLE = gauge(
     "Unix time of the last completed detection cycle.",
 )
 
+# Bridges (see protego_cps.bridge)
+BRIDGE_MESSAGES = counter(
+    "protego_bridge_messages_total",
+    "Messages a bridge received: produced to Kafka, or dropped with the reason.",
+    ["bridge", "outcome"],
+)
+BRIDGE_CONNECTED = gauge(
+    "protego_bridge_connected", "1 while a bridge is connected to its source.", ["bridge"]
+)
+BRIDGE_LAST_PRODUCED = gauge(
+    "protego_bridge_last_produced_timestamp_seconds",
+    "Unix time a bridge last produced a record to Kafka.",
+    ["bridge"],
+)
+
 # Alerts
 ALERTS_PUBLISHED = counter("protego_alerts_published_total", "Alerts published to Kafka.")
 ALERTS_DELIVERED = counter(

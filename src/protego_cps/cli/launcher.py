@@ -10,6 +10,7 @@ traceback.
 """
 
 import importlib
+import os
 import sys
 
 from protego_cps.cli import arguments, keygen
@@ -58,3 +59,12 @@ def generate():
 def ingest_layer(layer):
     """Run `protego-cps ingest --layer LAYER` (used by the per-layer ingestion modules)."""
     return _launch("protego_cps.cli.main", "main", ["ingest", "--layer", layer])
+
+
+def bridge():
+    argv = sys.argv[1:]
+    arguments.parse_bridge(argv)
+    # A bridge never connects to the database, so its settings are not
+    # required (the bridge may run in a DMZ without them).
+    os.environ["DB_MOCK"] = "true"
+    return _launch("protego_cps.bridge.cli", "main", argv)

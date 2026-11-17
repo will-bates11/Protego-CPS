@@ -5,6 +5,7 @@ Protego CPS detects anomalies across the layers of a cyber-physical system (sens
 ## Features
 
 - Validated, at-least-once Kafka ingestion (plaintext, TLS or SASL) with batched PostgreSQL storage and versioned schema migrations
+- An MQTT bridge (`protego-cps-bridge mqtt`) that turns readings from an MQTT broker into records, as a separate process with its own optional dependencies (OPC UA and Modbus are planned)
 - One unsupervised model per layer with a threshold calibrated on held-out training data: by default each record is judged by its most deviant feature; optionally each tag is judged by what the other tags, now and a few records earlier, imply (relations), or by Isolation Forest or One-Class SVM; optionally with separate models per device class
 - Model files signed with Ed25519 and loaded without pickle, verified before loading and reloaded automatically when retrained, with signed provenance (training data digest, code and library versions) that `protego-cps verify-model` checks
 - Per-source cross-layer correlation that reports findings with a severity, grouped into incidents, stored in PostgreSQL and optionally delivered, at least once, to a Kafka alert topic, to a SIEM as CEF over syslog, and to threat-intelligence platforms as STIX 2.1 (TAXII or files)
@@ -14,7 +15,7 @@ Protego CPS detects anomalies across the layers of a cyber-physical system (sens
 
 ## Architecture
 
-1. **Ingestion**: one Kafka consumer per layer validates each message and stores records in batches (PostgreSQL, or memory with `DB_MOCK=true`).
+1. **Ingestion**: one Kafka consumer per layer validates each message and stores records in batches (PostgreSQL, or memory with `DB_MOCK=true`). Bridges (`protego-cps-bridge`) produce those messages from OT sources: MQTT so far.
 2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, optional relations between tags, robust scaling, detector) on recent records and saves it as a signed model.
 3. **Detection** (`protego-cps detect`): continuously scores newly stored records with the current models. The sources are divided into 16 shards; each running instance detects the shards it holds leases on, and the instances divide them between themselves as they start and stop.
 4. **Correlation**: groups each source's anomalies into time windows (fixed by default, or sliding). A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`. A source's findings close together in time form one incident, which is alerted on when it opens and when it escalates, rather than once per window; alerts are optionally published to Kafka, sent to a SIEM over syslog (CEF), or exported as STIX 2.1 incidents.
@@ -77,6 +78,7 @@ Then train once enough data has been ingested: `docker compose --profile train r
 src/protego_cps/
     config/               # Configuration from environment variables
     ingestion/            # Kafka consumers and message validation
+    bridge/               # Bridges from OT sources to the Kafka topics (MQTT)
     processing/           # Feature derivation, detectors and relations between tags
     detection/            # Models, correlation, the detection service, alerts, evaluation
     datasets/             # Loaders for public CPS datasets (no dataset content)
@@ -125,6 +127,7 @@ Installing the package provides these commands:
 | `protego-cps models convert` | Convert pickle models of earlier versions to signed skops models, after verifying them (upgrade only) |
 | `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
 | `protego-cps-validate` | Validate configuration, create runtime directories, check the model keys, and report whether `train` and `detect` would start |
+| `protego-cps-bridge mqtt --mapping FILE` | Subscribe to an MQTT broker and produce its readings as records to the Kafka topics; needs `pip install 'protego-cps[mqtt]'` (see "Bridges from OT sources" in DEPLOYMENT.md) |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
 
 Each command can also be run as a module, for example `python -m protego_cps.cli.main detect`.

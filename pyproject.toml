@@ -23,6 +23,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Bridges from OT sources (protego-cps-bridge); not in the detection image.
+mqtt = ["paho-mqtt>=2.1"]
 dev = [
     "pytest>=8",
     "pytest-cov>=5",
@@ -32,6 +34,8 @@ dev = [
     "mypy>=1.11",
     "pandas-stubs>=2.2",
     "types-psycopg2>=2.9",
+    # The MQTT bridge's tests (the bridge's own extra is "mqtt").
+    "paho-mqtt>=2.1",
     # Validates the STIX export in tests; 3.3.1's wheel lacks the STIX schemas.
     "stix2-validator>=3.2,!=3.3.1",
 ]
@@ -41,6 +45,7 @@ protego-cps = "protego_cps.cli.launcher:pipeline"
 protego-cps-health = "protego_cps.cli.launcher:health"
 protego-cps-validate = "protego_cps.cli.launcher:validate"
 protego-cps-generate = "protego_cps.cli.launcher:generate"
+protego-cps-bridge = "protego_cps.cli.launcher:bridge"
 
 [tool.setuptools.packages.find]
 where = ["src"]
