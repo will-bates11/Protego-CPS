@@ -143,6 +143,10 @@ make check
 # CI mirrors this target; run it locally before pushing
 make ci
 
+# After make docker: scan the image's packages for known vulnerabilities
+# (Syft and Grype; downloads Grype's database from grype.anchore.io)
+make image-scan
+
 # After changing dependencies in pyproject.toml, regenerate the hash-pinned
 # lock used by the image (needs Docker); `make lock-upgrade` moves every pin
 # to the newest allowed version

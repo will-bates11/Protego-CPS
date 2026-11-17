@@ -3,7 +3,7 @@
 
 PYTHON ?= python
 
-.PHONY: check ci format-check lint typecheck test unit integration audit docker lock lock-upgrade lock-check format
+.PHONY: check ci format-check lint typecheck test unit integration audit docker image-scan lock lock-upgrade lock-check format
 
 check: format-check lint typecheck test audit
 
@@ -99,6 +99,36 @@ docker:
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-validate
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-health --skip-kafka
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps evaluate --windows 20 > /dev/null
+
+# Scans the OS and Python packages of the image `make docker` built for
+# known vulnerabilities (issue #103): Syft lists them (a software bill of
+# materials, also kept as SPDX), and Grype matches them against its
+# vulnerability database, downloaded from grype.anchore.io on every run.
+# Fails on a fixable high or critical vulnerability not excepted in
+# security/image-scan-exceptions.json, on an expired exception, and when the
+# database cannot be checked for updates or is more than five days old.
+# The report of every vulnerability, fixable or not, is printed and kept in
+# build/image-scan/ with the bills of materials. The tools' own version checks
+# are off, so the database is the only download. Not part of `ci`, since it
+# needs that host; CI runs it on every push and weekly.
+SYFT_IMAGE ?= anchore/syft:v1.56.0@sha256:697ae864af1299cfa43c54b161cea3dd65c6d54de82e3dba66ea3dccb3acc313
+GRYPE_IMAGE ?= anchore/grype:v0.121.1@sha256:6b06708b036f74b2cd70e94b706b4586af96d1932e6ac46255940b2e39dd44a9
+SCAN_DIR = build/image-scan
+SCAN_RUN = docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR)/$(SCAN_DIR)":/scan \
+	-e SYFT_CHECK_FOR_APP_UPDATE=false -e GRYPE_CHECK_FOR_APP_UPDATE=false \
+	-e GRYPE_DB_CACHE_DIR=/scan/db -e GRYPE_DB_REQUIRE_UPDATE_CHECK=true -e GRYPE_DB_VALIDATE_AGE=true
+image-scan:
+	@docker image inspect protego-cps:ci >/dev/null 2>&1 || { echo "No protego-cps:ci image: run make docker first"; exit 1; }
+	rm -rf $(SCAN_DIR) && mkdir -p $(SCAN_DIR)/db
+	$(PYTHON) scripts/image_scan_exceptions.py security/image-scan-exceptions.json > $(SCAN_DIR)/grype.yaml
+	docker save protego-cps:ci -o $(SCAN_DIR)/image.tar
+	$(SCAN_RUN) $(SYFT_IMAGE) scan docker-archive:/scan/image.tar --source-name protego-cps \
+		-o syft-json=/scan/sbom.syft.json -o spdx-json=/scan/sbom.spdx.json
+	rm $(SCAN_DIR)/image.tar
+	$(SCAN_RUN) $(GRYPE_IMAGE) sbom:/scan/sbom.syft.json -c /scan/grype.yaml \
+		-o table=/scan/report.txt -o json=/scan/report.json
+	cat $(SCAN_DIR)/report.txt
+	$(SCAN_RUN) $(GRYPE_IMAGE) sbom:/scan/sbom.syft.json -c /scan/grype.yaml --only-fixed --fail-on high -o table
 
 format:
 	$(PYTHON) -m ruff format .
