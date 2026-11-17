@@ -54,6 +54,7 @@ from protego_cps import incidents
 from protego_cps.datasets import Dataset
 from protego_cps.datasets.common import attack_events
 from protego_cps.detection.correlation import correlate
+from protego_cps.detection.dataset_configurations import CONFIGURATIONS
 from protego_cps.detection.etapr import THETA_P, THETA_R, etapr
 from protego_cps.detection.outside_share import BUCKETS, OutsideShare
 from protego_cps.device_classes import DeviceClassifier, parse_device_class_file
@@ -69,16 +70,6 @@ from protego_cps.processing.features import (
 logger = logging.getLogger(__name__)
 
 LAYER = "sensor"
-CONFIGURATIONS = (
-    "per_record",
-    "history",
-    "per_stage",
-    "device_classes",
-    "relations",
-    "dynamics",
-    "dynamics_unchecked",
-    "plant_dynamics",
-)
 # Records back (seconds on HAI, SWaT and WADI) of the lag features in "dynamics".
 LAGS = (1, 5, 30)
 SINGLE_LAYER_NOTE = (
@@ -437,7 +428,13 @@ def evaluate_dataset(
     :param history_records: Readings in the rolling history features.
     :param warn_minutes: TRAINING_RANGE_WARN_MINUTES, for the sources that would be warned about.
     :param warn_share: TRAINING_RANGE_WARN_SHARE, likewise.
+    :param configurations: The configurations to run (CONFIGURATIONS); each is
+        trained and evaluated on its own, so a subset reports the same numbers
+        for its configurations as a full run, in less time and memory.
     """
+    unknown = [name for name in configurations if name not in CONFIGURATIONS]
+    if unknown:
+        raise ValueError(f"Unknown configurations: {', '.join(unknown)}")
     window = window_seconds or dataset.window_seconds
     report: dict[str, Any] = {
         "dataset": {

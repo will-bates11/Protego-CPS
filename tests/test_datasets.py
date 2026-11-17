@@ -561,6 +561,52 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
     assert "cross-layer correlation is not measured" in report["notes"][0]
 
 
+def test_a_subset_of_configurations_reports_the_full_runs_numbers(hai_fixture):
+    """Each configuration is trained and evaluated on its own (#102)."""
+    dataset = hai.load(str(hai_fixture))
+    full = evaluate_dataset(dataset, DETECTION, {"alpha": "auto"}, train_max_records=4000)
+    for name in ("per_record", "plant_dynamics"):
+        alone = evaluate_dataset(
+            dataset, DETECTION, {"alpha": "auto"}, train_max_records=4000, configurations=(name,)
+        )
+        assert list(alone["configurations"]) == [name]
+        assert alone["configurations"][name] == full["configurations"][name]
+        assert alone["dataset"] == full["dataset"]
+        assert alone["parameters"] == full["parameters"]
+    with pytest.raises(ValueError, match="Unknown configurations: nope"):
+        evaluate_dataset(dataset, DETECTION, {"alpha": "auto"}, configurations=("nope",))
+
+
+def test_configuration_names_are_one_list():
+    from protego_cps.detection import dataset_configurations, dataset_evaluation
+
+    assert dataset_evaluation.CONFIGURATIONS is dataset_configurations.CONFIGURATIONS
+    # The module docstring describes each.
+    for name in dataset_configurations.CONFIGURATIONS:
+        assert f"- {name}:" in dataset_evaluation.__doc__
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_evaluate_command_runs_the_chosen_configurations_in_report_order(hai_fixture, capsys):
+    argv = ["evaluate", "--dataset", "hai", "--path", str(hai_fixture)]
+    argv += ["--train-max-records", "3000"]
+    argv += ["--config", "relations", "--config", "per_record", "--config", "relations"]
+    assert main.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert list(report["configurations"]) == ["per_record", "relations"]
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_unknown_or_misplaced_configurations_are_refused(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main.main(["evaluate", "--dataset", "hai", "--config", "nope"])
+    assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "invalid choice: 'nope'" in err and "plant_dynamics" in err
+    assert main.main(["evaluate", "--config", "per_record"]) == 2
+    assert "--config needs --dataset" in capsys.readouterr().err
+
+
 @pytest.mark.usefixtures("restore_root_logging")
 def test_evaluate_command_on_a_dataset(hai_fixture, capsys):
     argv = [
