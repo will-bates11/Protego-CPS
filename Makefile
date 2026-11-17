@@ -114,17 +114,22 @@ docker:
 SYFT_IMAGE ?= anchore/syft:v1.56.0@sha256:697ae864af1299cfa43c54b161cea3dd65c6d54de82e3dba66ea3dccb3acc313
 GRYPE_IMAGE ?= anchore/grype:v0.121.1@sha256:6b06708b036f74b2cd70e94b706b4586af96d1932e6ac46255940b2e39dd44a9
 SCAN_DIR = build/image-scan
-SCAN_RUN = docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR)/$(SCAN_DIR)":/scan \
+# The scanners run as the invoking user, so everything they write (temporary
+# files, caches, the database, the reports) goes to the mounted directory,
+# which that user owns: their images' own directories belong to root.
+SCAN_USER ?= $$(id -u):$$(id -g)
+SCAN_RUN = docker run --rm --user "$(SCAN_USER)" -v "$(CURDIR)/$(SCAN_DIR)":/scan \
+	-e HOME=/scan/home -e TMPDIR=/scan/tmp -e XDG_CACHE_HOME=/scan/cache \
 	-e SYFT_CHECK_FOR_APP_UPDATE=false -e GRYPE_CHECK_FOR_APP_UPDATE=false \
 	-e GRYPE_DB_CACHE_DIR=/scan/db -e GRYPE_DB_REQUIRE_UPDATE_CHECK=true -e GRYPE_DB_VALIDATE_AGE=true
 image-scan:
 	@docker image inspect protego-cps:ci >/dev/null 2>&1 || { echo "No protego-cps:ci image: run make docker first"; exit 1; }
-	rm -rf $(SCAN_DIR) && mkdir -p $(SCAN_DIR)/db
+	rm -rf $(SCAN_DIR) && mkdir -p $(SCAN_DIR)/db $(SCAN_DIR)/home $(SCAN_DIR)/tmp $(SCAN_DIR)/cache
 	$(PYTHON) scripts/image_scan_exceptions.py security/image-scan-exceptions.json > $(SCAN_DIR)/grype.yaml
 	docker save protego-cps:ci -o $(SCAN_DIR)/image.tar
 	$(SCAN_RUN) $(SYFT_IMAGE) scan docker-archive:/scan/image.tar --source-name protego-cps \
 		-o syft-json=/scan/sbom.syft.json -o spdx-json=/scan/sbom.spdx.json
-	rm $(SCAN_DIR)/image.tar
+	rm -rf $(SCAN_DIR)/image.tar $(SCAN_DIR)/tmp/*
 	$(SCAN_RUN) $(GRYPE_IMAGE) sbom:/scan/sbom.syft.json -c /scan/grype.yaml \
 		-o table=/scan/report.txt -o json=/scan/report.json
 	cat $(SCAN_DIR)/report.txt
