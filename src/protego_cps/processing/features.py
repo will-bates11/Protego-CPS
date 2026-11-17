@@ -56,6 +56,37 @@ def _definition(layer: str, spec: dict[str, Any] | LayerFeatures | None) -> Laye
     return LayerFeatures.from_dict(spec)
 
 
+def _window_statistic(values: np.ndarray, sources: np.ndarray, size: int, kind: str) -> np.ndarray:
+    """
+    Mean or (population) standard deviation of each record's window: the
+    record and its source's size - 1 records before it, NaN until a source
+    has that many and for windows with a missing reading.
+
+    Each window is computed on its own values only, so a value does not depend
+    on what came before the window (#109). pandas' rolling functions update
+    running sums record by record instead, which carries rounding from every
+    earlier record: on HAI a constant stretch got a standard deviation of
+    0.003 instead of 0, after a long varying stretch. A window whose readings
+    are all equal gets exactly its value as mean and 0 as deviation.
+    :param values: One field's readings, sorted by source and time.
+    :param sources: Per record, its source's code; each source contiguous.
+    """
+    result = np.full(len(values), np.nan)
+    if len(values) < size:
+        return result
+    windows = np.lib.stride_tricks.sliding_window_view(values, size)
+    # Windows that start in another source than they end in do not count.
+    whole = sources[size - 1 :] == sources[: len(sources) - size + 1]
+    with np.errstate(invalid="ignore"):
+        constant = windows.max(axis=1) == windows.min(axis=1)
+        if kind == "rolling_mean":
+            statistic = np.where(constant, windows[:, -1], windows.mean(axis=1))
+        else:
+            statistic = np.where(constant, 0.0, windows.std(axis=1))
+    result[size - 1 :] = np.where(whole, statistic, np.nan)
+    return result
+
+
 def add_history(
     df: pd.DataFrame, layer: str, spec: dict[str, Any] | LayerFeatures | None = None
 ) -> pd.DataFrame:
@@ -85,6 +116,8 @@ def add_history(
     ).sort_values(["source", "time", "id", "position"], kind="stable")
     values = df.loc[order.index, list(features.fields)].astype(float)
     groups = order["source"]
+    # Sorted by source first, so each source's records are contiguous.
+    source_codes = pd.factorize(groups)[0]
     columns: dict[str, pd.Series] = {}
     for kind, records in features.history:
         if kind == "interval":
@@ -105,10 +138,11 @@ def add_history(
                 first = by_source.transform("first")
                 columns[f"{field}_lag_{records}"] = by_source.shift(records).fillna(first)
             else:
-                rolling = by_source.rolling(records, min_periods=records)
-                result = rolling.mean() if kind == "rolling_mean" else rolling.std(ddof=0)
                 suffix = "mean" if kind == "rolling_mean" else "std"
-                columns[f"{field}_{suffix}_{records}"] = result.reset_index(level=0, drop=True)
+                columns[f"{field}_{suffix}_{records}"] = pd.Series(
+                    _window_statistic(values[field].to_numpy(), source_codes, records, kind),
+                    index=order.index,
+                )
     history = pd.DataFrame(columns, index=order.index).reindex(df.index)
     return pd.concat([df.drop(columns=list(history.columns), errors="ignore"), history], axis=1)
 

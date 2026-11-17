@@ -577,7 +577,9 @@ def test_a_subset_of_configurations_reports_the_full_runs_numbers(hai_fixture):
         evaluate_dataset(dataset, DETECTION, {"alpha": "auto"}, configurations=("nope",))
 
 
-@pytest.mark.parametrize("configuration", ["per_record", "dynamics", "plant_dynamics"])
+@pytest.mark.parametrize(
+    "configuration", ["per_record", "history", "per_stage", "dynamics", "plant_dynamics"]
+)
 def test_records_built_in_chunks_equal_the_whole(hai_fixture, configuration):
     """Each piece carries the earlier records its history needs (#108)."""
     from protego_cps.detection import dataset_evaluation as de
@@ -599,17 +601,6 @@ def test_records_built_in_chunks_equal_the_whole(hai_fixture, configuration):
             assert de._sampled_records(frame, source, features, 10**9).equals(whole)
 
 
-def test_rolling_features_are_built_whole(hai_fixture):
-    """Their rounding depends on every earlier record (#109), so pieces would differ."""
-    from protego_cps.detection import dataset_evaluation as de
-
-    dataset = hai.load(str(hai_fixture))
-    for configuration in ("history", "per_stage", "device_classes"):
-        for source, features in model_definitions(dataset, configuration, 20).items():
-            (whole,) = de._chunks(dataset.train, source, features, 50)
-            pd.testing.assert_frame_equal(whole, de._records(dataset.train, source, features))
-
-
 def test_frames_with_missing_readings_are_built_whole(hai_fixture):
     from protego_cps.detection import dataset_evaluation as de
 
@@ -625,7 +616,7 @@ def test_reports_do_not_depend_on_the_chunk_size(hai_fixture, monkeypatch):
     from protego_cps.detection import dataset_evaluation as de
 
     dataset = hai.load(str(hai_fixture))
-    configurations = ("per_record", "per_stage", "dynamics", "plant_dynamics")
+    configurations = ("per_record", "history", "per_stage", "dynamics", "plant_dynamics")
     monkeypatch.setattr(de, "CHUNK_RECORDS", 10**9)
     whole = evaluate_dataset(
         dataset, DETECTION, {"alpha": "auto"}, train_max_records=4000, configurations=configurations

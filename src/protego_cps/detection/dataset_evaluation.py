@@ -215,18 +215,13 @@ def _chunks(frame: pd.DataFrame, source: str, features: LayerFeatures, size: int
     source, so each piece is built with that many earlier records before it,
     which are then dropped. Lags fall back to a source's first known value,
     which a piece may not see when readings are missing; a frame with missing
-    readings is therefore built whole. So is a definition with rolling means or
-    standard deviations: pandas updates them record by record, so their
-    rounding depends on every earlier record of the source, and pieces would
-    give slightly different values from a whole split (#109); the published
-    figures were measured on whole splits.
+    readings is therefore built whole. Rolling means and standard deviations
+    depend on their window only (#109), so pieces give the same values.
     """
     size = size or CHUNK_RECORDS
     depth = features.history_depth() if features.history else 0
-    rolling = any(kind in ("rolling_mean", "rolling_std") for kind, _ in features.history)
     whole = (
         len(frame) <= size
-        or rolling
         or frame[list(features.fields)].isna().to_numpy().any()
         and bool(features.history)
     )
