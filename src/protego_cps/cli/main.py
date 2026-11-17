@@ -945,7 +945,7 @@ def cmd_demo(args):
 
 def _evaluate_dataset(args):
     from protego_cps.datasets import DatasetError, loaders
-    from protego_cps.detection.dataset_evaluation import evaluate_dataset
+    from protego_cps.detection.dataset_evaluation import CONFIGURATIONS, evaluate_dataset
 
     try:
         dataset = loaders()[args.dataset].load(args.path, args.version, fetch=args.download)
@@ -962,6 +962,8 @@ def _evaluate_dataset(args):
         train_max_records=args.train_max_records or SERVICE["train_max_records"],
         warn_minutes=SERVICE["training_range_warn_minutes"],
         warn_share=SERVICE["training_range_warn_share"],
+        # In report order, each once, whatever the order on the command line.
+        configurations=tuple(c for c in CONFIGURATIONS if c in (args.config or CONFIGURATIONS)),
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return EXIT_OK
@@ -977,6 +979,9 @@ def cmd_evaluate(args):
         return EXIT_CONFIG
     if args.scenario and not args.adversarial:
         print("--scenario needs --adversarial", file=sys.stderr)
+        return EXIT_CONFIG
+    if args.config and not args.dataset:
+        print("--config needs --dataset", file=sys.stderr)
         return EXIT_CONFIG
     if args.dataset:
         return _evaluate_dataset(args)

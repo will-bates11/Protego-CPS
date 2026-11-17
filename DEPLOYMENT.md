@@ -1068,6 +1068,8 @@ Eight configurations are compared, all with every tag that varies during trainin
 - **dynamics_unchecked**: the same, with relations judging every record (`"relation_envelope": false`; see "Outside the training regime").
 - **plant_dynamics**: `dynamics` with one model over every stage's tags, so each tag is also predicted from the other stages' tags.
 
+`--config NAME` runs only the named configurations (repeatable; default: all), which are listed in `protego-cps evaluate --help`; an unknown name exits 2 with the valid ones. Each configuration is trained and evaluated on its own, so a subset reports the same numbers for its configurations as a full run, in report order whatever the order given. It saves time, and memory where the heaviest configuration is left out: on HAI 21.03, `--config per_record` peaked at 2.1 GB of resident memory and took 24 seconds, while `--config plant_dynamics` alone peaked at 7.8 GB (125 seconds), nearly all of a full run's. Fewer training records hardly lower that peak (7.6 GB with `--train-max-records 50000`), so `plant_dynamics` on HAI needs a machine with about 8 GB free (#108 tracks lowering it).
+
 These datasets hold process readings only, so everything runs on the sensor layer and a finding needs one significant layer. Cross-layer correlation, which distinguishes this project, is not measured by them; the synthetic evaluation remains the only measure of it.
 
 | Dataset | Access | Command |

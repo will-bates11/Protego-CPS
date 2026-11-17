@@ -11,6 +11,7 @@ import argparse
 
 from protego_cps.cli import view
 from protego_cps.detection.adversarial_scenarios import SCENARIOS
+from protego_cps.detection.dataset_configurations import CONFIGURATIONS as DATASET_CONFIGURATIONS
 from protego_cps.layers import LAYERS
 
 HEALTH_DESCRIPTION = """Health checks for monitoring and container orchestration.
@@ -244,6 +245,14 @@ def parse_main(argv=None):
         "--dataset",
         choices=("hai", "batadal", "skab", "tep", "swat", "wadi"),
         help="evaluate on a public CPS dataset instead of synthetic data",
+    )
+    evaluate_parser.add_argument(
+        "--config",
+        action="append",
+        choices=DATASET_CONFIGURATIONS,
+        metavar="NAME",
+        help="with --dataset, run only this configuration (repeatable; default: all): "
+        + ", ".join(DATASET_CONFIGURATIONS),
     )
     evaluate_parser.add_argument(
         "--path",
