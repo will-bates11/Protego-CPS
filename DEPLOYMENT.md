@@ -356,9 +356,10 @@ A model's threshold is set by the most extreme of its held-out training records,
 
 - The model in service scores the new training records first, and those it rates as strong anomalies (at least twice as extreme as anything in its own held-out training data) are left out. The run logs a warning with their number, and the new model's provenance records their ids (`screened`), so `verify-model` and `train --reproduce` still check the same records.
 - A new deviation model whose threshold lies more than `TRAIN_MAX_THRESHOLD_RISE` times further from normal than the one in service is refused: nothing is written, the models in service stay, and the command exits 1. On the synthetic plant, with 0.5% or more of the training records being the attack, the threshold rose 14 to 34 times (10 times at 0.1%); with clean data, at most 1.2 times. Between the two halves of each public dataset's attack-free training data, in either order, the recommended whole-plant relation model with lag features (`plant_dynamics`) moved by at most 5.1 times, but 6 of the 82 models compared moved by more than 10 times: per-stage models with a tag that barely varied in one half and not in the other, by up to 76 million times (HAI's stage P1 with relations and no lags). Retraining such a model can be refused although nothing is wrong: check the training window, then rerun with `--accept-threshold-change`.
+- A new deviation model that could never flag a record is refused, whatever the options and on the first training too: when a held-out training record scores as far out as any value can (scores are bounded at 1e9), the threshold lies beyond every possible score, and the model would look healthy while detecting nothing (#116). Nothing is written and the command exits 1, naming the layer; check the training window and the feature definition for a field that takes extreme values. Every fit, `protego-cps evaluate` included, logs a warning in that case.
 - After the plant deliberately changes how it runs (new setpoints, a new mode), the new operation looks anomalous to the old model too: retrain with `protego-cps train --no-screen`, and with `--accept-threshold-change` if the threshold check refuses, once the change is confirmed. The per-source training-range warning ("Outside the training range") is the usual sign that this is due.
 
-Neither guard protects the first training, when no model is in service, nor a model in service that the trainer's key cannot verify (after a key rotation; the run logs it): train first on a period known to be free of attacks. Whatever the first training window holds becomes normal for that model and, through screening, for every later one, so an attacker active during commissioning, a faulty sensor or a test run left in the data is learned silently.
+Neither of the first two guards protects the first training, when no model is in service, nor a model in service that the trainer's key cannot verify (after a key rotation; the run logs it): train first on a period known to be free of attacks. Whatever the first training window holds becomes normal for that model and, through screening, for every later one, so an attacker active during commissioning, a faulty sensor or a test run left in the data is learned silently.
 
 Nothing in the records alone tells such a window apart from normal operation, so the first training is not refused. Instead it reports what stands out (#105), as a warning naming the sources and fields, and in the model's signed provenance as `first_training` (absent from retrained models):
 
@@ -956,7 +957,7 @@ Lag features are predictors only; they are not judged themselves. Because errors
 
 #### Outside the training regime
 
-Relations learned in one operating regime need not hold in another. On HAI 20.07, stage P1 runs in normal operation at valve positions training never saw (`p1_pcv02z` down to 11.61, against 11.98 to 12.24 in training), and relation models without a check flagged a third of normal readings there (#59). So by default, a record with any input outside the training regime is not judged by relations: the regime is each input between its 0.05th and 99.95th percentiles in training, widened by a tenth of that span each side, and outside it each field is judged by its distance from its training median, in its own interquartile ranges, as a model of values alone would judge it. Far-out values still stand out, while a modest move to an untrained regime does not. Such records are counted in `protego_relation_outside_records_total`, and the first ones per layer are logged as a warning: if the plant now runs in that regime, retrain on data that covers it, and relations judge it again.
+Relations learned in one operating regime need not hold in another. On HAI 20.07, stage P1 runs in normal operation at valve positions training never saw (`p1_pcv02z` down to 11.61, against 11.98 to 12.24 in training), and relation models without a check flagged a third of normal readings there (#59). So by default, a record with any input outside the training regime is not judged by relations: the regime is each input between its 0.05th and 99.95th percentiles in training, widened by a tenth of that span each side, and outside it each field is judged by its distance from its training median, in its own interquartile ranges, as a model of values alone would judge it. A field that sits at one value for most of training (a parked valve, a pump status, a manual/auto switch) has no interquartile range to measure that distance in, so it keeps its relation error there too (#116). Before, its other usual values counted as infinitely far out, and a model whose held-out training data held one could never flag anything: stage P1's `relations` model on HAI 20.07, 22.04 and 23.05, and stage P2's `dynamics` model on HAI 23.05. Far-out values still stand out, while a modest move to an untrained regime does not. Such records are counted in `protego_relation_outside_records_total`, and the first ones per layer are logged as a warning: if the plant now runs in that regime, retrain on data that covers it, and relations judge it again.
 
 The check costs detection where test data leaves the training range but the relations still hold, as on HAI 21.03 and 22.04, whose normal test data lies outside the training range in up to 42% of a stage's readings. Set `"relation_envelope": false` to let relations judge every record, only for plants whose training data covers every regime they run in, checked as below.
 
@@ -966,17 +967,17 @@ Per-stage models on public datasets (see "Evaluation on public datasets"); `dyna
 
 | | per_stage (values) | dynamics | dynamics, unchecked | dynamics, whole plant |
 |---|---|---|---|---|
-| HAI 21.03 | 88%, 5.6 false alarm episodes a day | 84%, 2.1 a day | 98%, 1.7 a day | 84%, 2.1 a day |
-| HAI 22.04 | 33%, 6.2 a day | 45%, 1.2 a day | 64%, 0.72 a day | 40%, 0.48 a day |
-| BATADAL | 5 of 7, none in 174 days | 4 of 7, 1 in 174 days | 6 of 7, 1 in 174 days | 5 of 7, 1 in 174 days |
-| HAI 23.05 | 10%, 7.6 a day | 42%, 3.0 a day | 29%, 2.1 a day | **54%, 1.2 a day** |
-| HAI 20.07 | 66%, 3.5 a day | 53%, 1.6 a day (0.03% of normal readings flagged) | fails: 35% of normal readings flagged | **66%, 0.39 a day** (0.01%) |
+| HAI 21.03 | 88%, 5.6 false alarm episodes a day | 84%, 2.4 a day | 98%, 1.7 a day | 80%, 1.9 a day |
+| HAI 22.04 | 33%, 6.2 a day | 47%, 0.72 a day | 64%, 0.72 a day | 40%, 0.48 a day |
+| BATADAL | 5 of 7, none in 174 days | 6 of 7, 1 in 174 days | 6 of 7, 1 in 174 days | **7 of 7, 1 in 174 days** |
+| HAI 23.05 | 10%, 7.6 a day | 27%, 2.7 a day | 29%, 2.1 a day | **52%, 1.2 a day** |
+| HAI 20.07 | 66%, 3.5 a day | 74%, 1.8 a day (0.04% of normal readings flagged) | fails: 35% of normal readings flagged | **66%, none** (0.01%) |
 | Tennessee Eastman (held out) | 21 of 21, but 9% of normal readings flagged (chance 99.8%) | **18 of 21, none in 44 days** | 18 of 21, none in 44 days | one stage: as `dynamics` |
 | SKAB (held out) | every configuration fails: 65 to 83% of normal readings flagged | | | |
 
 The whole-plant column (`plant_dynamics`) was added after the others, in #79, and was run once on every dataset with nothing tuned for it.
 
-`dynamics` is never far behind the best configuration and fails nowhere a values-only model works. On Tennessee Eastman it detects every fault except 3, 9 and 15, the three known to be nearly invisible in the data, with no false alarm in 44 days, where values alone flag 9% of normal readings. Unchecked relations detect more on HAI 21.03 and 22.04, whose training covers their test regimes well enough, and fail on HAI 20.07. SKAB's training session ran the testbed at flows of 121 to 128 l/min and motor temperatures of 88 to 91 degrees, its experiments down to 31 l/min and 66 degrees: 80 to 90% of normal test readings lie outside the training range, and no model trained on that session can judge them; `protego_records_outside_training_total` shows this (see "Outside the training range").
+`dynamics` fails nowhere a values-only model works, but detects half as many of HAI 23.05's attacks as the whole-plant model. On Tennessee Eastman it detects every fault except 3, 9 and 15, the three known to be nearly invisible in the data, with no false alarm in 44 days, where values alone flag 9% of normal readings. Unchecked relations detect more on HAI 21.03 and 22.04, whose training covers their test regimes well enough, and fail on HAI 20.07. SKAB's training session ran the testbed at flows of 121 to 128 l/min and motor temperatures of 88 to 91 degrees, its experiments down to 31 l/min and 66 degrees: 80 to 90% of normal test readings lie outside the training range, and no model trained on that session can judge them; `protego_records_outside_training_total` shows this (see "Outside the training range").
 
 Before relying on any model, check the share of records it flags on recent normal operation (`protego_record_anomalies_total` divided by `protego_records_scored_total`) and the share outside its training range (`protego_records_outside_training_total`, see "Outside the training range"). Retrain when the first rises above about 1%, or the second rises and stays up. Limitations:
 
@@ -1168,38 +1169,38 @@ Results at the default settings (`DETECTOR=deviation`, `DETECTOR_CONTAMINATION` 
 | HAI 21.03: 50 attacks, 4.7 test days | per_record | 57 | 66% (33) | 0.4% | 59 s | 1.1 a day | 0.82 / 0.26 / 0.13% |
 |  | history | 57 | 2% (1) | 1.2% | 299 s | 2.8 a day | 0.03 / 0.00 / 0.04% |
 |  | per_stage | 30, 10, 5, 12 | 88% (44) | 2.3% | 58 s | 5.6 a day | 0.74 / 0.34 / 0.28% |
-|  | relations | 30, 10, 5, 12 | 92% (46) | 4.3% | 58 s | 4.1 a day | 0.60 / 0.57 / 0.87% |
-|  | dynamics | 30, 10, 5, 12 | 94% (47) | 4.4% | 58 s | 4.1 a day | 0.53 / 0.36 / 0.73% |
+|  | relations | 30, 10, 5, 12 | 90% (45) | 4.3% | 58 s | 4.1 a day | 0.60 / 0.57 / 0.86% |
+|  | dynamics | 30, 10, 5, 12 | 94% (47) | 4.6% | 58 s | 4.5 a day | 0.53 / 0.36 / 0.73% |
 |  | dynamics_unchecked | 30, 10, 5, 12 | 100% (50) | 1.5% | 57 s | 3.9 a day | 0.81 / 0.67 / 0.36% |
-|  | plant_dynamics | 57 | 88% (44) | 3.6% | 58 s | 1.9 a day | 0.53 / 0.32 / 0.66% |
+|  | plant_dynamics | 57 | 88% (44) | 3.9% | 58 s | 2.8 a day | 0.53 / 0.32 / 0.66% |
 | HAI 22.04: 58 attacks, 4.2 test days | per_record | 68 | 0% | 0.0% |  | 0 a day | 0.00 / 0.00 / 0.00% |
 |  | history | 68 | 9% (5) | 1.6% | 52 s | 3.6 a day | 0.31 / 0.01 / 0.09% |
 |  | per_stage | 34, 16, 7, 11 | 33% (19) | 2.8% | 52 s | 6.2 a day | 0.55 / 0.07 / 0.20% |
-|  | relations | 34, 16, 7, 11 | 28% (16) | 0.2% | 52 s | 0.48 a day | 0.95 / 0.22 / 0.04% |
-|  | dynamics | 34, 16, 7, 11 | 59% (34) | 1.6% | 52 s | 2.9 a day | 0.79 / 0.18 / 0.17% |
+|  | relations | 34, 16, 7, 11 | 43% (25) | 11.5% | 53 s | 6.2 a day | 0.37 / 0.25 / 1.49% |
+|  | dynamics | 34, 16, 7, 11 | 60% (35) | 1.1% | 53 s | 2.4 a day | 0.78 / 0.19 / 0.18% |
 |  | dynamics_unchecked | 34, 16, 7, 11 | 69% (40) | 1.3% | 52 s | 3.6 a day | 0.85 / 0.29 / 0.17% |
-|  | plant_dynamics | 68 | 50% (29) | 0.4% | 53 s | 0.72 a day | 0.97 / 0.30 / 0.03% |
+|  | plant_dynamics | 68 | 52% (30) | 0.5% | 53 s | 0.96 a day | 0.95 / 0.30 / 0.05% |
 | BATADAL: 7 attacks, 174.0 test days | per_record | 36 | 29% (2) | 0.0% | 24 h | 0 in 174 days | 0.96 / 0.16 / 0.08% |
 |  | history | 36 | 29% (2) | 0.0% | 24 h | 0 in 174 days | 0.97 / 0.19 / 0.08% |
 |  | per_stage | 12, 15, 7, 2 | 71% (5) | 0.0% | 49 h | 0 in 174 days | 0.81 / 0.25 / 0.81% |
 |  | relations | 12, 15, 7, 2 | 100% (7) | 53.1% | 17 h | 26 in 174 days | 0.77 / 0.35 / 1.36% |
-|  | dynamics | 12, 15, 7, 2 | 57% (4) | 2.7% | 12 h | 1 in 174 days | 0.64 / 0.35 / 2.58% |
+|  | dynamics | 12, 15, 7, 2 | 86% (6) | 2.7% | 15 h | 1 in 174 days | 0.72 / 0.49 / 2.58% |
 |  | dynamics_unchecked | 12, 15, 7, 2 | 86% (6) | 2.7% | 13 h | 1 in 174 days | 0.97 / 0.48 / 0.22% |
-|  | plant_dynamics | 36 | 71% (5) | 2.7% | 9 h | 1 in 174 days | 0.68 / 0.30 / 1.87% |
+|  | plant_dynamics | 36 | 100% (7) | 2.7% | 9 h | 1 in 174 days | 0.85 / 0.53 / 1.22% |
 | HAI 23.05: 52 attacks, 3.3 test days | per_record | 66 | 4% (2) | 0.0% | 59 s | 0 a day | 0.58 / 0.01 / 0.03% |
 |  | history | 66 | 6% (3) | 0.8% | 59 s | 1.8 a day | 0.41 / 0.01 / 0.04% |
 |  | per_stage | 27, 16, 5, 11, 2, 2, 3 | 10% (5) | 3.4% | 59 s | 7.6 a day | 0.34 / 0.02 / 0.18% |
-|  | relations | 27, 16, 5, 11, 2, 2, 3 | 13% (7) | 32.5% | 59 s | 7 a day | 0.05 / 0.08 / 6.39% |
-|  | dynamics | 27, 16, 5, 11, 2, 2, 3 | 52% (27) | 4.6% | 59 s | 9.1 a day | 0.71 / 0.22 / 0.37% |
+|  | relations | 27, 16, 5, 11, 2, 2, 3 | 29% (15) | 32.4% | 59 s | 6.4 a day | 0.09 / 0.15 / 6.43% |
+|  | dynamics | 27, 16, 5, 11, 2, 2, 3 | 56% (29) | 4.6% | 59 s | 8.8 a day | 0.70 / 0.22 / 0.38% |
 |  | dynamics_unchecked | 27, 16, 5, 11, 2, 2, 3 | 56% (29) | 4.7% | 59 s | 9.4 a day | 0.72 / 0.28 / 0.45% |
-|  | plant_dynamics | 66 | 65% (34) | 1.7% | 58 s | 3 a day | 0.88 / 0.35 / 0.20% |
+|  | plant_dynamics | 66 | 65% (34) | 1.8% | 58 s | 3.3 a day | 0.87 / 0.33 / 0.20% |
 | HAI 20.07: 38 attacks, 5.2 test days | per_record | 51 | 8% (3) | 0.0% | 236 s | 0 a day | 0.26 / 0.00 / 0.04% |
 |  | history | 51 | 37% (14) | 1.3% | 167 s | 1.8 a day | 0.80 / 0.04 / 0.04% |
 |  | per_stage | 30, 8, 3, 10 | 66% (25) | 2.6% | 59 s | 3.5 a day | 0.91 / 0.38 / 0.15% |
-|  | relations | 30, 8, 3, 10 | 39% (15) | 8.1% | 99 s | 7.6 a day | 0.71 / 0.26 / 0.44% |
-|  | dynamics | 30, 8, 3, 10 | 61% (23) | 6.9% | 59 s | 8.4 a day | 0.74 / 0.27 / 0.38% |
+|  | relations | 30, 8, 3, 10 | 87% (33) | 96.9% | 99 s | 10 a day | 0.07 / 0.60 / 33.94% |
+|  | dynamics | 30, 8, 3, 10 | 87% (33) | 39.2% | 59 s | 9.9 a day | 0.55 / 0.48 / 1.64% |
 |  | dynamics_unchecked | 30, 8, 3, 10 | 92% (35) | 98.2% | 56 s | 9.9 a day | 0.08 / 0.79 / 37.90% |
-|  | plant_dynamics | 51 | 66% (25) | 0.3% | 109 s | 0.39 a day | 0.99 / 0.35 / 0.01% |
+|  | plant_dynamics | 51 | 76% (29) | 1.1% | 109 s | 1.6 a day | 0.96 / 0.43 / 0.08% |
 | Tennessee Eastman (held out): 21 faults, 44.0 test days | per_record | 52 | 100% (21) | 94.9% | 1 h | 8 in 44 days | 0.98 / 0.72 / 6.64% |
 |  | history | 52 | 100% (21) | 99.8% | 1 h | 15 in 44 days | 0.97 / 0.86 / 8.96% |
 |  | per_stage | 52 | 100% (21) | 99.8% | 1 h | 15 in 44 days | 0.97 / 0.86 / 8.96% |
@@ -1222,38 +1223,38 @@ With `DETECTOR_CONTAMINATION=0.00003`, recommended for `dynamics` (see "Relation
 | HAI 21.03: 50 attacks, 4.7 test days | per_record | 57 | 24% (12) | 0.0% | 85 s | 0 a day | 0.93 / 0.08 / 0.01% |
 |  | history | 57 | 0% | 0.4% |  | 0.86 a day | 0.00 / 0.00 / 0.01% |
 |  | per_stage | 30, 10, 5, 12 | 64% (32) | 0.5% | 58 s | 1.1 a day | 0.79 / 0.22 / 0.14% |
-|  | relations | 30, 10, 5, 12 | 78% (39) | 3.1% | 59 s | 0.64 a day | 0.49 / 0.26 / 0.63% |
-|  | dynamics | 30, 10, 5, 12 | 84% (42) | 3.7% | 58 s | 2.1 a day | 0.49 / 0.27 / 0.64% |
+|  | relations | 30, 10, 5, 12 | 74% (37) | 3.1% | 59 s | 0.64 a day | 0.48 / 0.26 / 0.62% |
+|  | dynamics | 30, 10, 5, 12 | 84% (42) | 3.8% | 58 s | 2.4 a day | 0.49 / 0.27 / 0.64% |
 |  | dynamics_unchecked | 30, 10, 5, 12 | 98% (49) | 0.7% | 57 s | 1.7 a day | 0.85 / 0.53 / 0.22% |
-|  | plant_dynamics | 57 | 84% (42) | 0.9% | 59 s | 2.1 a day | 0.87 / 0.26 / 0.09% |
+|  | plant_dynamics | 57 | 80% (40) | 0.8% | 59 s | 1.9 a day | 0.87 / 0.24 / 0.08% |
 | HAI 22.04: 58 attacks, 4.2 test days | per_record | 68 | 0% | 0.0% |  | 0 a day | 0.00 / 0.00 / 0.00% |
 |  | history | 68 | 7% (4) | 0.3% | 50 s | 0.72 a day | 0.69 / 0.01 / 0.02% |
 |  | per_stage | 34, 16, 7, 11 | 21% (12) | 0.5% | 52 s | 1.2 a day | 0.73 / 0.03 / 0.04% |
-|  | relations | 34, 16, 7, 11 | 29% (17) | 0.2% | 52 s | 0.48 a day | 0.99 / 0.22 / 0.01% |
-|  | dynamics | 34, 16, 7, 11 | 45% (26) | 0.9% | 53 s | 1.2 a day | 0.91 / 0.11 / 0.03% |
+|  | relations | 34, 16, 7, 11 | 43% (25) | 5.0% | 53 s | 5.5 a day | 0.63 / 0.24 / 0.50% |
+|  | dynamics | 34, 16, 7, 11 | 47% (27) | 0.4% | 53 s | 0.72 a day | 0.90 / 0.11 / 0.04% |
 |  | dynamics_unchecked | 34, 16, 7, 11 | 64% (37) | 0.5% | 53 s | 0.72 a day | 0.91 / 0.21 / 0.08% |
-|  | plant_dynamics | 68 | 40% (23) | 0.3% | 53 s | 0.48 a day | 0.98 / 0.19 / 0.01% |
+|  | plant_dynamics | 68 | 40% (23) | 0.3% | 53 s | 0.48 a day | 0.98 / 0.19 / 0.02% |
 | BATADAL: 7 attacks, 174.0 test days | per_record | 36 | 29% (2) | 0.0% | 24 h | 0 in 174 days | 0.98 / 0.16 / 0.05% |
 |  | history | 36 | 29% (2) | 0.0% | 24 h | 0 in 174 days | 0.98 / 0.19 / 0.05% |
 |  | per_stage | 12, 15, 7, 2 | 71% (5) | 0.0% | 49 h | 0 in 174 days | 0.81 / 0.24 / 0.76% |
 |  | relations | 12, 15, 7, 2 | 100% (7) | 53.1% | 17 h | 26 in 174 days | 0.78 / 0.35 / 1.30% |
-|  | dynamics | 12, 15, 7, 2 | 57% (4) | 2.7% | 12 h | 1 in 174 days | 0.65 / 0.34 / 2.42% |
+|  | dynamics | 12, 15, 7, 2 | 86% (6) | 2.7% | 15 h | 1 in 174 days | 0.73 / 0.48 / 2.42% |
 |  | dynamics_unchecked | 12, 15, 7, 2 | 86% (6) | 2.7% | 13 h | 1 in 174 days | 0.97 / 0.47 / 0.19% |
-|  | plant_dynamics | 36 | 71% (5) | 2.7% | 9 h | 1 in 174 days | 0.69 / 0.30 / 1.76% |
+|  | plant_dynamics | 36 | 100% (7) | 2.7% | 9 h | 1 in 174 days | 0.92 / 0.51 / 0.62% |
 | HAI 23.05: 52 attacks, 3.3 test days | per_record | 66 | 4% (2) | 0.0% | 59 s | 0 a day | 0.98 / 0.01 / 0.00% |
 |  | history | 66 | 4% (2) | 0.4% | 59 s | 0.91 a day | 0.71 / 0.00 / 0.01% |
 |  | per_stage | 27, 16, 5, 11, 2, 2, 3 | 8% (4) | 1.1% | 58 s | 2.4 a day | 0.66 / 0.02 / 0.04% |
-|  | relations | 27, 16, 5, 11, 2, 2, 3 | 8% (4) | 32.1% | 59 s | 4.9 a day | 0.05 / 0.07 / 6.31% |
-|  | dynamics | 27, 16, 5, 11, 2, 2, 3 | 42% (22) | 1.5% | 59 s | 3 a day | 0.82 / 0.17 / 0.15% |
+|  | relations | 27, 16, 5, 11, 2, 2, 3 | 19% (10) | 31.7% | 59 s | 4 a day | 0.08 / 0.13 / 6.32% |
+|  | dynamics | 27, 16, 5, 11, 2, 2, 3 | 27% (14) | 1.5% | 59 s | 2.7 a day | 0.81 / 0.12 / 0.12% |
 |  | dynamics_unchecked | 27, 16, 5, 11, 2, 2, 3 | 29% (15) | 1.2% | 59 s | 2.1 a day | 0.84 / 0.19 / 0.15% |
-|  | plant_dynamics | 66 | 54% (28) | 0.7% | 59 s | 1.2 a day | 0.92 / 0.25 / 0.09% |
+|  | plant_dynamics | 66 | 52% (27) | 0.8% | 59 s | 1.2 a day | 0.92 / 0.21 / 0.08% |
 | HAI 20.07: 38 attacks, 5.2 test days | per_record | 51 | 8% (3) | 0.0% | 236 s | 0 a day | 0.68 / 0.00 / 0.01% |
 |  | history | 51 | 37% (14) | 0.0% | 167 s | 0 a day | 0.93 / 0.03 / 0.01% |
 |  | per_stage | 30, 8, 3, 10 | 63% (24) | 0.1% | 59 s | 0.19 a day | 0.97 / 0.38 / 0.05% |
-|  | relations | 30, 8, 3, 10 | 37% (14) | 6.5% | 99 s | 6 a day | 0.77 / 0.25 / 0.31% |
-|  | dynamics | 30, 8, 3, 10 | 53% (20) | 1.1% | 66 s | 1.6 a day | 0.97 / 0.26 / 0.03% |
+|  | relations | 30, 8, 3, 10 | 79% (30) | 75.0% | 112 s | 22 a day | 0.16 / 0.43 / 9.14% |
+|  | dynamics | 30, 8, 3, 10 | 74% (28) | 1.3% | 128 s | 1.8 a day | 0.97 / 0.33 / 0.04% |
 |  | dynamics_unchecked | 30, 8, 3, 10 | 92% (35) | 98.1% | 56 s | 4.1 a day | 0.08 / 0.75 / 34.75% |
-|  | plant_dynamics | 51 | 66% (25) | 0.3% | 109 s | 0.39 a day | 0.99 / 0.35 / 0.01% |
+|  | plant_dynamics | 51 | 66% (25) | 0.0% | 119 s | 0 a day | 0.99 / 0.32 / 0.01% |
 | Tennessee Eastman (held out): 21 faults, 44.0 test days | per_record | 52 | 100% (21) | 94.9% | 1 h | 8 in 44 days | 0.98 / 0.72 / 6.64% |
 |  | history | 52 | 100% (21) | 99.8% | 1 h | 15 in 44 days | 0.97 / 0.86 / 8.96% |
 |  | per_stage | 52 | 100% (21) | 99.8% | 1 h | 15 in 44 days | 0.97 / 0.86 / 8.96% |
@@ -1286,13 +1287,14 @@ With `DETECTOR=isolation_forest` (contamination 0.01, `CORRELATION_ALPHA` auto),
 What this shows:
 
 - How the settings were chosen. The deviation detector's threshold (0.0003) and window significance (1e-9) were chosen on HAI 21.03's test split. `relations` (#55) and `dynamics` (#57) were developed on HAI 21.03 and 22.04, with BATADAL run after each choice; HAI 20.07 and 23.05 were then held out for #57 and run once. That run showed relation models failing when normal operation leaves the training regime, so for #59 HAI 20.07 and 23.05 became development data for the regime check, with HAI 21.03, 22.04 and BATADAL as regression checks; the variants compared were a moving baseline (each reading's mean over 600, 1800 or 3600 records subtracted), a regime check judging records outside it by their distance outside the regime or by their distance from the median, and both combined. Before any of them ran, SKAB and Tennessee Eastman were set aside, and they were run once after the choice, at the two contamination settings above.
-- `dynamics` at 0.00003 is the most dependable per-stage configuration: 84% and 45% of HAI 21.03's and 22.04's attacks and 42% of HAI 23.05's at one to three false alarm episodes a day, 53% of HAI 20.07's at 1.6 a day, and, held out, every detectable Tennessee Eastman fault with no false alarm in 44 days. Values alone per stage, at the same threshold, detect 64%, 21%, 8% and 63% of the four HAI versions' attacks, more than `dynamics` only on HAI 20.07, and flag 9% of Tennessee Eastman's normal readings.
+- `dynamics` at 0.00003 is the most dependable per-stage configuration: 84%, 47% and 74% of HAI 21.03's, 22.04's and 20.07's attacks at 0.72 to 2.4 false alarm episodes a day, though only 27% of HAI 23.05's, and, held out, every detectable Tennessee Eastman fault with no false alarm in 44 days. Values alone per stage, at the same threshold, detect 64%, 21%, 8% and 63% of the four HAI versions' attacks, fewer than `dynamics` on every version, and flag 9% of Tennessee Eastman's normal readings.
 - Without the regime check, relations detect more where training covers the test regime (98% and 64% on HAI 21.03 and 22.04) and fail where it does not (HAI 20.07: 35% of normal readings flagged).
 - SKAB measures nothing here: its training session and its experiments ran the testbed at different flows and temperatures, and every model flags most normal readings. 92% of its normal test readings are outside the training range (`normal_outside_training`), which is how the service reports such a mismatch (see "Outside the training range").
 - Isolation Forest's best HAI 21.03 configuration detected 72% at 23 false alarm episodes a day, and most of its per-stage "detections" were chance: 65% of attacks would be hit by its false alarms at random times.
-- One `dynamics` model over every stage's tags (`plant_dynamics`, #79) did better on HAI than one per stage: at 0.00003, 118 of the four versions' 198 attacks against 110, at about half the false alarm episodes (66% against 53% of HAI 20.07's at 0.39 against 1.6 a day, 54% against 42% of HAI 23.05's at 1.2 against 3.0 a day, the same on HAI 21.03, 40% against 45% of HAI 22.04's at 0.48 against 1.2 a day). Its stages are coupled, so a tag is often best predicted from another stage's tags. It also detected 5 of BATADAL's 7 attacks against 4. At the default 0.0003 it detected more still (88%, 50%, 65% and 66%) at no more than about three false alarm episodes a day, where per-stage `dynamics` reached 9 a day. Training and scoring cost grows with the square of the number of tags and their earlier values: evaluating HAI this way peaked at about 8 GB of memory.
+- One `dynamics` model over every stage's tags (`plant_dynamics`, #79) is the recommendation: at 0.00003 it detected 115 of the four HAI versions' 198 attacks against 111 for one model per stage, at fewer false alarm episodes on every version (52% against 27% of HAI 23.05's at 1.2 against 2.7 a day, 66% against 74% of HAI 20.07's at none against 1.8 a day, 80% against 84% of HAI 21.03's at 1.9 against 2.4 a day, 40% against 47% of HAI 22.04's at 0.48 against 0.72 a day). Its stages are coupled, so a tag is often best predicted from another stage's tags. It also detected all 7 of BATADAL's attacks against 6. At the default 0.0003 it detected more still (88%, 52%, 65% and 76%) at no more than about three false alarm episodes a day, where per-stage `dynamics` reached 10 a day. Training and scoring cost grows with the square of the number of tags and their earlier values: evaluating HAI this way peaked at about 8 GB of memory.
 - One deviation model over all tags with history features detects little on HAI: at most 9% of HAI 21.03's, 22.04's and 23.05's attacks (37% of HAI 20.07's): one tag that varies more in the held-out period sets the threshold for all. Judge tags by their values per stage, or by relations over the whole plant (see "Detection models").
 - These remain single-layer results on testbeds and a simulation, not plants, and most configurations miss many attacks.
+- The relation figures were re-measured for #116 (2026-11-18), which fixed relation models that could never flag. Several earlier figures had relied on the defect: on HAI 20.07 a scale of 3.6e9 on one parked tag stretched stage P1's later scaling, so P1 barely flagged while 45% of its normal test readings lie outside the training regime, and BATADAL's earlier detections partly came from a pump status counting as infinitely far out. Changes, at 0.00003: `plant_dynamics` 118 to 115 of HAI's 198 attacks and 5 to 7 of BATADAL's 7 (eTaPR F1 0.42 to 0.80), per-stage `dynamics` 110 to 111 (HAI 20.07 53% to 74%, HAI 23.05 42% to 27%), `relations` 74 to 102 of HAI's attacks but, on HAI 20.07, 9% of normal readings flagged instead of 0.3%. Tennessee Eastman and SKAB are unchanged. The smoothing and nonlinear comparisons under "eTaPR" were measured before and quote the earlier figures.
 
 ### eTaPR
 
@@ -1300,11 +1302,11 @@ eTaPR scores ranges of flagged readings against attacks rather than single readi
 
 | Dataset | per_record | per_stage | relations | dynamics | dynamics_unchecked | plant_dynamics |
 |---|---|---|---|---|---|---|
-| HAI 21.03 | 0.18 (16%) | 0.48 (48%) | 0.53 (62%) | 0.48 (52%) | 0.70 (82%) | 0.53 (56%) |
-| HAI 22.04 | 0 | 0.19 (17%) | 0.34 (28%) | 0.38 (38%) | 0.56 (57%) | 0.36 (33%) |
-| HAI 23.05 | 0.03 (2%) | 0.06 (6%) | 0.02 (2%) | 0.28 (27%) | 0.23 (19%) | 0.43 (42%) |
-| HAI 20.07 | 0 | 0.51 (47%) | 0.29 (26%) | 0.22 (16%) | 0.25 (63%) | 0.54 (50%) |
-| BATADAL | 0.34 (29%) | 0.38 (43%) | 0.59 (86%) | 0.50 (86%) | 0.79 (86%) | 0.42 (57%) |
+| HAI 21.03 | 0.18 (16%) | 0.48 (48%) | 0.53 (60%) | 0.48 (52%) | 0.70 (82%) | 0.53 (56%) |
+| HAI 22.04 | 0 | 0.19 (17%) | 0.28 (33%) | 0.38 (38%) | 0.56 (57%) | 0.36 (33%) |
+| HAI 23.05 | 0.03 (2%) | 0.06 (6%) | 0.13 (13%) | 0.17 (15%) | 0.23 (19%) | 0.33 (31%) |
+| HAI 20.07 | 0 | 0.51 (47%) | 0.13 (66%) | 0.44 (45%) | 0.25 (63%) | 0.52 (50%) |
+| BATADAL | 0.34 (29%) | 0.38 (43%) | 0.58 (86%) | 0.55 (86%) | 0.79 (86%) | 0.80 (100%) |
 | Tennessee Eastman | 0.88 (100%) | 0.90 (100%) | 0.86 (90%) | 0.79 (81%) | 0.88 (86%) | 0.79 (81%) |
 | SKAB | 0.27 (26%) | 0.29 (29%) | 0.21 (21%) | 0.20 (21%) | 0.23 (21%) | 0.20 (21%) |
 
