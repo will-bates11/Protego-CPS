@@ -171,6 +171,21 @@ def test_the_threshold_check_refuses_a_poisoned_model(storage, model_dir):
     assert "screened" not in poisoned["provenance"]["data"]
 
 
+def test_a_model_that_could_never_flag_is_refused(storage, model_dir, monkeypatch):
+    """#116: such a model looks trained and detects nothing; no option writes it."""
+    _history(storage, FIRST)
+    main.train_models(storage, SIGNER, now=FIRST)
+    files = {p.name: p.read_bytes() for p in model_dir.iterdir()}
+    _history(storage, SECOND, seed=1)
+    monkeypatch.setattr(main, "never_flags", lambda pipeline: True)
+    for options in ({}, {"screen": False, "accept_threshold_change": True}):
+        with pytest.raises(main.NeverFlagsError, match="could never flag a record: sensor"):
+            main.train_models(storage, SIGNER, now=SECOND, **options)
+    assert issubclass(main.NeverFlagsError, main.TrainingDataError)
+    # Nothing was written.
+    assert {p.name: p.read_bytes() for p in model_dir.iterdir()} == files
+
+
 def test_the_threshold_limit_is_a_setting(storage, model_dir, monkeypatch):
     _history(storage, FIRST)
     main.train_models(storage, SIGNER, now=FIRST)

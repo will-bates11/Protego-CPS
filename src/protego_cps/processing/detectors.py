@@ -157,6 +157,12 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
     would judge it. Far-out values still stand out, while a modest move to a
     new regime does not. With envelope False, relations judge every record.
 
+    A field that holds one value for most of training (a parked valve, a pump
+    status, a manual/auto switch) has no interquartile range to measure its
+    distance in: its other usual values would count as infinitely far out,
+    and a model whose held-out records held one could never flag (#116).
+    Such a field keeps its relation error outside the regime too.
+
     :param fields: Column positions of the fields.
     :param context: Column positions of predictor-only columns (lag features).
     :param ridge: Penalty relative to the standardized inputs' variance.
@@ -200,8 +206,15 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
             error_iqr = np.subtract(*np.percentile(errors, [75, 25], axis=0))
             field_iqr = np.subtract(*np.percentile(values[:, :targets], [75, 25], axis=0))
             self.median_ = np.median(values[:, :targets], axis=0)
-            # Distance from the median, in field IQRs, in relation-error units.
-            self.outside_scale_ = np.maximum(error_iqr, 1e-12) / np.maximum(field_iqr, 1e-12)
+            # Fields without a spread to judge their values by keep relations.
+            self.keep_relation_ = field_iqr <= 1e-12
+            # Distance from the median, in field IQRs, in relation-error units
+            # (unused, and 1, for the fields that keep relations).
+            self.outside_scale_ = np.where(
+                self.keep_relation_,
+                1.0,
+                np.maximum(error_iqr, 1e-12) / np.maximum(field_iqr, 1e-12),
+            )
         # Typical grid step of each field's non-zero training readings.
         steps = reading_steps(values)
         self.resolution_ = np.full(values.shape[1], 10.0**-MAX_DECIMALS)
@@ -256,7 +269,12 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
         errors = np.sign(errors) * np.maximum(np.abs(errors) - self._rounding(values), 0.0)
         outside = self._outside(values)
         if outside.any():
-            errors[outside] = (values[outside, :targets] - self.median_) * self.outside_scale_
+            judged = (values[outside, :targets] - self.median_) * self.outside_scale_
+            # Fitted before #116: every field is judged by its value.
+            keep = getattr(self, "keep_relation_", None)
+            if keep is not None:
+                judged = np.where(keep, errors[outside], judged)
+            errors[outside] = judged
         return np.hstack([errors, others])
 
 

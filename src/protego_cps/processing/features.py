@@ -21,6 +21,7 @@ the imputer keeps every feature even when a column is entirely empty, so the
 model never sees NaN or infinite values.
 """
 
+import logging
 from typing import Any
 
 import numpy as np
@@ -34,12 +35,15 @@ from sklearn.svm import OneClassSVM
 from protego_cps.feature_config import BUILTIN_DERIVED, DEFAULTS, LayerFeatures
 from protego_cps.layers import FIELDS, check_layer
 from protego_cps.processing.detectors import (
+    CLIP,
     MaxDeviation,
     RelationResiduals,
     TailScaler,
     envelope,
     outside_envelope,
 )
+
+logger = logging.getLogger(__name__)
 
 DERIVED = BUILTIN_DERIVED
 
@@ -383,6 +387,13 @@ def fit_layer(
     pipeline = build_pipeline(layer, detection, definition).fit(records[~held])
     detector = pipeline.named_steps["detector"]
     detector.set_offset(detector.score_samples(pipeline[:-1].transform(reference)))
+    if never_flags(pipeline):
+        logger.warning(
+            "The %s model's threshold lies at the clip value (%.3g): it can never flag a "
+            "record. A held-out training record scored as far out as any value can.",
+            layer,
+            detector.offset_,
+        )
     scores = pipeline.decision_function(reference)
     # A strong anomaly deviates twice as far as anything in the reference data.
     strongest = float(np.min(detector.score_samples(pipeline[:-1].transform(reference))))
@@ -391,6 +402,17 @@ def fit_layer(
         "strong_threshold": 2 * strongest - detector.offset_,
         "holdout_records": int(held.sum()),
     }
+
+
+def never_flags(pipeline: Pipeline) -> bool:
+    """
+    Whether a deviation model's threshold lies at the clip value, so that no
+    record can score below it: a model that looks trained but is silent
+    (#116). Scores are bounded by CLIP, so a threshold within a factor of 10
+    of it leaves nothing that can be flagged in practice.
+    """
+    detector = pipeline.named_steps.get("detector")
+    return isinstance(detector, MaxDeviation) and detector.offset_ <= -CLIP / 10
 
 
 def calibrate(

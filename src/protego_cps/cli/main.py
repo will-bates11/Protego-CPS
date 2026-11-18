@@ -84,6 +84,7 @@ from protego_cps.model_signing import (
     TrustedKeys,
     load_signer,
 )
+from protego_cps.processing.features import never_flags
 from protego_cps.status_server import ServiceStatus, start_status_server
 from protego_cps.storage import get_storage
 
@@ -123,6 +124,10 @@ class TrainingDataError(Exception):
 
 class ThresholdRiseError(TrainingDataError):
     """A new model's threshold rose too far above the model's in service."""
+
+
+class NeverFlagsError(TrainingDataError):
+    """A new model's threshold lies where no record can reach it."""
 
 
 # Model keys. Training holds the private key; detection holds public keys only.
@@ -224,6 +229,7 @@ def train_models(
     :raises TrainingDataError: If a layer has fewer than TRAIN_MIN_RECORDS records,
         before or after screening.
     :raises ThresholdRiseError: If a model's threshold rose too far.
+    :raises NeverFlagsError: If a model could never flag a record (#116).
     """
     now = now or _utcnow()
     model_dir = model_dir or MODEL_DIR
@@ -356,6 +362,7 @@ def train_models(
     trusted = TrustedKeys.of(signer.public_key())
     fitted: list[tuple[str, dict[str, Any], str, str | None, Any]] = []
     refused: list[str] = []
+    silent: list[str] = []
     for (layer, model_class), (frame, skipped, beyond) in selected_records.items():
         features = features_of(layer, model_class)
         path = model_path(model_dir, layer, model_class)
@@ -400,6 +407,8 @@ def train_models(
             report = first_training.report(frame, bundle["pipeline"], layer, features)
             bundle["provenance"]["first_training"] = report
             first_training.log(label, report)
+        if never_flags(bundle["pipeline"]):
+            silent.append(label)
         rise = screening.threshold_rise(previous, bundle["pipeline"])
         if rise is not None and rise > SERVICE["train_max_threshold_rise"]:
             message = f"{label}: threshold {rise:.3g} times the model in service's"
@@ -408,6 +417,14 @@ def train_models(
             else:
                 refused.append(message)
         fitted.append((path, bundle, layer, model_class, frame))
+    if silent:
+        # Not overridable: such a model would look healthy and detect nothing.
+        raise NeverFlagsError(
+            f"Refusing to write models that could never flag a record: {', '.join(silent)}. "
+            "A held-out training record scored as far out as any value can, so the "
+            "threshold lies beyond every possible score; check the training window and the "
+            "feature definition for a field that takes extreme values. No model was written."
+        )
     if refused:
         raise ThresholdRiseError(
             "Refusing to replace models whose threshold rose more than "

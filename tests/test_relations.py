@@ -20,12 +20,19 @@ from protego_cps.detection.service import DetectionService
 from protego_cps.feature_config import DEFAULTS, LayerFeatures, parse_features
 from protego_cps.layers import LAYERS
 from protego_cps.processing.detectors import (
+    CLIP,
     MAX_DECIMALS,
     RelationResiduals,
     TailScaler,
     reading_steps,
 )
-from protego_cps.processing.features import add_history, build_pipeline, fit_layer, score_records
+from protego_cps.processing.features import (
+    add_history,
+    build_pipeline,
+    fit_layer,
+    never_flags,
+    score_records,
+)
 
 DETECTION = {
     "detector": "deviation",
@@ -514,6 +521,91 @@ def test_records_outside_the_regime_get_value_errors():
     # The regime spans the training values with a tenth of their span to spare.
     span = np.quantile(train[:, 0], 0.9995) - np.quantile(train[:, 0], 0.0005)
     assert step.envelope_high_[0] == pytest.approx(np.quantile(train[:, 0], 0.9995) + span / 10)
+
+
+def _parked(n=6000, seed=1):
+    """The plant with a pump that runs only while the valve is well open, so it is
+    off in most of training (its interquartile range is zero), and a short spell
+    late in training, with the pump on, a little beyond anything before it."""
+    frame = _plant(n, seed)
+    rng = np.random.default_rng(seed + 3)
+    frame["pump"] = (frame["valve"] > np.quantile(frame["valve"], 0.8)).astype(float)
+    late = np.arange(int(n * 0.85), int(n * 0.85) + 40)
+    frame.loc[late, "valve"] = frame["valve"].max() + 2 + rng.normal(0, 0.3, len(late))
+    frame.loc[late, "flow"] = 3 * (frame.loc[late, "valve"] - 50) + 20 + rng.normal(0, 0.3, 40)
+    frame.loc[late, "pump"] = 1.0
+    return frame
+
+
+PUMP = LayerFeatures(fields=("valve", "flow", "pressure", "pump"), relations="linear")
+
+
+def test_a_field_parked_at_one_value_does_not_silence_the_model():
+    """#116: the pump's usual "on" counted as infinitely far out, so held-out
+    records outside the regime set the threshold beyond every possible score."""
+    pipeline, _ = fit_layer("sensor", DETECTION, _parked(), PUMP)
+    assert not never_flags(pipeline)
+    relations = pipeline.named_steps["relations"]
+    # The pump keeps its relation error; nothing is scaled beyond use.
+    assert relations.keep_relation_.tolist() == [False, False, False, True]
+    assert relations.outside_scale_.max() < 10
+    probe = _plant(50, 9)
+    probe["pump"] = 0.0
+    probe.loc[10:20, "flow"] += 15
+    flagged = pipeline.predict(probe) == -1
+    assert flagged[10:21].all()
+    assert not flagged[:10].any()
+
+
+def test_fields_without_a_spread_keep_their_relation_error_outside_the_regime():
+    train = _matrix(_plant(6000, seed=1))
+    rng = np.random.default_rng(4)
+    # A status at 1 most of the time, at 0 or 2 otherwise, related to the valve.
+    status = np.where(train[:, 0] > np.quantile(train[:, 0], 0.85), 2.0, 1.0)
+    status[rng.random(len(status)) < 0.05] = 0.0
+    constant = np.full(len(train), 7.0)
+    data = np.column_stack([train, status, constant])
+    step = RelationResiduals(fields=[0, 1, 2, 3, 4]).fit(data)
+    unchecked = RelationResiduals(fields=[0, 1, 2, 3, 4], envelope=False).fit(data)
+    assert step.keep_relation_.tolist() == [False, False, False, True, True]
+    assert np.all(step.outside_scale_ < 10)
+    probe = data[:4].copy()
+    probe[2:, 0] = step.envelope_high_[0] + 1.0
+    probe[2:, 3] = 2.0
+    errors = step.transform(probe)
+    relation = unchecked.transform(probe)
+    # Outside the regime, the valve, flow and pressure are judged by value, the
+    # status and the constant field by relations, as inside it.
+    judged = (probe[2:, :3] - step.median_[:3]) * step.outside_scale_[:3]
+    assert errors[2:, :3] == pytest.approx(judged)
+    assert errors[2:, 3:] == pytest.approx(relation[2:, 3:])
+    assert errors[:2] == pytest.approx(relation[:2])
+
+
+def test_relation_models_fitted_before_116_judge_every_field_by_value():
+    train = _matrix(_plant(6000, seed=1))
+    step = RelationResiduals(fields=[0, 1, 2]).fit(train)
+    probe = train[:4].copy()
+    probe[2:, 0] = step.envelope_high_[0] + 1.0
+    expected = step.transform(probe)
+    del step.keep_relation_
+    assert step.transform(probe) == pytest.approx(expected)
+
+
+def test_a_model_that_can_never_flag_is_reported(caplog):
+    """Any other path to a threshold at the clip value is caught too: here a
+    held-out spell of readings far beyond every possible score."""
+    train = _plant(6000, seed=1)
+    train.loc[5500:5520, "pressure"] = 1e12
+    with caplog.at_level("WARNING", logger="protego_cps.processing.features"):
+        pipeline, _ = fit_layer("sensor", DETECTION, train, VALUES)
+    assert pipeline.named_steps["detector"].offset_ <= -CLIP / 10
+    assert never_flags(pipeline)
+    assert "can never flag a record" in caplog.text
+    fine, _ = fit_layer("sensor", DETECTION, _plant(6000, seed=1), VALUES)
+    assert not never_flags(fine)
+    forest, _ = fit_layer("sensor", {**DETECTION, "detector": "isolation_forest"}, train, VALUES)
+    assert not never_flags(forest)
 
 
 def test_relation_envelope_option():
