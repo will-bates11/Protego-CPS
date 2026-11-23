@@ -369,6 +369,28 @@ def test_records_ingestion_would_reject_are_dropped(tmp_path):
         bridge._record("plant/p/process", payload, RECEIVED)
 
 
+def test_a_reconnection_says_how_long_and_whether_the_session_was_kept(tmp_path, caplog):
+    bridge, client = _bridge(tmp_path, [], FakeProducer())
+
+    class Code:
+        is_failure = False
+
+    def flags(present):
+        return type("Flags", (), {"session_present": present})()
+
+    with caplog.at_level(logging.INFO):
+        bridge._on_connect(client, None, flags(False), Code())
+        assert "Reconnected" not in caplog.text and "did not keep" not in caplog.text
+        bridge._on_disconnect(client, None, None, "lost")
+        bridge._on_connect(client, None, flags(True), Code())
+        assert "Reconnected to the MQTT broker after 0 s" in caplog.text
+        assert "did not keep" not in caplog.text
+        bridge._on_disconnect(client, None, None, "lost")
+        bridge._on_connect(client, None, flags(False), Code())
+    lost = [r for r in caplog.records if "did not keep the bridge's session" in r.getMessage()]
+    assert len(lost) == 1 and lost[0].levelno == logging.WARNING
+
+
 def test_bridge_status():
     class Bridge:
         connected = threading.Event()
@@ -561,6 +583,41 @@ def test_messages_not_produced_are_delivered_again_after_a_restart(tmp_path):
     connected, producer, _ = asyncio.run(_bridge_messages(mapping, [], 1, timeout=15.0))
     assert connected
     assert [v["sensor_1"] for _, v, _, _ in producer.sent] == [42.0]
+
+
+PASSWORD_LOGIN = {
+    "tls": {"ca_file": "test-ca.pem"},
+    "username": "bridge",
+    "password_file": "set below",
+}
+CERTIFICATE_LOGIN = {
+    "tls": {"ca_file": "test-ca.pem", "cert_file": "bridge.pem", "key_file": "bridge.key"}
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "port_variable, protocol, broker",
+    [
+        ("TEST_MQTT_TLS_PORT", "5", PASSWORD_LOGIN),
+        ("TEST_MQTT_TLS_PORT", "3.1.1", PASSWORD_LOGIN),
+        ("TEST_MQTT_CERT_PORT", "5", CERTIFICATE_LOGIN),
+    ],
+)
+def test_messages_published_while_the_bridge_is_down_arrive_when_it_returns(
+    tmp_path, port_variable, protocol, broker
+):
+    """Issue #131: the broker queues for the bridge's session while it is away."""
+    client_id = f"bridge-offline-{time.monotonic_ns()}"
+    mapping = _real_mapping(tmp_path, port_variable, protocol, client_id=client_id, **broker)
+    # First run: the session and its subscription exist once a message arrived.
+    connected, producer, _ = asyncio.run(_bridge_messages(mapping, [_reading(1)], 1))
+    assert connected and len(producer.sent) == 1
+    # The bridge is stopped; three messages are published.
+    _publish([_reading(i) for i in (2, 3, 4)])
+    connected, producer, _ = asyncio.run(_bridge_messages(mapping, [], 3))
+    assert connected
+    assert [v["sensor_1"] for _, v, _, _ in producer.sent] == [2.0, 3.0, 4.0]
 
 
 # The command

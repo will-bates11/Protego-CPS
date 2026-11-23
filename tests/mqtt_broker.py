@@ -11,6 +11,13 @@ mosquitto.conf with three listeners:
 - 8884: TLS, client certificate required, its common name as the user name;
 - 1883: no TLS, user name and password (for the insecure_plaintext setting).
 
+Authentication is set once for all listeners, not with per_listener_settings:
+with that setting Mosquitto 2.0.22 keeps an offline client's session but
+drops the messages published for it meanwhile (issue #131), which is what
+the bridge's at-least-once delivery rests on. The client-certificate
+listener takes the user name from the certificate, so the password file is
+not consulted there.
+
 Test material only: keys are unencrypted and readable by the broker's user.
 """
 
@@ -25,16 +32,15 @@ USER = "bridge"
 PASSWORD = "bridge-test-password"
 
 CONFIG = """\
-per_listener_settings true
 persistence false
 log_dest stdout
+allow_anonymous false
+password_file /mosquitto/config/passwd
 
 listener 8883
 cafile /mosquitto/config/test-ca.pem
 certfile /mosquitto/config/broker.pem
 keyfile /mosquitto/config/broker.key
-allow_anonymous false
-password_file /mosquitto/config/passwd
 
 listener 8884
 cafile /mosquitto/config/test-ca.pem
@@ -42,11 +48,8 @@ certfile /mosquitto/config/broker.pem
 keyfile /mosquitto/config/broker.key
 require_certificate true
 use_identity_as_username true
-allow_anonymous false
 
 listener 1883
-allow_anonymous false
-password_file /mosquitto/config/passwd
 """
 
 
