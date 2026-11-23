@@ -172,6 +172,16 @@ def test_duplicated_and_reordered_records_change_nothing(bench):
         assert results[variant]["false_alarms"] == 0
 
 
+def test_extreme_values_do_not_stop_the_service_or_hide_attacks(bench):
+    """#126: one reading at the largest float used to end the detection service."""
+    results = _by(adversarial.extreme_values(bench)["results"], "variant")
+    for variant in ("largest", "negative"):
+        assert results[variant]["recall"] == results["none"]["recall"] == 1.0
+        # The windows holding such a reading are reported for their source.
+        assert results[variant]["false_alarms"] > 0
+    assert results["none"]["false_alarms"] == 0
+
+
 def test_unknown_scenarios_are_refused():
     with pytest.raises(ValueError, match="Unknown scenarios"):
         adversarial.evaluate_adversarial(DETECTION, CORRELATION, scenarios=("bogus",))

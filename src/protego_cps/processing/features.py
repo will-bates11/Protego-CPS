@@ -33,7 +33,7 @@ from sklearn.preprocessing import FunctionTransformer, RobustScaler
 from sklearn.svm import OneClassSVM
 
 from protego_cps.feature_config import BUILTIN_DERIVED, DEFAULTS, LayerFeatures
-from protego_cps.layers import FIELDS, check_layer
+from protego_cps.layers import FIELDS, MAX_READING, check_layer
 from protego_cps.processing.detectors import (
     CLIP,
     MaxDeviation,
@@ -119,6 +119,7 @@ def add_history(
         index=df.index,
     ).sort_values(["source", "time", "id", "position"], kind="stable")
     values = df.loc[order.index, list(features.fields)].astype(float)
+    values = values.clip(-MAX_READING, MAX_READING)
     groups = order["source"]
     # Sorted by source first, so each source's records are contiguous.
     source_codes = pd.factorize(groups)[0]
@@ -173,7 +174,9 @@ def derive_features(
     history_names = list(features.history_names())
     if history_names and not all(name in df.columns for name in history_names):
         df = add_history(df, layer, features)
-    X = df.loc[:, list(features.fields)].astype(float).copy()
+    # Bounded, so that no derived feature overflows (see MAX_READING): a record
+    # beyond it is scored as the extreme it is instead of failing the batch.
+    X = df.loc[:, list(features.fields)].astype(float).clip(-MAX_READING, MAX_READING)
 
     if features.builtin:
         if layer == "sensor":
@@ -189,7 +192,9 @@ def derive_features(
     if history_names:
         X = pd.concat([X, df[history_names].astype(float)], axis=1)
 
-    return X.loc[:, list(features.feature_names(layer))]
+    # History of unbounded readings (a rolling deviation, a difference) can
+    # itself be infinite; missing values stay missing for the imputer.
+    return X.loc[:, list(features.feature_names(layer))].clip(-MAX_READING, MAX_READING)
 
 
 def build_detector(detection: dict[str, Any]) -> Any:

@@ -63,6 +63,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from protego_cps.layers import MAX_READING
 from protego_cps.processing.detectors import reading_steps
 
 # Records of each source compared against; the default of REPLAY_LOOKBACK_RECORDS.
@@ -149,6 +150,8 @@ def record_keys(
             else np.full(len(records), np.nan)
         )
         step = steps[i] if steps is not None else 0.0
+        # Bounded first: an absurd reading over a fine step overflows (#126).
+        values = np.clip(values, -MAX_READING, MAX_READING)
         columns[str(i)] = np.round(values / step) if step > 0 else values
     return pd.util.hash_pandas_object(pd.DataFrame(columns), index=False).to_numpy(dtype=np.uint64)
 
@@ -193,6 +196,7 @@ def grid(records: pd.DataFrame, fields: Sequence[str], steps: Sequence[float]) -
             else np.full(len(records), np.nan)
         )
         step = steps[i] if i < len(steps) else 0.0
+        values = np.clip(values, -MAX_READING, MAX_READING)
         rows[:, i] = np.round(values / step) if step > 0 else values
     return rows
 
