@@ -125,6 +125,10 @@ class MqttBridge:
         self._queue: asyncio.Queue | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._client: Any = None
+        # Monotonic time of the last disconnection, and whether this process
+        # has been connected before (see _on_connect).
+        self._disconnected_at: float | None = None
+        self._connected_before = False
 
     # MQTT network thread
 
@@ -140,10 +144,25 @@ class MqttBridge:
             self.mapping.broker.port,
             "resumed" if flags.session_present else "new",
         )
+        if self._connected_before:
+            away = time.monotonic() - (self._disconnected_at or time.monotonic())
+            if flags.session_present:
+                # What the broker queued meanwhile is delivered now, if it queues
+                # for offline sessions; the bridge cannot tell what was dropped.
+                logger.info("Reconnected to the MQTT broker after %.0f s", away)
+            else:
+                logger.warning(
+                    "The MQTT broker did not keep the bridge's session over a disconnection "
+                    "of %.0f s: messages published meanwhile were not delivered (broker "
+                    "restarted without persistence, or the session expired)",
+                    away,
+                )
+        self._connected_before = True
         client.subscribe([(s.topic, s.qos) for s in self.mapping.subscriptions])
 
     def _on_disconnect(self, client, userdata, flags, reason_code, properties=None):
         self.connected.clear()
+        self._disconnected_at = time.monotonic()
         metrics.BRIDGE_CONNECTED.set(0, bridge=BRIDGE)
         logger.warning("Disconnected from MQTT broker (%s); reconnecting", reason_code)
 

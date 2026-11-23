@@ -809,7 +809,21 @@ Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka fail
 
 Each record is checked exactly as ingestion will check it, so a record ingestion would reject (a missing field of the layer, an invalid `source_id`) is never produced. It goes to the layer's topic keyed by its `source_id`, with its event time as the Kafka timestamp. A message that cannot become a record (not JSON, a missing or non-numeric field, an invalid timestamp, an unmapped topic, too large) is dropped and counted in `protego_bridge_messages_total{bridge="mqtt", outcome=<reason>}`, and logged as one warning per batch and reason with the first topic, never the payload.
 
-Delivery is at least once with QoS 1: a message is acknowledged to the broker only after Kafka has accepted its record (or it was dropped), in the order the messages arrived. While the bridge is down the broker keeps its session and the unacknowledged messages; when it comes back they are delivered again. A bridge stopped between Kafka accepting a record and the acknowledgement therefore produces that record twice, with two Kafka positions; ingestion stores both. When Kafka is slow the bridge stops reading from the broker, which holds the messages, instead of buffering without bound; when producing fails the bridge exits with status 1.
+Delivery is at least once with QoS 1: a message is acknowledged to the broker only after Kafka has accepted its record (or it was dropped), in the order the messages arrived. While the bridge is down the broker keeps its session and the unacknowledged messages; when it comes back they are delivered again, provided the broker queues for offline sessions (see below). A bridge stopped between Kafka accepting a record and the acknowledgement therefore produces that record twice, with two Kafka positions; ingestion stores both. When Kafka is slow the bridge stops reading from the broker, which holds the messages, instead of buffering without bound; when producing fails the bridge exits with status 1.
+
+What the broker must do for that: keep the bridge's session while it is away and queue the QoS 1 messages published meanwhile. The bridge cannot tell whether it does, since a broker that keeps the session but drops the messages still reports the session as resumed. Check it once per broker configuration:
+
+1. Note `protego_bridge_messages_total{bridge="mqtt", outcome="produced"}`, then stop the bridge.
+2. Publish a few QoS 1 messages to a subscribed topic.
+3. Start the bridge. It logs `Connected to MQTT broker ... (session resumed)`, and once `/readyz` is ready the counter of the new process must show the messages published in step 2 (it starts from 0); if it stays at 0, the broker dropped them.
+
+Known so far:
+
+- Eclipse Mosquitto 2.0.22 with `per_listener_settings true` keeps the session and drops every message published while the client is away, with MQTT 5 and 3.1.1, and reports nothing (#131). With authentication set once for all listeners (no `per_listener_settings`), it queues them; that is the configuration the tests run against, with a password listener and a client-certificate listener.
+- How much is kept is the broker's setting: on Mosquitto `max_queued_messages` (1,000 per client by default) and `max_queued_bytes`; messages beyond that are dropped. For how long is the session expiry: `session_expiry_seconds` with MQTT 5, and the broker's own setting with 3.1.1 (`persistent_client_expiration` on Mosquitto, never by default).
+- A broker restarted without persistence (`persistence false` on Mosquitto) loses its sessions and what was queued for them.
+
+When the bridge reconnects without restarting, it logs how long it was away, and a warning if the broker did not keep its session, in which case the messages published meanwhile were not delivered. A bridge that restarts cannot know how long it was down; compare with the silence of its sources (see "Sources that go silent") and with `protego_bridge_last_produced_timestamp_seconds`.
 
 Status endpoints (`STATUS_PORT`): `/readyz` is ready while the bridge is connected to the broker (`mqtt_connected`) and its Kafka producer is started (`kafka_producer`). Metrics: `protego_bridge_messages_total{bridge, outcome}` (`produced`, or the reason a message was dropped), `protego_bridge_connected{bridge}` and `protego_bridge_last_produced_timestamp_seconds{bridge}`; alert when the last one gets old.
 
