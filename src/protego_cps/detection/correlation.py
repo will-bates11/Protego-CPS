@@ -55,6 +55,7 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from scipy.stats import binom
 
@@ -95,11 +96,49 @@ def window_totals(
     }
 
 
-def _layer_window(group, total, calibration, alpha):
-    count = int(len(group))
-    repeated = int(group["repeated"].sum()) if "repeated" in group else 0
-    beyond = int(group["beyond_limits"].sum()) if "beyond_limits" in group else 0
-    min_score = float(group["score"].min())
+def _bucket_stats(anomalies, keys):
+    """
+    A layer's anomalies summed up per (source, bucket start), in one pass: a
+    frame per bucket costs about a millisecond, which a flood of source ids
+    multiplies (#127).
+    :return: {(source, start): (count, repeated, beyond_limits, min_score, ids)},
+        ids being the bucket's record ids in the frame's order, or None.
+    """
+    grouped = anomalies.groupby(keys)
+    number = grouped.ngroup().to_numpy()
+    order = np.argsort(number, kind="stable")
+    index = grouped.size().index
+    starts = np.r_[0, np.cumsum(np.bincount(number, minlength=len(index)))]
+    scores = anomalies["score"].to_numpy(dtype=float)[order]
+
+    def summed(column):
+        if column not in anomalies:
+            return None
+        values = pd.to_numeric(anomalies[column], errors="coerce").fillna(0).to_numpy(dtype=float)
+        return np.add.reduceat(values[order], starts[:-1])
+
+    repeated, beyond = summed("repeated"), summed("beyond_limits")
+    ids = anomalies["id"].to_numpy()[order] if "id" in anomalies else None
+    # The lowest score of each bucket, missing scores aside.
+    lowest = np.fmin.reduceat(scores, starts[:-1])
+    return {
+        (str(source), pd.Timestamp(str(start))): (
+            int(starts[i + 1] - starts[i]),
+            int(repeated[i]) if repeated is not None else 0,
+            int(beyond[i]) if beyond is not None else 0,
+            float(lowest[i]),
+            ids[starts[i] : starts[i + 1]] if ids is not None else None,
+        )
+        for i, (source, start) in enumerate(index)
+    }
+
+
+def _layer_window(parts, total, calibration, alpha, tails):
+    """Judge one source's window in a layer from its buckets (see _bucket_stats)."""
+    count = sum(part[0] for part in parts)
+    repeated = sum(part[1] for part in parts)
+    beyond = sum(part[2] for part in parts)
+    min_score = float(np.fmin.reduce([part[3] for part in parts]))
     total = max(int(total), count)
     if calibration is None:
         # Without calibration every anomaly is significant.
@@ -108,13 +147,22 @@ def _layer_window(group, total, calibration, alpha):
         fp_rate = calibration["fp_rate"]
         level = fp_rate if alpha == "auto" else alpha
         # Probability of at least `count` false positives among `total` records.
-        p_value = float(binom.sf(count - 1, total, fp_rate))
+        # Remembered within a call: many sources share the same counts, and
+        # each evaluation of the distribution costs about 0.1 ms.
+        key = (count, total, fp_rate)
+        p_value = tails.get(key)
+        if p_value is None:
+            p_value = tails[key] = float(binom.sf(count - 1, total, fp_rate))
         # A replayed reading (see protego_cps.detection.repeats), or one beyond
         # its field's physical limits, counts as strong.
         strong = min_score <= calibration["strong_threshold"] or repeated > 0 or beyond > 0
         # Small tolerance: with one record the tail probability equals fp_rate exactly.
         significant = strong or p_value <= level * (1 + 1e-9)
-    ids = group["id"].astype(int).tolist() if "id" in group else []
+    ids: list[int] = []
+    if significant:
+        for part in parts:
+            if part[4] is not None and len(ids) < MAX_RECORD_IDS:
+                ids.extend(int(i) for i in part[4][: MAX_RECORD_IDS - len(ids)])
     return significant, {
         "count": count,
         "records": total,
@@ -123,7 +171,7 @@ def _layer_window(group, total, calibration, alpha):
         "strong": bool(strong),
         "repeated": repeated,
         "beyond_limits": beyond,
-        "record_ids": ids[:MAX_RECORD_IDS],
+        "record_ids": ids,
     }
 
 
@@ -174,6 +222,7 @@ def window_findings(
     window = pd.Timedelta(seconds=window_seconds)
     hop_delta = pd.Timedelta(seconds=hop)
     windows: dict[tuple[pd.Timestamp, str], dict[str, dict]] = {}
+    tails: dict[tuple[int, int, float], float] = {}
     for layer, frame in scored.items():
         if frame is None or frame.empty:
             continue
@@ -182,10 +231,7 @@ def window_findings(
         if anomalies.empty:
             continue
         keys = [_sources(anomalies).values, window_starts(anomalies["timestamp"], hop).values]
-        buckets = {
-            (str(source), pd.Timestamp(str(start))): group
-            for (source, start), group in anomalies.groupby(keys)
-        }
+        buckets = _bucket_stats(anomalies, keys)
         candidates = sorted(
             {
                 (source, start - j * hop_delta)
@@ -198,10 +244,9 @@ def window_findings(
         for source, start in candidates:
             members = [start + i * hop_delta for i in range(steps)]
             parts = [buckets[(source, m)] for m in members if (source, m) in buckets]
-            group = parts[0] if len(parts) == 1 else pd.concat(parts)
             total = sum(layer_totals.get((source, m), 0) for m in members)
             layer_calibration = overrides.get(source, calibration.get(layer))
-            significant, stats = _layer_window(group, total, layer_calibration, alpha)
+            significant, stats = _layer_window(parts, total, layer_calibration, alpha, tails)
             if significant:
                 windows.setdefault((start, source), {})[layer] = stats
 

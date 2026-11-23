@@ -18,7 +18,9 @@ TEST_DB_PORT, TEST_DB_USER, TEST_DB_PASSWORD, TEST_DB_NAME; the cps_data
 schema is dropped and recreated) instead of in memory. --sharded runs one
 instance of sharded detection, as `protego-cps detect` does (a service per
 shard, see protego_cps.detection.leases), instead of one service for every
-source. Prints one JSON object per case.
+source. --flood N measures instead what N source ids never seen before cost
+when they arrive in one window, each with one record per layer, normal and
+then anomalous (issue #127). Prints one JSON object per case.
 """
 
 import argparse
@@ -218,6 +220,71 @@ def run_case(
     }
 
 
+def run_flood(sources, flood, anomalous, postgres=False, seed=0, sharded=False):
+    """
+    `sources` sources send 6 records per layer in each of 8 windows; the
+    fourth also holds one record per layer of each of `flood` new sources.
+    :return: How long detection took to catch up after the windows before the
+        flood (median), the flood's and each of the two after it, as a dict.
+    """
+    rng = np.random.default_rng(seed)
+    signer = Signer.from_private_key(Ed25519PrivateKey.generate())
+    correlation = {"window_seconds": 60, "min_layers": 2, "alpha": 1e-9, "mode": "tumbling"}
+    with tempfile.TemporaryDirectory() as model_dir:
+        _train(model_dir, signer, DEFAULTS, False, rng)
+        storage = _storage(postgres)
+        clock = {"now": START}
+        service = _detection(
+            storage, model_dir, signer, correlation, lambda: clock["now"], False, DEFAULTS, sharded
+        )
+        names = _sources(sources, False)
+        seconds, found = [], []
+        for w in range(8):
+            window_start = START + timedelta(seconds=60 * w)
+            for layer in LAYERS:
+                rows = synthetic.normal_records(layer, sources * 6, rng)
+                for i, row in enumerate(rows):
+                    row["source_id"] = names[i % sources]
+                    row["timestamp"] = window_start + timedelta(seconds=10 * (i // sources))
+                if w == 3:
+                    extra = (
+                        [
+                            dict(synthetic.anomalous_record(layer, synthetic.COORDINATED, rng))
+                            for _ in range(flood)
+                        ]
+                        if anomalous
+                        else synthetic.normal_records(layer, flood, rng)
+                    )
+                    for i, row in enumerate(extra):
+                        row["source_id"] = f"flood-{i}"
+                        row["timestamp"] = window_start + timedelta(seconds=30)
+                    rows = rows + extra
+                storage.insert_records(layer, rows)
+            clock["now"] = window_start + timedelta(seconds=61)
+            began = time.perf_counter()
+            count = 0
+            more = True
+            while more:
+                findings, more = service.run_cycle()
+                count += len(findings)
+            seconds.append(time.perf_counter() - began)
+            found.append(count)
+        if postgres:
+            storage.close()
+    return {
+        "sources": sources,
+        "new_sources": flood,
+        "anomalous": anomalous,
+        "storage": "postgres" if postgres else "memory",
+        "sharded": sharded,
+        "usual_seconds": round(float(np.median(seconds[1:3])), 3),
+        "flood_window_seconds": round(seconds[3], 3),
+        "next_windows_seconds": [round(s, 3) for s in seconds[4:6]],
+        "findings": sum(found),
+        "peak_resident_mb_so_far": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024),
+    }
+
+
 def cases(quick):
     if quick:
         yield {"sources": 10, "per_window": 5, "windows": 4}
@@ -236,7 +303,22 @@ def main(argv=None):
         default="base,sliding,history,classes",
         help="comma-separated: base, sliding, history, classes (default: all)",
     )
+    parser.add_argument(
+        "--flood",
+        type=int,
+        metavar="N",
+        help="measure N new source ids arriving in one window instead (see above)",
+    )
     args = parser.parse_args(argv)
+    if args.flood is not None:
+        if args.flood < 1:
+            parser.error("--flood must be at least 1")
+        for anomalous in (False, True):
+            result = run_flood(
+                20, args.flood, anomalous, postgres=args.postgres, sharded=args.sharded
+            )
+            print(json.dumps(result), flush=True)
+        return 0
     variants = {
         "base": ("tumbling", False, False),
         "sliding": ("sliding", False, False),

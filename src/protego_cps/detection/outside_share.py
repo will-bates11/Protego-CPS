@@ -97,46 +97,55 @@ class OutsideShare:
         :param fields: For each record, the fields outside the range (optional).
         :return: The sources newly reported or cleared by these records.
         """
-        frame = pd.DataFrame(
-            {
-                "source": pd.Series(list(sources), dtype=object).astype(str).to_numpy(),
-                # Seconds since the epoch, whatever unit pandas stores times in.
-                "bucket": np.floor(
-                    (pd.to_datetime(pd.Series(list(timestamps))) - pd.Timestamp(0))
-                    .dt.total_seconds()
-                    .to_numpy()
-                    / self._bucket_seconds
-                ).astype(np.int64),
-                "outside": np.asarray(list(outside), dtype=bool),
-            }
-        )
-        if frame.empty:
+        source_names = pd.Series(list(sources), dtype=object).astype(str).to_numpy()
+        if not len(source_names):
             return []
+        # Seconds since the epoch, whatever unit pandas stores times in.
+        buckets = np.floor(
+            (pd.to_datetime(pd.Series(list(timestamps))) - pd.Timestamp(0))
+            .dt.total_seconds()
+            .to_numpy()
+            / self._bucket_seconds
+        ).astype(np.int64)
+        flags = np.asarray(list(outside), dtype=bool)
         names = list(fields) if fields is not None else None
+        # One pass over (source, bucket) groups instead of a frame per source:
+        # a flood of source ids must not cost a millisecond each (#127).
+        # Sources are numbered, and handled, in order of first appearance.
+        codes, uniques = pd.factorize(source_names)
+        order = np.lexsort((buckets, codes))
+        codes_sorted, buckets_sorted = codes[order], buckets[order]
+        starts = np.flatnonzero(
+            np.r_[True, (np.diff(codes_sorted) != 0) | (np.diff(buckets_sorted) != 0)]
+        )
+        sizes = np.diff(np.r_[starts, len(order)])
+        outs = np.add.reduceat(flags[order].astype(np.int64), starts)
+        group_codes = codes_sorted[starts]
+        group_buckets = buckets_sorted[starts]
+        # Where each source's groups begin; its buckets are ascending within.
+        bounds = np.r_[np.flatnonzero(np.r_[True, np.diff(group_codes) != 0]), len(starts)]
+        outside_rows: dict[int, list[int]] = {}
+        if names is not None:
+            for i in np.flatnonzero(flags):
+                outside_rows.setdefault(int(codes[i]), []).append(int(i))
         changes = []
-        for key, rows in frame.groupby("source", sort=False):
-            source = str(key)
+        for code, (low, high) in enumerate(zip(bounds[:-1], bounds[1:], strict=True)):
+            source = str(uniques[code])
+            first, latest = int(group_buckets[low]), int(group_buckets[high - 1])
             state = self._sources.get(source)
-            buckets = rows["bucket"].to_numpy()
             if state is None:
-                state = _Source(first=int(buckets.min()), latest=int(buckets.max()))
+                state = _Source(first=first, latest=latest)
                 self._sources[source] = state
             self._sources.move_to_end(source)
-            totals = rows.groupby("bucket")["outside"].agg(["size", "sum"])
-            for bucket, size, out in zip(
-                totals.index.to_numpy(),
-                totals["size"].to_numpy(),
-                totals["sum"].to_numpy(),
-                strict=True,
-            ):
-                counts = state.buckets.setdefault(int(bucket), [0, 0])
-                counts[0] += int(size)
-                counts[1] += int(out)
-            state.first = min(state.first, int(buckets.min()))
-            state.latest = max(state.latest, int(buckets.max()))
+            for g in range(low, high):
+                counts = state.buckets.setdefault(int(group_buckets[g]), [0, 0])
+                counts[0] += int(sizes[g])
+                counts[1] += int(outs[g])
+            state.first = min(state.first, first)
+            state.latest = max(state.latest, latest)
             if names is not None:
-                for i in rows.index[rows["outside"].to_numpy()]:
-                    state.fields.update(names[i])
+                for row in outside_rows.get(code, ()):
+                    state.fields.update(names[row])
             change = self._check(source, state)
             if change is not None:
                 changes.append(change)
