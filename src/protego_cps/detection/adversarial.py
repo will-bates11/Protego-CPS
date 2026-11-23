@@ -23,6 +23,7 @@ source is a false alarm.
 """
 
 import shutil
+import sys
 import tempfile
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -856,6 +857,43 @@ def duplication_reordering(bench, max_delay_windows=2.0):
     }
 
 
+def extreme_values(bench, every_windows=10):
+    """A producer reports readings near the largest float (#126)."""
+    window = timedelta(seconds=bench.window_seconds)
+    attacked = {(a["source_id"], a["time"]) for a in bench.attacks}
+
+    def manipulate(records, variant):
+        if variant == "none":
+            return records
+        value = sys.float_info.max if variant == "largest" else -sys.float_info.max
+        for layer, rows in records.items():
+            field = FIELDS[layer][0]
+            first = min(r["timestamp"] for r in rows)
+            done = set()
+            for r in rows:
+                index = int((r["timestamp"] - first) / window)
+                start = first + index * window
+                if (
+                    r["source_id"] == SOURCES[0]
+                    and index % every_windows == every_windows - 1
+                    and index not in done
+                    and (r["source_id"], start) not in attacked
+                ):
+                    r[field] = value
+                    done.add(index)
+        return records
+
+    return {
+        "description": f"In every {every_windows}th window, one source reports the largest "
+        "finite float (or its negative) in one field of every layer. Ingestion accepts it; "
+        "before #126 scoring it stopped the detection service. Each such window is a finding "
+        "of that source, counted here among the false alarms; the attacks must be detected "
+        "as without it.",
+        "changed": "recall, false alarms",
+        "results": bench.variants("variant", ("none", "largest", "negative"), manipulate),
+    }
+
+
 SCENARIO_FUNCTIONS = {
     "poisoned_training": poisoned_training,
     "replay": replay,
@@ -864,6 +902,7 @@ SCENARIO_FUNCTIONS = {
     "low_and_slow": low_and_slow,
     "missing_layer": missing_layer,
     "duplication_reordering": duplication_reordering,
+    "extreme_values": extreme_values,
 }
 
 

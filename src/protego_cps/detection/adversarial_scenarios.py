@@ -12,4 +12,5 @@ SCENARIOS = (
     "low_and_slow",
     "missing_layer",
     "duplication_reordering",
+    "extreme_values",
 )

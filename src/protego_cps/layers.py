@@ -22,6 +22,14 @@ TABLES = {
 
 SCHEMA = "cps_data"
 
+# No reading is taken to be larger than this in magnitude. Ingestion accepts
+# any finite number, and squaring one near the largest float (as a standard
+# deviation does) overflows to infinity, which no model can score: one such
+# record stopped detection (#126). Far beyond any physical quantity in any
+# unit and any 64-bit counter, and small enough that its square, and the
+# 32-bit floats Isolation Forest works in, stay finite.
+MAX_READING = 1e30
+
 # Optional identity of the device, host or service that produced a record.
 DEFAULT_SOURCE_ID = "unknown"
 SOURCE_ID_MAX_LENGTH = 128

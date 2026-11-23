@@ -868,3 +868,41 @@ def test_alert_outbox_migration_marks_existing_findings_delivered(pg_storage):
 def test_unknown_layer_never_reaches_sql(pg):
     with pytest.raises(ValueError):
         pg.fetch_records("sensor_data; DROP TABLE cps_data.anomalies")
+
+
+@pytest.mark.integration
+def test_readings_at_the_largest_float_are_stored_and_scored(pg):
+    """#126: what ingestion stores, detection must be able to score."""
+    import sys
+
+    import numpy as np
+
+    from protego_cps import synthetic
+    from protego_cps.processing.features import fit_layer, score_records
+
+    detection = {
+        "detector": "deviation",
+        "contamination": 0.001,
+        "n_estimators": 20,
+        "nu": 0.01,
+        "random_state": 0,
+        "strong_quantile": 0.0002,
+    }
+    now = datetime(2026, 1, 2)
+    records = synthetic.normal_records("sensor", 300, np.random.default_rng(0))
+    for i, record in enumerate(records):
+        record.update(timestamp=now + timedelta(seconds=i), source_id="plc-1")
+    extreme = {
+        "sensor_1": sys.float_info.max,
+        "sensor_2": -1e308,
+        "sensor_3": 50.0,
+        "timestamp": now + timedelta(seconds=400),
+        "source_id": "plc-x",
+    }
+    pg.insert_records("sensor", [*records, extreme])
+    stored = pg.fetch_records("sensor")
+    assert stored["sensor_1"].iloc[-1] == sys.float_info.max
+    pipeline, _ = fit_layer("sensor", detection, stored.iloc[:-1])
+    scored = score_records(pipeline, stored.tail(5))
+    assert np.isfinite(scored["score"]).all()
+    assert scored["is_anomaly"].tolist() == [False, False, False, False, True]

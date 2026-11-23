@@ -26,6 +26,7 @@ different digest or count (see check_training_data).
 import gzip
 import hashlib
 import json
+import logging
 import math
 import os
 import platform
@@ -42,11 +43,13 @@ import pandas as pd
 
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import Limit, beyond_limits, limits_as_dict, parse_limits
-from protego_cps.layers import DEFAULT_SOURCE_ID
+from protego_cps.layers import DEFAULT_SOURCE_ID, MAX_READING
 
 TRAINING_DATA_DOMAIN = "protego-cps.training-data.v1"
 DEVICE_CLASSES_DOMAIN = "protego-cps.device-classes.v1"
 LIBRARIES = ("numpy", "pandas", "scikit-learn", "scipy", "skops")
+
+logger = logging.getLogger(__name__)
 
 
 def _version(distribution: str) -> str | None:
@@ -334,7 +337,27 @@ def model_records(
     if missing:
         return records.iloc[:0], len(records)
     complete = records[fields].notna().all(axis=1).to_numpy(dtype=bool)
-    return records[complete], int((~complete).sum())
+    usable = records[complete]
+    # Not something to learn, whatever limits are configured (#126). Applied
+    # whenever a model's records are selected, so verifying selects the same.
+    values = usable[fields].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+    with np.errstate(invalid="ignore"):
+        absurd = (np.abs(values) > MAX_READING).any(axis=1)
+    if absurd.any():
+        sources = (
+            sorted(set(usable.loc[absurd, "source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)))
+            if "source_id" in usable
+            else []
+        )
+        logger.warning(
+            "%d training records have a reading beyond %g in magnitude and are left out%s; "
+            "check those sources for a fault or an attack",
+            int(absurd.sum()),
+            MAX_READING,
+            f" (sources: {', '.join(s[:60] for s in sources[:10])})" if sources else "",
+        )
+        usable = usable[~absurd]
+    return usable, int((~complete).sum())
 
 
 def within_limits(records: pd.DataFrame, limits: tuple[Limit, ...]) -> tuple[pd.DataFrame, int]:
