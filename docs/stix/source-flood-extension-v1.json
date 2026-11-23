@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/will-bates11/Protego-CPS/blob/main/docs/stix/source-flood-extension-v1.json",
+  "title": "Protego CPS source flood",
+  "description": "Property extension of a STIX 2.1 incident exported by Protego CPS (extension-definition--5bdbabc9-a15a-55fc-9dd2-bb0afe482dd2) for a flood of new source ids: more source ids never seen before appeared within one correlation window than DETECT_MAX_NEW_SOURCES admits, and the records of the further ones were not judged. The incident is published once, when the flood is noticed, with the counts so far. Timestamps are STIX timestamps (UTC, millisecond precision).",
+  "type": "object",
+  "required": [
+    "extension_type",
+    "flood_id",
+    "layers",
+    "since",
+    "until",
+    "max_new_sources",
+    "records",
+    "sources",
+    "sources_exact",
+    "sample_sources"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "extension_type": {
+      "const": "property-extension"
+    },
+    "flood_id": {
+      "type": "string",
+      "description": "The finding_id of the flood."
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "sensor",
+          "network",
+          "application"
+        ]
+      },
+      "description": "The layers with records that were not judged."
+    },
+    "since": {
+      "$ref": "#/$defs/timestamp",
+      "description": "When the first record of a new source was refused."
+    },
+    "until": {
+      "$ref": "#/$defs/timestamp",
+      "description": "When the latest one was, as of this version."
+    },
+    "max_new_sources": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "New source ids admitted per window (DETECT_MAX_NEW_SOURCES)."
+    },
+    "records": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Records not judged so far."
+    },
+    "sources": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Distinct source ids refused so far; a lower bound when sources_exact is false."
+    },
+    "sources_exact": {
+      "type": "boolean"
+    },
+    "sample_sources": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "string"
+      },
+      "description": "Some of the refused source ids."
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    }
+  }
+}

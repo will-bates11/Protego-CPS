@@ -626,6 +626,7 @@ def _service(storage, trusted_keys, model_dir=None, **shared):
         training_range_warn_minutes=SERVICE["training_range_warn_minutes"],
         silence_windows=SERVICE["silence_windows"],
         feed_loss_windows=SERVICE["feed_loss_windows"],
+        max_new_sources=SERVICE["detect_max_new_sources"],
         **shared,
     )
 

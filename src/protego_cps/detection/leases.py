@@ -58,6 +58,7 @@ _GAUGES: dict[str, tuple[Any, Callable[[list[float]], float]]] = {
     metrics.SOURCES_OUTSIDE_TRAINING.name: (metrics.SOURCES_OUTSIDE_TRAINING, sum),
     metrics.DETECTION_BACKLOG.name: (metrics.DETECTION_BACKLOG, max),
     metrics.FEED_LOST.name: (metrics.FEED_LOST, max),
+    metrics.SOURCE_FLOOD.name: (metrics.SOURCE_FLOOD, max),
     metrics.DETECTION_LAG.name: (metrics.DETECTION_LAG, max),
 }
 

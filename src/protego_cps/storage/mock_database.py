@@ -19,7 +19,7 @@ import pandas as pd
 
 from protego_cps import incidents
 from protego_cps.detection.shards import SHARDS, shard_of
-from protego_cps.findings import StoredFinding, is_feed_event
+from protego_cps.findings import StoredFinding, is_feed_event, is_service_event
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, check_layer
 from protego_cps.storage import KAFKA_COLUMNS, LeaseLost, MergeFunction
 
@@ -269,7 +269,7 @@ class MockStorage:
     def _store_finding(self, layer, details, merge, gap, by_source):
         entry = self._findings.get(details.get("finding_id") or "")
         if entry is None:
-            if gap is None or not details.get("finding_id") or is_feed_event(details):
+            if gap is None or not details.get("finding_id") or is_service_event(details):
                 self._append_anomaly(layer, details)
                 return StoredFinding("new", details)
             source = by_source.setdefault(incidents.source_of(details), {})

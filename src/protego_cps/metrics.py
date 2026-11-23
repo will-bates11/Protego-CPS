@@ -233,6 +233,20 @@ FEED_LOSSES = counter(
     "Times the records of a layer stopped arriving altogether.",
     ["layer"],
 )
+SOURCE_FLOOD = gauge(
+    "protego_source_flood",
+    "1 while records of new source ids beyond DETECT_MAX_NEW_SOURCES are not judged.",
+)
+SOURCE_FLOODS = counter(
+    "protego_source_floods_total",
+    "Times more new source ids appeared within a window than DETECT_MAX_NEW_SOURCES allows.",
+)
+SOURCE_FLOOD_RECORDS = counter(
+    "protego_source_flood_records_total",
+    "Records not judged: their source id was new and DETECT_MAX_NEW_SOURCES for the window "
+    "was used up.",
+    ["layer"],
+)
 FINDING_REVISIONS = counter(
     "protego_finding_revisions_total",
     "Stored findings revised by later evidence; escalated when severity rose.",

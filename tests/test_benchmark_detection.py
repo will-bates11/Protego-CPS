@@ -43,9 +43,17 @@ def test_a_flood_of_new_sources_is_measured(capsys):
     normal = benchmark.run_flood(4, 50, False)
     assert normal["new_sources"] == 50 and normal["findings"] == 0
     assert normal["flood_window_seconds"] > 0 and len(normal["next_windows_seconds"]) == 2
+    assert normal["records_not_judged"] == 0
+    assert normal["flood_detection_added_resident_mb"] is None or (
+        normal["flood_detection_added_resident_mb"] >= 0
+    )
     anomalous = benchmark.run_flood(4, 50, True)
     # Each new source is found once, anomalous in all three layers.
     assert anomalous["findings"] == 50
+    # With a limit, only that many are judged; the flood is one more finding.
+    limited = benchmark.run_flood(4, 50, True, max_new_sources=10)
+    assert limited["findings"] == 10 + 1 and limited["records_not_judged"] == 3 * 40
+    assert benchmark.run_flood(4, 50, True, max_new_sources=0)["findings"] == 50
     with pytest.raises(SystemExit) as exit_info:
         benchmark.main(["--flood", "0"])
     assert exit_info.value.code == 2

@@ -50,10 +50,25 @@ ANOMALY = "anomaly"
 FEED_LOST = "feed_lost"
 FEED_RESTORED = "feed_restored"
 FEED_KINDS = (FEED_LOST, FEED_RESTORED)
+# A flood of source ids never seen before, beyond DETECT_MAX_NEW_SOURCES (see
+# protego_cps.detection.new_sources): stored once per flood, outside incidents,
+# and revised in place while the flood goes on.
+SOURCE_FLOOD = "source_flood"
+# Findings that are not about one source.
+SERVICE_KINDS = (*FEED_KINDS, SOURCE_FLOOD)
 
 
 def is_feed_event(finding: Any) -> bool:
     return isinstance(finding, dict) and finding.get("kind") in FEED_KINDS
+
+
+def is_source_flood(finding: Any) -> bool:
+    return isinstance(finding, dict) and finding.get("kind") == SOURCE_FLOOD
+
+
+def is_service_event(finding: Any) -> bool:
+    """Whether a finding is about the service's input as a whole, not about one source."""
+    return isinstance(finding, dict) and finding.get("kind") in SERVICE_KINDS
 
 
 def severity(layer_count: int) -> str:
