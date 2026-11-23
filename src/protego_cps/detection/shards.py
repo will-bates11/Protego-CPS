@@ -39,9 +39,12 @@ def _shard(source: str) -> int:
     return hashlib.sha256(source.encode("utf-8")).digest()[0] % SHARDS
 
 
+SHARD_SCOPE_PREFIX = "shard-"
+
+
 def checkpoint_scope(shard: int) -> str:
     """The detection checkpoint row of a shard."""
-    return f"shard-{shard}"
+    return f"{SHARD_SCOPE_PREFIX}{shard}"
 
 
 def _sources(entries: Any, keep: Callable[[str], bool]) -> Any:

@@ -6,6 +6,7 @@ rebalance, fail and pause, give the same findings: none lost, none
 duplicated. Integration tests repeat this with PostgreSQL.
 """
 
+import logging
 import os
 from datetime import datetime, timedelta
 
@@ -26,7 +27,7 @@ from protego_cps.detection.leases import (
     refuse_beside_single_service,
 )
 from protego_cps.detection.model_set import ModelSet
-from protego_cps.detection.service import CHECKPOINT_SCOPE, DetectionService
+from protego_cps.detection.service import CHECKPOINT_SCOPE, FROM_FINDINGS, DetectionService
 from protego_cps.detection.shards import (
     LEAD_SHARD,
     SHARDS,
@@ -422,6 +423,137 @@ def test_sharded_detection_continues_from_a_single_service(trained_dir):
     assert _summary(storage) == single
 
 
+FALLBACK_WARNING = "No detection checkpoint"
+BACKLOG_END = T0 + timedelta(minutes=MINUTES + 3)
+
+
+def _backlog_run(detection, clock, cycles=3):
+    """Detect a backlog that is stored already, a few cycles apart."""
+    for _ in range(cycles):
+        while True:
+            if isinstance(detection, ShardedDetection):
+                detection.renew()
+            if not detection.run_cycle()[1]:
+                break
+        clock.now += STEP
+
+
+def _single_backlog(directory):
+    storage = MockStorage(max_rows=1_000_000)
+    clock = Clock(BACKLOG_END)
+    _store_until(storage, clock.now, 0)
+    _backlog_run(_service(storage, directory, clock, TUMBLING), clock)
+    return storage
+
+
+def _shards_with_findings(summary_source):
+    return {
+        shard_of(a["anomaly_details"]["source_id"])
+        for a in summary_source
+        if a["anomaly_details"].get("kind") == "anomaly"
+    }
+
+
+def test_a_first_sharded_start_scores_the_backlog_of_every_shard(trained_dir, caplog):
+    """Issue #138: a finding one shard stores must not make the next shards skip theirs."""
+    single = _single_backlog(trained_dir)
+    assert len(_shards_with_findings(single.anomalies)) > 1
+    storage = MockStorage(max_rows=1_000_000)
+    clock = Clock(BACKLOG_END)
+    storage.lease_clock = clock
+    _store_until(storage, clock.now, 0)
+    with caplog.at_level(logging.WARNING):
+        _backlog_run(_instance(storage, trained_dir, clock, TUMBLING, "i0"), clock)
+    assert _summary(storage) == _summary(single)
+    assert FALLBACK_WARNING not in caplog.text
+    assert not any(FROM_FINDINGS in c["state"] for c in storage.checkpoints.values())
+
+
+def test_a_second_instance_starting_later_scores_its_shards_from_training(trained_dir, caplog):
+    """A shard first claimed after other shards stored findings still starts at training."""
+    single = _single_backlog(trained_dir)
+    storage = MockStorage(max_rows=1_000_000)
+    clock = Clock(BACKLOG_END)
+    storage.lease_clock = clock
+    _store_until(storage, clock.now, 0)
+    first = _instance(storage, trained_dir, clock, TUMBLING, "i0")
+    first.renew()
+    first.run_cycle()
+    # Its checkpoints are lost for half the shards, as if never detected.
+    for shard in range(0, SHARDS, 2):
+        del storage.checkpoints[checkpoint_scope(shard)]
+        del storage.checkpoint_saved[checkpoint_scope(shard)]
+    with caplog.at_level(logging.WARNING):
+        _backlog_run(_instance(storage, trained_dir, clock, TUMBLING, "i1"), clock)
+        _backlog_run(first, clock)
+    assert FALLBACK_WARNING not in caplog.text
+    assert {row[0] for row in _summary(storage)} == {row[0] for row in _summary(single)}
+
+
+def test_a_first_sharded_start_after_a_version_without_checkpoints_does_not_repeat(
+    trained_dir, caplog
+):
+    """Findings stored and no checkpoint at all: every shard resumes after them."""
+    storage = _single_backlog(trained_dir)
+    before = _summary(storage)
+    storage.checkpoints.clear()
+    storage.checkpoint_saved.clear()
+    scored = metrics.RECORDS_SCORED.value(layer="sensor")
+    clock = Clock(BACKLOG_END + 3 * STEP)
+    storage.lease_clock = clock
+    instance = _instance(storage, trained_dir, clock, TUMBLING, "i0")
+    with caplog.at_level(logging.WARNING):
+        instance.renew()
+        found, _ = instance.run_cycle()
+    assert found == [] and _summary(storage) == before
+    assert metrics.RECORDS_SCORED.value(layer="sensor") == scored
+    assert caplog.text.count("but findings are stored") == 1
+    assert caplog.text.count("resuming after the findings stored") == SHARDS - 1
+    starts = [
+        storage.checkpoints[checkpoint_scope(s)]["state"][FROM_FINDINGS] for s in range(SHARDS)
+    ]
+    assert all(start == starts[0] for start in starts)
+    assert starts[0]["watermarks"] == storage.max_record_ids()
+
+    # A second instance, started after new findings were stored, begins there too.
+    rng = np.random.default_rng(3)
+    when = clock.now + timedelta(seconds=5)
+    for layer in LAYERS:
+        record = synthetic.anomalous_record(layer, synthetic.COORDINATED, rng)
+        storage.insert_records(layer, [{**record, "source_id": "plc-1", "timestamp": when}])
+    clock.now += timedelta(minutes=3)
+    instance.renew()
+    assert len(instance.run_cycle()[0]) == 1
+    for shard in range(SHARDS):
+        if shard != shard_of("plc-1"):
+            del storage.checkpoints[checkpoint_scope(shard)]
+            del storage.checkpoint_saved[checkpoint_scope(shard)]
+    instance.stop()
+    other = _instance(storage, trained_dir, clock, TUMBLING, "i1")
+    other.renew()
+    assert other.run_cycle()[0] == []
+    assert metrics.RECORDS_SCORED.value(layer="sensor") == scored + 1
+    assert len(storage.anomalies) == len(before) + 1
+
+
+def test_a_malformed_start_after_findings_is_ignored():
+    assert service_module._from_findings(None) is None
+    assert service_module._from_findings({"watermarks": {"sensor": "x"}}) is None
+    assert (
+        service_module._from_findings(
+            {"watermarks": [], "horizon": "2026-01-01", "window_seconds": 60, "hop_seconds": 60}
+        )
+        is None
+    )
+    start = {
+        "watermarks": {"sensor": 4},
+        "horizon": "2026-01-01T00:00:00",
+        "window_seconds": 60,
+        "hop_seconds": 60,
+    }
+    assert service_module._from_findings(start) == start
+
+
 def test_bucket_activity_asks_once_per_bucket():
     calls = []
 
@@ -505,6 +637,19 @@ def test_three_instances_on_postgres_find_what_one_service_finds(trained_dir, po
         step += 1
     assert sum(len(i.held()) for i in instances) == SHARDS
     assert _postgres_summary(postgres[0]) == single
+
+
+@pytest.mark.integration
+def test_a_first_sharded_start_on_postgres_scores_the_backlog_of_every_shard(
+    trained_dir, postgres, caplog
+):
+    single = _single_backlog(trained_dir)
+    clock = Clock(BACKLOG_END)
+    _store_until(postgres[0], clock.now, 0)
+    with caplog.at_level(logging.WARNING):
+        _backlog_run(_instance(postgres[0], trained_dir, clock, TUMBLING, "pg0"), clock)
+    assert _postgres_summary(postgres[0]) == _summary(single)
+    assert FALLBACK_WARNING not in caplog.text
 
 
 @pytest.mark.integration

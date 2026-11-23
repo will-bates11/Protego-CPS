@@ -37,6 +37,7 @@ on their own as a separate finding for that window.
 import logging
 import time
 from collections import Counter
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -57,7 +58,12 @@ from protego_cps.detection.model_set import ModelSet
 from protego_cps.detection.new_sources import NewSourceGate, merge_flood
 from protego_cps.detection.outside_share import OutsideShare
 from protego_cps.detection.repeats import RepeatTracker
-from protego_cps.detection.shards import LEAD_SHARD, checkpoint_scope, split_checkpoint
+from protego_cps.detection.shards import (
+    LEAD_SHARD,
+    SHARD_SCOPE_PREFIX,
+    checkpoint_scope,
+    split_checkpoint,
+)
 from protego_cps.detection.silence import SilenceTracker
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import beyond_limits, model_features
@@ -93,11 +99,32 @@ def _utcnow():
 
 # Checkpoint row used by a single detection service.
 CHECKPOINT_SCOPE = "default"
+# Checkpoint state key: the start of a service that found stored findings and
+# no checkpoint, as {"watermarks", "horizon", "window_seconds", "hop_seconds"}.
+# Kept in every later checkpoint so that shards starting afterwards begin at
+# the same place (see DetectionService._start_without_checkpoint).
+FROM_FINDINGS = "from_findings"
 
 # Sources whose latest records are kept to continue history features.
 MAX_HISTORY_SOURCES = 10_000
 # Marks a record no loaded model can score; never a class name (see device_classes).
 UNSCORED = ""
+
+
+def _from_findings(start):
+    """A saved FROM_FINDINGS entry, or None if there is none or it is malformed."""
+    try:
+        horizon = pd.Timestamp(start["horizon"])
+        if not isinstance(start["watermarks"], Mapping) or pd.isna(horizon):
+            return None
+        return {
+            "watermarks": {str(layer): int(i) for layer, i in start["watermarks"].items()},
+            "horizon": horizon.isoformat(),
+            "window_seconds": float(start["window_seconds"]),
+            "hop_seconds": float(start["hop_seconds"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _latest_per_source(frame, depth):
@@ -230,6 +257,7 @@ class DetectionService:
         self.backlog_max_seconds = backlog_max_seconds
         self._monotonic = monotonic
         self._saved_checkpoint: dict[str, Any] | None = None
+        self._from_findings: dict[str, Any] | None = None
         # Findings recovered from a checkpoint saved with other window settings.
         self._carried: list[dict[str, Any]] = []
         self._pending: dict[str, list[pd.DataFrame]] = {layer: [] for layer in LAYERS}
@@ -711,6 +739,8 @@ class DetectionService:
                 state["feed_ids"] = dict(self._feed_ids)
         if self._new_sources is not None:
             state["new_sources"] = self._new_sources.state()
+        if self._from_findings is not None:
+            state[FROM_FINDINGS] = self._from_findings
         return {
             "watermarks": dict(self.watermarks),
             "horizon": self._horizon.isoformat() if self._horizon is not None else None,
@@ -741,11 +771,62 @@ class DetectionService:
             "after it instead of scoring everything since training again",
             latest,
         )
-        return {
+        start = {
             "watermarks": dict(progress.get("max_ids", {})),
             "horizon": horizon.isoformat(),
-            "state": {"window_seconds": self.window_seconds, "hop_seconds": self.hop},
+            "window_seconds": self.window_seconds,
+            "hop_seconds": self.hop,
         }
+        return self._started_from_findings(start)
+
+    @staticmethod
+    def _started_from_findings(start):
+        """The checkpoint of a start after the stored findings (see FROM_FINDINGS)."""
+        return {
+            "watermarks": dict(start["watermarks"]),
+            "horizon": start["horizon"],
+            "state": {
+                "window_seconds": start["window_seconds"],
+                "hop_seconds": start["hop_seconds"],
+                FROM_FINDINGS: dict(start),
+            },
+        }
+
+    def _start_without_checkpoint(self):
+        """
+        Where to start when nothing was saved for this service or shard.
+
+        A single service, and the first shard to start on a database, resume
+        after the stored findings if there are any (_checkpoint_from_findings).
+        A shard that starts after another shard saved its checkpoint must not
+        look at the findings: those may have been stored a moment ago by that
+        shard, and taking them for the work of an earlier version would skip
+        this shard's unscored records (issue #138). It starts where the first
+        shard did: after the stored findings if that shard did, and from the
+        models' training records otherwise.
+        """
+        if self.shard is None:
+            return self._checkpoint_from_findings()
+        others = sorted(
+            scope
+            for scope in self.storage.checkpoint_times()
+            if scope.startswith(SHARD_SCOPE_PREFIX) and scope != self.scope
+        )
+        if not others:
+            return self._checkpoint_from_findings()
+        for scope in others:
+            other = self.storage.load_checkpoint(scope) or {}
+            start = _from_findings((other.get("state") or {}).get(FROM_FINDINGS))
+            if start is not None:
+                logger.warning(
+                    "No detection checkpoint for shard %d; resuming after the findings stored "
+                    "before checkpoints existed (latest window up to %s), as %s did",
+                    self.shard,
+                    start["horizon"],
+                    scope,
+                )
+                return self._started_from_findings(start)
+        return None
 
     def _restore(self):
         """
@@ -765,11 +846,12 @@ class DetectionService:
             if single is not None:
                 saved = split_checkpoint(single, self.shard)
         if saved is None:
-            saved = self._checkpoint_from_findings()
+            saved = self._start_without_checkpoint()
         if saved is None:
             self._restore_new_sources({})
             return
         self._saved_checkpoint = saved
+        self._from_findings = _from_findings((saved.get("state") or {}).get(FROM_FINDINGS))
         for layer in LAYERS:
             stored = int(saved.get("watermarks", {}).get(layer, 0))
             self.watermarks[layer] = max(self.watermarks[layer], stored)
