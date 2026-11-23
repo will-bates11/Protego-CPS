@@ -54,6 +54,7 @@ from protego_cps.detection.correlation import (
 )
 from protego_cps.detection.feed import FeedWatch
 from protego_cps.detection.model_set import ModelSet
+from protego_cps.detection.new_sources import NewSourceGate, merge_flood
 from protego_cps.detection.outside_share import OutsideShare
 from protego_cps.detection.repeats import RepeatTracker
 from protego_cps.detection.shards import LEAD_SHARD, checkpoint_scope, split_checkpoint
@@ -64,7 +65,8 @@ from protego_cps.findings import (
     escalated,
     finding_id,
     finding_severity,
-    is_feed_event,
+    is_service_event,
+    is_source_flood,
     merge_findings,
 )
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
@@ -145,6 +147,7 @@ class DetectionService:
         training_range_warn_minutes=60.0,
         silence_windows=2,
         feed_loss_windows=0,
+        max_new_sources=0,
         models=None,
         shard=None,
         fencing=None,
@@ -262,6 +265,14 @@ class DetectionService:
         watches_feed = feed_loss_windows and shard in (None, LEAD_SHARD)
         self._feed = FeedWatch(feed_loss_windows * self.window_seconds) if watches_feed else None
         self._seen_layers: set[str] = set()
+        # At most this many sources never judged before are admitted per window
+        # (DETECT_MAX_NEW_SOURCES; see protego_cps.detection.new_sources);
+        # None judges every source.
+        self._new_sources = (
+            NewSourceGate(max_new_sources, self.window_seconds, self.scope)
+            if max_new_sources
+            else None
+        )
 
     # Models
 
@@ -349,10 +360,7 @@ class DetectionService:
         Score records with their class models, falling back to the shared model.
         Records no loaded model can score are left out (see _report_unscored).
         """
-        if "source_id" in records:
-            sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
-        else:
-            sources = pd.Series(DEFAULT_SOURCE_ID, index=records.index)
+        sources = self._sources(records)
         model_classes = self._model_classes(layer, sources)
         unscored = (model_classes == UNSCORED).to_numpy(dtype=bool)
         if unscored.any():
@@ -429,7 +437,11 @@ class DetectionService:
             full = len(records) >= self.max_records
             self._backlog[layer] = full
             more = more or full
-            self._absorb(layer, records)
+            # Catching up is measured over every record read, judged or not.
+            self._note_scored_until(layer, records)
+            records = self._admitted(layer, records)
+            if not records.empty:
+                self._absorb(layer, records)
         for layer in LAYERS:
             self._gauge(metrics.DETECTION_BACKLOG, 1 if self._backlog[layer] else 0, layer=layer)
         if more:
@@ -442,13 +454,39 @@ class DetectionService:
                 self._backlog[layer] = False
         return more
 
+    @staticmethod
+    def _sources(records):
+        """The source id of each record, as the service names it."""
+        if "source_id" in records:
+            return records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
+        return pd.Series(DEFAULT_SOURCE_ID, index=records.index)
+
+    def _admitted(self, layer, records):
+        """
+        The records whose sources are judged: all of them, unless more new
+        source ids appeared than DETECT_MAX_NEW_SOURCES allows (see
+        protego_cps.detection.new_sources). The others are only counted.
+        """
+        if self._new_sources is None:
+            return records
+        keep = self._new_sources.admit(layer, self._sources(records), self.clock())
+        refused = len(records) - int(keep.sum())
+        if not refused:
+            return records
+        metrics.SOURCE_FLOOD_RECORDS.inc(refused, layer=layer)
+        return records[keep]
+
+    def _note_scored_until(self, layer, records):
+        if records.empty:
+            return
+        latest = pd.Timestamp(records["timestamp"].max())
+        known = self._scored_until.get(layer)
+        self._scored_until[layer] = latest if known is None else max(known, latest)
+
     def _absorb(self, layer, records, count=True):
         """Score records and add them to the correlation buffers."""
         scored = self._score(layer, records)
-        if not records.empty:
-            latest = pd.Timestamp(records["timestamp"].max())
-            known = self._scored_until.get(layer)
-            self._scored_until[layer] = latest if known is None else max(known, latest)
+        self._note_scored_until(layer, records)
         if count:
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
@@ -671,6 +709,8 @@ class DetectionService:
             state["feed"] = self._feed.state()
             if self._feed_ids is not None:
                 state["feed_ids"] = dict(self._feed_ids)
+        if self._new_sources is not None:
+            state["new_sources"] = self._new_sources.state()
         return {
             "watermarks": dict(self.watermarks),
             "horizon": self._horizon.isoformat() if self._horizon is not None else None,
@@ -727,12 +767,14 @@ class DetectionService:
         if saved is None:
             saved = self._checkpoint_from_findings()
         if saved is None:
+            self._restore_new_sources({})
             return
         self._saved_checkpoint = saved
         for layer in LAYERS:
             stored = int(saved.get("watermarks", {}).get(layer, 0))
             self.watermarks[layer] = max(self.watermarks[layer], stored)
         state = saved.get("state") or {}
+        self._restore_new_sources(state)
         chains = state.get("chains") or {}
         horizon = pd.Timestamp(saved["horizon"]) if saved.get("horizon") else None
         same_windows = (
@@ -793,6 +835,11 @@ class DetectionService:
                     break
                 after = int(records["id"].max())
                 rebuilt += len(records)
+                if self._new_sources is not None:
+                    # Records refused before the restart stay unjudged.
+                    records = records[self._new_sources.knows(self._sources(records))]
+                    if records.empty:
+                        continue
                 self._absorb(layer, records, count=False)
         logger.info(
             "Resumed from checkpoint: watermarks %s, last evaluated window %s, "
@@ -800,6 +847,40 @@ class DetectionService:
             self.watermarks,
             horizon.isoformat() if horizon is not None else "none",
             rebuilt,
+        )
+
+    def _restore_new_sources(self, state):
+        """
+        Continue the known sources from the checkpoint (see detection.new_sources).
+
+        Without saved ones (a first start, an upgrade, or the limit just
+        turned on), the sources of the records stored up to the watermarks
+        are known: those the models were trained on and those judged so far.
+        """
+        gate = self._new_sources
+        if gate is None:
+            return
+        if "new_sources" in state and gate.restore(state["new_sources"]):
+            self._gauge(metrics.SOURCE_FLOOD, 1 if gate.flooded else 0)
+            return
+        started = time.monotonic()
+        for layer in LAYERS:
+            if not self.watermarks[layer]:
+                continue
+            latest = self.storage.fetch_latest_per_source(
+                layer,
+                1,
+                after_id=0,
+                max_id=self.watermarks[layer],
+                max_sources=gate.max_known,
+                shard=self.shard,
+            )
+            gate.seed(self._sources(latest))
+        logger.info(
+            "No saved known sources: took the %d sources of the records stored so far as "
+            "known, in %.2fs",
+            len(gate),
+            time.monotonic() - started,
         )
 
     def _restore_silence(self, state):
@@ -1229,7 +1310,9 @@ class DetectionService:
         return self.bundles.get(layer)
 
     def _merge(self, stored, new):
-        if is_feed_event(stored) or is_feed_event(new):
+        if is_source_flood(stored) and is_source_flood(new):
+            return merge_flood(stored, new, self.clock().isoformat())
+        if is_service_event(stored) or is_service_event(new):
             # Each feed event is stored once; its id names the loss it belongs to.
             return None
         return merge_findings(stored, new, self.min_layers, self.clock().isoformat())
@@ -1251,7 +1334,7 @@ class DetectionService:
             f["detected_at"] = detected_at
             f["correlation_mode"] = self.mode
             f["min_layers"] = self.min_layers
-            if is_feed_event(f):
+            if is_service_event(f):
                 # Not about a source: no class, models, silences or links; the
                 # event carries its own finding_id and alert_reason.
                 f.update(
@@ -1303,8 +1386,8 @@ class DetectionService:
         reported = []
         for outcome in outcomes:
             f = outcome.finding
-            if is_feed_event(f):
-                # Counted and logged by _feed_events and the feed watch.
+            if is_service_event(f):
+                # Counted and logged by _feed_events, _flood_events and their trackers.
                 if outcome.status == "new":
                     reported.append(f)
                 continue
@@ -1353,6 +1436,7 @@ class DetectionService:
         self._seen_layers = set()
         more = self._score_new_records()
         findings = self._carried + self._closed_findings(flush=False) + self._feed_events()
+        findings += self._flood_events()
         self._carried = []
         return self._emit(findings), more
 
@@ -1379,6 +1463,18 @@ class DetectionService:
         for layer in LAYERS:
             self._gauge(metrics.FEED_LOST, 1 if layer in lost else 0, layer=layer)
         return events
+
+    def _flood_events(self):
+        """This cycle's floods of new source ids, new or with new counts (see new_sources)."""
+        gate = self._new_sources
+        if gate is None:
+            return []
+        gate.tick(self.clock())
+        if gate.started:
+            metrics.SOURCE_FLOODS.inc(gate.started)
+            gate.started = 0
+        self._gauge(metrics.SOURCE_FLOOD, 1 if gate.flooded else 0)
+        return gate.events()
 
     def run_until_caught_up(self, flush: bool = False) -> list[dict[str, Any]]:
         """

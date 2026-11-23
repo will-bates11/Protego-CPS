@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 SEVERITIES = ("low", "medium", "high")
-FINDING_KINDS = ("anomaly", "feed_lost", "feed_restored")
+FINDING_KINDS = ("anomaly", "feed_lost", "feed_restored", "source_flood")
 MAX_LIMIT = 1000
 INCIDENT_FIELDS = (
     "incident_id",
@@ -33,6 +33,8 @@ _UNITS = {"m": "minutes", "h": "hours", "d": "days"}
 # Terminal control characters in stored text are shown as "?" in tables, so a
 # crafted source id cannot move the cursor or recolour an operator's terminal.
 _UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# What the SOURCE column shows for findings that are not about one source.
+_NO_SOURCE = {"feed_lost": "(feed)", "feed_restored": "(feed)", "source_flood": "(flood)"}
 
 
 def parse_since(text: str) -> timedelta | datetime:
@@ -109,7 +111,7 @@ def findings_output(findings: list[dict[str, Any]], as_json: bool) -> str:
     rows = [
         [
             _cell(a["window_start"]),
-            _cell(a["source_id"] if a["source_id"] is not None else "(feed)"),
+            _cell(a["source_id"] if a["source_id"] is not None else _NO_SOURCE.get(a["kind"], "-")),
             _cell(a["kind"]),
             _cell(a["severity"]),
             _cell(a["correlated"]),

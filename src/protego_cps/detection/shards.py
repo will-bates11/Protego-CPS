@@ -80,6 +80,8 @@ def split_checkpoint(saved: Mapping[str, Any], shard: int) -> dict[str, Any]:
         state["linked"] = {**linked, "recent": _sources(linked["recent"], keep)}
     if shard != LEAD_SHARD:
         state.pop("feed", None)
+    # Known sources are found again from each shard's stored records.
+    state.pop("new_sources", None)
     return {
         "watermarks": dict(saved.get("watermarks") or {}),
         "horizon": saved.get("horizon"),

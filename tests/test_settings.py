@@ -469,6 +469,14 @@ def test_invalid_threshold_rise_setting_rejected(value):
         load(DB_MOCK="true", TRAIN_MAX_THRESHOLD_RISE=value)
 
 
+def test_max_new_sources_setting():
+    assert load(DB_MOCK="true").service["detect_max_new_sources"] == 1000
+    assert load(DB_MOCK="true", DETECT_MAX_NEW_SOURCES="0").service["detect_max_new_sources"] == 0
+    for value in ("-1", "100001", "many"):
+        with pytest.raises(ValueError, match="DETECT_MAX_NEW_SOURCES"):
+            load(DB_MOCK="true", DETECT_MAX_NEW_SOURCES=value)
+
+
 def test_silence_windows_setting():
     assert load(DB_MOCK="true").service["silence_windows"] == 2
     assert load(DB_MOCK="true", SILENCE_WINDOWS="0").service["silence_windows"] == 0

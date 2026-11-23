@@ -30,6 +30,12 @@ extension, docs/stix/feed-extension-v1.json: feed_id, layer, state ("lost" or
 "restored"), since (the last records before the loss), lost_detected_at and,
 once restored, restored_at.
 
+A source flood (see protego_cps.detection.new_sources) is likewise an
+`incident` of its own, published once, when the flood is noticed, with a
+third extension, docs/stix/source-flood-extension-v1.json: flood_id, layers,
+since, until, max_new_sources, and the records and sources not judged so far
+with a sample of their ids.
+
 Ids are deterministic (UUIDv5 under the project's namespace), so replays and
 re-deliveries never create new objects. The runtime builds plain JSON; tests
 validate it with the OASIS stix2-validator.
@@ -53,7 +59,7 @@ import pandas as pd
 
 from protego_cps.detection.alerts import OutboxExporter, _utcnow
 from protego_cps.detection.syslog_export import default_hostname
-from protego_cps.findings import FEED_RESTORED, SEVERITY_RANK, is_feed_event
+from protego_cps.findings import FEED_RESTORED, SEVERITY_RANK, is_feed_event, is_source_flood
 from protego_cps.layers import LAYERS
 
 logger = logging.getLogger(__name__)
@@ -69,6 +75,8 @@ PROJECT_IDENTITY_ID = f"identity--{uuid.uuid5(NAMESPACE, 'project')}"
 EXTENSION_ID = f"extension-definition--{uuid.uuid5(NAMESPACE, 'incident-extension-v1')}"
 FEED_EXTENSION_ID = f"extension-definition--{uuid.uuid5(NAMESPACE, 'feed-extension-v1')}"
 FEED_SCHEMA_URL = SCHEMA_URL.replace("incident-extension-v1", "feed-extension-v1")
+FLOOD_EXTENSION_ID = f"extension-definition--{uuid.uuid5(NAMESPACE, 'source-flood-extension-v1')}"
+FLOOD_SCHEMA_URL = SCHEMA_URL.replace("incident-extension-v1", "source-flood-extension-v1")
 TAXII_MEDIA_TYPE = "application/taxii+json;version=2.1"
 TAXII_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -116,6 +124,23 @@ FEED_EXTENSION_DEFINITION = {
     "version": "1.0.0",
     "extension_types": ["property-extension"],
 }
+FLOOD_EXTENSION_DEFINITION = {
+    "type": "extension-definition",
+    "spec_version": SPEC,
+    "id": FLOOD_EXTENSION_ID,
+    "created_by_ref": PROJECT_IDENTITY_ID,
+    "created": DEFINED,
+    "modified": DEFINED,
+    "name": "Protego CPS source flood",
+    "description": (
+        "A flood of source ids Protego CPS had never seen before: more appeared within a "
+        "window than it is set to admit, and the records of the further ones "
+        "were not judged."
+    ),
+    "schema": FLOOD_SCHEMA_URL,
+    "version": "1.0.0",
+    "extension_types": ["property-extension"],
+}
 
 
 class StixRejected(ValueError):
@@ -148,6 +173,8 @@ def incident_key(finding: dict[str, Any]) -> str:
     """
     if is_feed_event(finding):
         return "feed|" + str(finding["feed_id"])
+    if is_source_flood(finding):
+        return "flood|" + str(finding["finding_id"])
     return str(finding.get("incident_id") or finding["finding_id"])
 
 
@@ -192,6 +219,43 @@ def feed_incident_object(events: list[dict[str, Any]], identity_id: str) -> dict
         "name": f"CPS data feed {'restored' if restored else 'lost'} ({layer})",
         "description": description,
         "extensions": {FEED_EXTENSION_ID: extension},
+    }
+
+
+def flood_incident_object(finding: dict[str, Any], identity_id: str) -> dict[str, Any]:
+    """One flood of new source ids, as it stood when it was alerted on."""
+    layers = _layers(finding)
+    flood = finding.get("flood") or {}
+    since = timestamp(finding["window_start"])
+    sources = int(flood.get("sources", 0))
+    exact = bool(flood.get("sources_exact"))
+    extension: dict[str, Any] = {
+        "extension_type": "property-extension",
+        "flood_id": finding["finding_id"],
+        "layers": layers,
+        "since": since,
+        "until": timestamp(finding["window_end"]),
+        "max_new_sources": int(flood.get("max_new_sources", 0)),
+        "records": int(flood.get("records", 0)),
+        "sources": sources,
+        "sources_exact": exact,
+        "sample_sources": [str(s) for s in flood.get("sample_sources") or []],
+    }
+    detected = pd.Timestamp(finding["detected_at"])
+    return {
+        "type": "incident",
+        "spec_version": SPEC,
+        "id": incident_stix_id(incident_key(finding)),
+        "created": timestamp(detected),
+        "modified": timestamp(max(detected, _changed_at(finding))),
+        "created_by_ref": identity_id,
+        "name": f"CPS source flood ({', '.join(layers)})",
+        "description": (
+            f"More than {extension['max_new_sources']} new source ids appeared within a "
+            f"window; since {since}, {extension['records']} {', '.join(layers)} records of "
+            f"{'' if exact else 'at least '}{sources} further sources were not judged."
+        ),
+        "extensions": {FLOOD_EXTENSION_ID: extension},
     }
 
 
@@ -270,6 +334,9 @@ def bundle(findings: list[dict[str, Any]], identity: dict[str, Any]) -> dict[str
     if is_feed_event(findings[0]):
         incident = feed_incident_object(findings, identity["id"])
         definition = FEED_EXTENSION_DEFINITION
+    elif is_source_flood(findings[0]):
+        incident = flood_incident_object(findings[-1], identity["id"])
+        definition = FLOOD_EXTENSION_DEFINITION
     else:
         incident = incident_object(findings, identity["id"])
         definition = EXTENSION_DEFINITION
@@ -389,7 +456,7 @@ class StixExporter(OutboxExporter):
         sent = 0
         for key, pending in incidents.items():
             try:
-                if is_feed_event(pending[0]):
+                if is_feed_event(pending[0]) or is_source_flood(pending[0]):
                     # The loss's events in this batch; the latest is its current version.
                     findings = pending
                 else:

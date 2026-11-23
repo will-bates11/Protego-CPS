@@ -182,6 +182,21 @@ def test_extreme_values_do_not_stop_the_service_or_hide_attacks(bench):
     assert results["none"]["false_alarms"] == 0
 
 
+def test_a_source_flood_is_bounded_and_hides_no_attack(bench):
+    """#127: invented source ids used to cost a finding each."""
+    # The limit is above the plant's own 8 sources, all new in the first window.
+    report = adversarial.source_flood(bench, every_windows=10, flood=40, limit=10)
+    results = _by(report["results"], "variant")
+    floods = 3  # windows 10, 20 and 30 of the 30
+    assert results["none"]["false_alarms"] == 0 and results["none"]["source_floods"] == 0
+    assert results["unlimited"]["false_alarms"] == floods * 40
+    assert results["unlimited"]["source_floods"] == 0
+    assert results["limited"]["false_alarms"] == floods * 10
+    assert results["limited"]["source_floods"] == floods
+    for variant in ("unlimited", "limited"):
+        assert results[variant]["recall"] == results["none"]["recall"]
+
+
 def test_unknown_scenarios_are_refused():
     with pytest.raises(ValueError, match="Unknown scenarios"):
         adversarial.evaluate_adversarial(DETECTION, CORRELATION, scenarios=("bogus",))

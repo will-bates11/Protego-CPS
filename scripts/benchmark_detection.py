@@ -20,7 +20,9 @@ instance of sharded detection, as `protego-cps detect` does (a service per
 shard, see protego_cps.detection.leases), instead of one service for every
 source. --flood N measures instead what N source ids never seen before cost
 when they arrive in one window, each with one record per layer, normal and
-then anomalous (issue #127). Prints one JSON object per case.
+then anomalous (issue #127), with --max-new-sources of them judged
+(DETECT_MAX_NEW_SOURCES, default 1000; 0 judges all). Prints one JSON object
+per case.
 """
 
 import argparse
@@ -30,6 +32,7 @@ import os
 import resource
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -37,7 +40,7 @@ import numpy as np
 import pandas as pd
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from protego_cps import synthetic
+from protego_cps import metrics, synthetic
 from protego_cps.detection.anomaly_detection import fit_bundle, model_path, save_bundle
 from protego_cps.detection.correlation import hop_seconds
 from protego_cps.detection.leases import ShardedDetection
@@ -123,11 +126,14 @@ def _storage(postgres):
     return store
 
 
-def _detection(storage, model_dir, signer, correlation, clock, classes, features, sharded):
+def _detection(
+    storage, model_dir, signer, correlation, clock, classes, features, sharded, max_new_sources=0
+):
     options = {
         "clock": clock,
         "device_classes": CLASSES if classes else None,
         "features": features,
+        "max_new_sources": max_new_sources,
     }
     trusted = TrustedKeys.of(signer.public_key())
     if not sharded:
@@ -220,12 +226,59 @@ def run_case(
     }
 
 
-def run_flood(sources, flood, anomalous, postgres=False, seed=0, sharded=False):
+def _resident_mb():
+    """This process's resident memory now, in MB; None where /proc is not available."""
+    try:
+        with open("/proc/self/statm") as f:
+            pages = int(f.read().split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return pages * os.sysconf("SC_PAGE_SIZE") / 1e6
+
+
+class _MemoryWatch:
+    """Samples resident memory while a block runs: how much it added at its peak."""
+
+    def __init__(self, interval=0.02):
+        self.interval = interval
+        self.added_mb = None
+
+    def __enter__(self):
+        self._start = _resident_mb()
+        self._peak = self._start
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._sample, daemon=True)
+        if self._start is not None:
+            self._thread.start()
+        return self
+
+    def _sample(self):
+        while not self._stop.wait(self.interval):
+            now = _resident_mb()
+            if now is not None:
+                self._peak = max(self._peak, now)
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._start is None:
+            return
+        self._thread.join()
+        now = _resident_mb()
+        self._peak = max(self._peak, now if now is not None else self._peak)
+        self.added_mb = round(self._peak - self._start)
+
+
+def run_flood(
+    sources, flood, anomalous, postgres=False, seed=0, sharded=False, max_new_sources=1000
+):
     """
     `sources` sources send 6 records per layer in each of 8 windows; the
     fourth also holds one record per layer of each of `flood` new sources.
+    :param max_new_sources: DETECT_MAX_NEW_SOURCES; 0 judges every source.
     :return: How long detection took to catch up after the windows before the
-        flood (median), the flood's and each of the two after it, as a dict.
+        flood (median), the flood's and each of the two after it, and the
+        resident memory detection added at its peak while passing the flood
+        (the records themselves are stored before it is measured), as a dict.
     """
     rng = np.random.default_rng(seed)
     signer = Signer.from_private_key(Ed25519PrivateKey.generate())
@@ -235,10 +288,21 @@ def run_flood(sources, flood, anomalous, postgres=False, seed=0, sharded=False):
         storage = _storage(postgres)
         clock = {"now": START}
         service = _detection(
-            storage, model_dir, signer, correlation, lambda: clock["now"], False, DEFAULTS, sharded
+            storage,
+            model_dir,
+            signer,
+            correlation,
+            lambda: clock["now"],
+            False,
+            DEFAULTS,
+            sharded,
+            max_new_sources,
         )
         names = _sources(sources, False)
         seconds, found = [], []
+        flood_memory = None
+        held: list[list[dict]] = []
+        refused = sum(metrics.SOURCE_FLOOD_RECORDS.value(layer=layer) for layer in LAYERS)
         for w in range(8):
             window_start = START + timedelta(seconds=60 * w)
             for layer in LAYERS:
@@ -260,20 +324,32 @@ def run_flood(sources, flood, anomalous, postgres=False, seed=0, sharded=False):
                         row["timestamp"] = window_start + timedelta(seconds=30)
                     rows = rows + extra
                 storage.insert_records(layer, rows)
+                # Kept until detection has run: memory freed here would be
+                # reused by it and hide what it allocates.
+                held.append(rows)
             clock["now"] = window_start + timedelta(seconds=61)
-            began = time.perf_counter()
-            count = 0
-            more = True
-            while more:
-                findings, more = service.run_cycle()
-                count += len(findings)
-            seconds.append(time.perf_counter() - began)
+            with _MemoryWatch() as memory:
+                began = time.perf_counter()
+                count = 0
+                more = True
+                while more:
+                    findings, more = service.run_cycle()
+                    count += len(findings)
+                seconds.append(time.perf_counter() - began)
             found.append(count)
+            held.clear()
+            if w == 3:
+                flood_memory = memory.added_mb
         if postgres:
             storage.close()
     return {
         "sources": sources,
         "new_sources": flood,
+        "flood_detection_added_resident_mb": flood_memory,
+        "max_new_sources": max_new_sources,
+        "records_not_judged": int(
+            sum(metrics.SOURCE_FLOOD_RECORDS.value(layer=layer) for layer in LAYERS) - refused
+        ),
         "anomalous": anomalous,
         "storage": "postgres" if postgres else "memory",
         "sharded": sharded,
@@ -309,13 +385,27 @@ def main(argv=None):
         metavar="N",
         help="measure N new source ids arriving in one window instead (see above)",
     )
+    parser.add_argument(
+        "--max-new-sources",
+        type=int,
+        default=1000,
+        metavar="N",
+        help="with --flood: DETECT_MAX_NEW_SOURCES, 0 to judge every source (default: 1000)",
+    )
     args = parser.parse_args(argv)
     if args.flood is not None:
         if args.flood < 1:
             parser.error("--flood must be at least 1")
+        if args.max_new_sources < 0:
+            parser.error("--max-new-sources must not be negative")
         for anomalous in (False, True):
             result = run_flood(
-                20, args.flood, anomalous, postgres=args.postgres, sharded=args.sharded
+                20,
+                args.flood,
+                anomalous,
+                postgres=args.postgres,
+                sharded=args.sharded,
+                max_new_sources=args.max_new_sources,
             )
             print(json.dumps(result), flush=True)
         return 0

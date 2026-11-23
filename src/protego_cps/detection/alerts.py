@@ -7,7 +7,8 @@ delays alerts instead of losing them. Delivery problems are logged, counted
 and retried; they never stop detection.
 
 Alert format (JSON, UTF-8), keyed by source_id so a source's alerts stay in
-order on one partition (feed events by "feed:" and their layer), with a
+order on one partition (feed events by "feed:" and their layer, source floods
+by "flood"), with a
 "finding_id" header. A source's findings close
 together in time form one incident (see protego_cps.incidents), and a finding
 is published only when it opens an incident or raises the incident's
@@ -21,7 +22,8 @@ severity or makes it correlated. Consumers deduplicate on
     {
       "schema": "protego-cps.alert.v1",
       "kind": "anomaly",              "anomaly", or for the feed of a whole layer
-                                      "feed_lost" or "feed_restored" (below)
+                                      "feed_lost" or "feed_restored", or
+                                      "source_flood" (both below)
       "finding_id": "...",            stable per source, window and correlation mode
       "revision": 1,                  increases when later evidence raises severity
       "detected_at": "...",           ISO 8601, UTC
@@ -62,6 +64,18 @@ each, outside incidents, and delivered whatever ALERT_MIN_SEVERITY is, so a
 recovery always follows its loss. Alerts of findings stored before kinds
 existed say "anomaly".
 
+A source flood (see protego_cps.detection.new_sources) reports that more
+source ids never seen before appeared than DETECT_MAX_NEW_SOURCES allows per
+window, and that records of the further ones are not judged ("source_flood",
+severity high). It has source_id, device_class, incident_id and feed_id
+null, the layers with refused records in "layers", the time from the first
+refused record to the latest as its window, alert_reason "source_flood", and
+"flood": {"records" and "records_by_layer" (refused so far), "sources"
+(distinct ids refused so far; a lower bound when "sources_exact" is false),
+"sample_sources" (up to 10 of them) and "max_new_sources"}. It is alerted on
+once, outside incidents, when the flood is noticed; the stored finding keeps
+counting until the flood ends. "flood" is null for every other kind.
+
 New fields may be added within v1; a change to existing fields gets a new
 schema name.
 """
@@ -79,7 +93,7 @@ from aiokafka.errors import (
 )
 
 from protego_cps import metrics
-from protego_cps.findings import ANOMALY, FEED_KINDS, is_feed_event
+from protego_cps.findings import ANOMALY, FEED_KINDS, SOURCE_FLOOD, is_feed_event
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +120,7 @@ _FIELDS = (
     "incident_id",
     "alert_reason",
     "feed_id",
+    "flood",
 )
 
 
@@ -123,7 +138,9 @@ def build_alert(finding: dict[str, Any]) -> dict[str, Any]:
 
 
 def alert_key(alert: dict[str, Any]) -> str:
-    """The partition key: the source, or for a feed event its layer."""
+    """The partition key: the source, for a feed event its layer, for a source flood "flood"."""
+    if alert.get("source_id") is None and alert.get("kind") == SOURCE_FLOOD:
+        return "flood"
     if alert.get("source_id") is None and alert.get("kind") in FEED_KINDS:
         return "feed:" + ",".join(alert.get("layers") or [])
     return str(alert["source_id"])

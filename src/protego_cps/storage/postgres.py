@@ -17,7 +17,7 @@ from psycopg2 import pool, sql
 from psycopg2.extras import execute_values
 
 from protego_cps import incidents
-from protego_cps.findings import StoredFinding, is_feed_event
+from protego_cps.findings import StoredFinding, is_service_event
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, SCHEMA, TABLES, check_layer
 from protego_cps.storage import KAFKA_COLUMNS, LeaseLost, MergeFunction
 
@@ -416,8 +416,9 @@ class PostgresStorage:
         def store_new(cur, anomaly, details):
             """:return: The outcome, or None when another writer stored the finding first."""
             grouping = None
-            # Feed events are alerted on each, outside incidents (see protego_cps.findings).
-            if gap is not None and not is_feed_event(details):
+            # Feed events and source floods are alerted on each, outside incidents
+            # (see protego_cps.findings).
+            if gap is not None and not is_service_event(details):
                 candidate = self._reached_incident(cur, details, gap)
                 grouping = incidents.group_new(details, candidate)
                 incidents.label(details, grouping, None)
@@ -594,7 +595,7 @@ class PostgresStorage:
         (`protego-cps findings`; protego_view may run it).
         :param since: Only findings whose window ends at or after this (naive UTC).
         :param severities: Only these severities.
-        :param kind: Only this kind ("anomaly", "feed_lost", "feed_restored");
+        :param kind: Only this kind ("anomaly", "feed_lost", "feed_restored", "source_flood");
             findings stored before kinds existed are anomalies.
         :return: Each finding's stored details: the fields of the alert format.
         """

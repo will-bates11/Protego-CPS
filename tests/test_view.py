@@ -314,6 +314,18 @@ def test_tables_show_control_characters_as_question_marks(shared, capsys):
     assert json.loads(capsys.readouterr().out)["source_id"] == "plc\x1b[31m-1\x07"
 
 
+def test_a_source_flood_shows_as_flood_and_can_be_chosen_by_kind(shared, capsys):
+    flood = _finding(0, ("sensor", "network"), "x", kind="source_flood")
+    flood["source_id"] = None
+    flood["flood"] = {"records": 7, "sources": 3}
+    shared.save_cycle([{"layer": "sensor", "details": flood}], CHECKPOINT, merge=lambda s, n: n)
+    assert main.main(["findings", "--kind", "source_flood"]) == 0
+    row = capsys.readouterr().out.splitlines()[1]
+    assert "(flood)" in row and "source_flood" in row
+    assert main.main(["findings", "--kind", "source_flood", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["flood"] == {"records": 7, "sources": 3}
+
+
 def test_feed_events_show_as_feed_in_tables(shared, capsys):
     feed = _finding(0, ("sensor",), "x", kind="feed_lost")
     feed["source_id"] = None

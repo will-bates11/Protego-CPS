@@ -287,6 +287,45 @@ def test_feed_events_stay_out_of_incidents_and_reach_every_exporter(backend):
     assert [f.get("kind") for f in store.pending_alerts("kafka", ALL)][0] is None
 
 
+def test_a_source_flood_stays_out_of_incidents_and_is_revised_in_place(backend):
+    from protego_cps.detection.new_sources import NewSourceGate, merge_flood
+
+    store = backend.store
+    gate = NewSourceGate(1, 60)
+    gate.admit("sensor", pd.Series(["a", "b", "c"]), pd.Timestamp(T0))
+    (flood,) = gate.events()
+    flood.update(revision=1, alert_revision=1, detected_at=flood["window_end"], incident_id=None)
+    outcomes = _store(store, _finding(0), flood)
+    assert [o.incident for o in outcomes] == ["opened", None]
+    assert outcomes[1].status == "new" and outcomes[1].alerted
+    assert len(store.list_incidents()) == 1
+    pending = store.pending_alerts("kafka", ["high"])
+    assert [f.get("kind") for f in pending] == ["source_flood"]
+    store.mark_alert_delivered("kafka", flood["finding_id"], 1)
+
+    def merge(stored, new):
+        return merge_flood(stored, new, "2026-01-01T13:00:00")
+
+    gate.admit("network", pd.Series(["d", "e"]), pd.Timestamp(T0 + timedelta(seconds=20)))
+    (later,) = gate.events()
+    later.update(revision=1, alert_revision=1, detected_at=later["window_end"], incident_id=None)
+    for expected in ("revised", "unchanged"):
+        [outcome] = store.save_cycle(
+            [{"layer": ",".join(later["layers"]), "details": dict(later)}],
+            CHECKPOINT,
+            merge=merge,
+            incident_gap_seconds=WINDOW,
+        )
+        assert outcome.status == expected and not outcome.alerted
+    [stored] = store.recent_findings(10, kind="source_flood")
+    assert stored["revision"] == 2 and stored["alert_revision"] == 1
+    assert stored["layers"] == ["sensor", "network"] and stored["flood"]["records"] == 4
+    assert stored["incident_id"] is None and len(store.list_incidents()) == 1
+    # The counts changed; the alert was sent once.
+    assert store.pending_alerts("kafka", ALL)[0].get("kind") is None
+    assert len(store.pending_alerts("kafka", ALL)) == 1
+
+
 def test_without_incidents_every_finding_alerts(backend):
     store = backend.store
     outcomes = _store(store, _finding(0), _finding(1), gap=None)

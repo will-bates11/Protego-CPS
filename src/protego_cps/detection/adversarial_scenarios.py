@@ -13,4 +13,5 @@ SCENARIOS = (
     "missing_layer",
     "duplication_reordering",
     "extreme_values",
+    "source_flood",
 )

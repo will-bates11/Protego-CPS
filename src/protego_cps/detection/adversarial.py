@@ -45,6 +45,7 @@ from protego_cps.detection.anomaly_detection import (
 from protego_cps.detection.repeats import DEFAULT_LOOKBACK
 from protego_cps.detection.service import DetectionService
 from protego_cps.feature_config import DEFAULTS
+from protego_cps.findings import is_source_flood
 from protego_cps.ingestion.consumer import bound_event_time
 from protego_cps.layers import FIELDS, LAYERS
 from protego_cps.model_signing import Signer, TrustedKeys
@@ -207,7 +208,15 @@ def _train(
 # Running the service
 
 
-def _run(records, model_dir, trusted, correlation, max_past_skew=None, silence_windows=2):
+def _run(
+    records,
+    model_dir,
+    trusted,
+    correlation,
+    max_past_skew=None,
+    silence_windows=2,
+    max_new_sources=0,
+):
     """
     Store the records as they arrive, one window of time at a time, running the
     service after each step. :return: [(clock, finding)] for every finding stored
@@ -224,6 +233,7 @@ def _run(records, model_dir, trusted, correlation, max_past_skew=None, silence_w
         correlation,
         clock=lambda: clock["now"],
         silence_windows=silence_windows,
+        max_new_sources=max_new_sources,
     )
     arriving = {layer: sorted(rows, key=lambda r: r["_arrival"]) for layer, rows in records.items()}
     last = max(r["_arrival"] for rows in records.values() for r in rows)
@@ -313,6 +323,7 @@ def _outcome(emitted, records, attacks, window_seconds):
         "false_alarms": false_alarms,
         "silence_findings": len(silent),
         "attacks_with_silence_reported": silence_reported,
+        "source_floods": len({f["finding_id"] for _, f in emitted if is_source_flood(f)}),
     }
 
 
@@ -362,7 +373,7 @@ class _Bench:
     def close(self):
         self._dir.cleanup()
 
-    def run(self, records=None, model_dir=None, correlation=None):
+    def run(self, records=None, model_dir=None, correlation=None, max_new_sources=0):
         records = records if records is not None else self.records
         emitted = _run(
             records,
@@ -371,6 +382,7 @@ class _Bench:
             correlation or self.correlation,
             self.max_past_skew,
             self.silence_windows,
+            max_new_sources,
         )
         return _outcome(emitted, records, self.attacks, self.window_seconds)
 
@@ -894,6 +906,50 @@ def extreme_values(bench, every_windows=10):
     }
 
 
+def source_flood(bench, every_windows=10, flood=200, limit=20):
+    """Invented source ids, each reporting an attack's readings in every layer (#127)."""
+    window = timedelta(seconds=bench.window_seconds)
+    rng = np.random.default_rng(bench.seed + 7)
+    first = min(r["timestamp"] for rows in bench.records.values() for r in rows)
+    last = max(r["timestamp"] for rows in bench.records.values() for r in rows)
+    starts = []
+    index = every_windows - 1
+    while first + index * window <= last:
+        starts.append(first + index * window)
+        index += every_windows
+
+    def flooded():
+        records = _copy(bench.records)
+        for number, start in enumerate(starts):
+            for layer in LAYERS:
+                for i in range(flood):
+                    record: dict[str, Any] = dict(
+                        synthetic.anomalous_record(layer, synthetic.COORDINATED, rng)
+                    )
+                    when = start + window / 2
+                    record.update(
+                        source_id=f"ghost-{number}-{i}",
+                        timestamp=when,
+                        _arrival=when,
+                        _attack=None,
+                    )
+                    records[layer].append(record)
+        return records
+
+    results = [{"variant": "none", **bench.run()}]
+    for variant, allowed in (("unlimited", 0), ("limited", limit)):
+        results.append({"variant": variant, **bench.run(flooded(), max_new_sources=allowed)})
+    return {
+        "description": f"In every {every_windows}th window, {flood} source ids never seen "
+        "before each report one record with an attack's readings in every layer. Without a "
+        "limit, each is a correlated finding, counted here among the false alarms. With "
+        f"DETECT_MAX_NEW_SOURCES at {limit}, that many are judged per window and each flood "
+        "is one source_flood finding; the attacks must be detected as without it.",
+        "changed": "false alarms, recall, source floods",
+        "results": results,
+    }
+
+
 SCENARIO_FUNCTIONS = {
     "poisoned_training": poisoned_training,
     "replay": replay,
@@ -903,6 +959,7 @@ SCENARIO_FUNCTIONS = {
     "missing_layer": missing_layer,
     "duplication_reordering": duplication_reordering,
     "extreme_values": extreme_values,
+    "source_flood": source_flood,
 }
 
 
