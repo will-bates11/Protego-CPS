@@ -197,3 +197,42 @@ def test_models_without_a_range_warn_about_nothing(storage, tmp_path, caplog):
             service.run_cycle()
     assert metrics.SOURCES_OUTSIDE_TRAINING.value(layer="sensor") == 0
     assert not any("over the last" in r.getMessage() for r in caplog.records)
+
+
+def test_many_interleaved_sources_are_counted_as_each_alone():
+    """#127: sources are counted in one pass; each must end as if fed alone."""
+    rng = np.random.default_rng(0)
+    names = [f"s{i}" for i in range(300)]
+    together = OutsideShare(PERIOD, 0.5, min_records=3)
+    alone = {name: OutsideShare(PERIOD, 0.5, min_records=3) for name in names}
+    changes, expected = [], []
+    for start in (0, 400, 800, 1200):
+        count = 2000
+        sources = [str(s) for s in rng.choice(names, count)]
+        seconds = start + rng.uniform(0, 400, count)
+        times = [T0 + timedelta(seconds=float(s)) for s in seconds]
+        # Half the sources run outside the range most of the time.
+        outside = [bool(rng.random() < (0.9 if int(s[1:]) % 2 else 0.05)) for s in sources]
+        fields = [("x", "y") if o else () for o in outside]
+        changes += together.add(sources, times, outside, fields)
+        for name in dict.fromkeys(sources):
+            rows = [i for i in range(count) if sources[i] == name]
+            expected += alone[name].add(
+                [name] * len(rows),
+                [times[i] for i in rows],
+                [outside[i] for i in rows],
+                [fields[i] for i in rows],
+            )
+    # The same changes, in the order the sources first appear in each batch.
+    assert changes == expected and len(changes) > 100
+    assert {c.source for c in changes if c.reported} == {n for n in names if int(n[1:]) % 2}
+    assert together.reported == sum(tracker.reported for tracker in alone.values())
+
+
+def test_a_flood_of_sources_is_counted_and_forgotten_oldest_first():
+    tracker = OutsideShare(PERIOD, 0.5, max_sources=1000)
+    count = 20_000
+    assert tracker.add([f"flood-{i}" for i in range(count)], [T0] * count, [True] * count) == []
+    assert len(tracker._sources) == 1000
+    assert next(iter(tracker._sources)) == f"flood-{count - 1000}"
+    assert tracker.add([], [], []) == []

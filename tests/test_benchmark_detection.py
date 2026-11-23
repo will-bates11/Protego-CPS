@@ -36,3 +36,17 @@ def test_unknown_variants_are_refused(capsys):
 def test_a_small_case_measures_sharded_detection():
     result = benchmark.run_case(4, 5, 3, "tumbling", False, False, sharded=True)
     assert result["sharded"] is True and result["records_per_second_per_layer"] > 0
+
+
+def test_a_flood_of_new_sources_is_measured(capsys):
+    """#127: what source ids never seen before cost when they arrive at once."""
+    normal = benchmark.run_flood(4, 50, False)
+    assert normal["new_sources"] == 50 and normal["findings"] == 0
+    assert normal["flood_window_seconds"] > 0 and len(normal["next_windows_seconds"]) == 2
+    anomalous = benchmark.run_flood(4, 50, True)
+    # Each new source is found once, anomalous in all three layers.
+    assert anomalous["findings"] == 50
+    with pytest.raises(SystemExit) as exit_info:
+        benchmark.main(["--flood", "0"])
+    assert exit_info.value.code == 2
+    assert "--flood must be at least 1" in capsys.readouterr().err

@@ -255,25 +255,31 @@ class MockStorage:
                 shard, fencing = fence
                 if fencing is None or self.leases[shard]["fencing"] != fencing:
                     raise LeaseLost(f"shard {shard} is detected by another instance now")
+            # The incidents of each source, looked up once for the whole cycle:
+            # a pass over every incident per finding is quadratic in a flood.
+            by_source: dict[str, dict[str, dict[str, Any]]] = {}
+            for incident in self.incidents.values():
+                by_source.setdefault(incident["source_id"], {})[incident["incident_id"]] = incident
             for layer, details in items:
-                outcomes.append(self._store_finding(layer, details, merge, gap))
+                outcomes.append(self._store_finding(layer, details, merge, gap, by_source))
             self.checkpoints[scope] = saved
             self.checkpoint_saved[scope] = _utcnow()
         return outcomes
 
-    def _store_finding(self, layer, details, merge, gap):
+    def _store_finding(self, layer, details, merge, gap, by_source):
         entry = self._findings.get(details.get("finding_id") or "")
         if entry is None:
             if gap is None or not details.get("finding_id") or is_feed_event(details):
                 self._append_anomaly(layer, details)
                 return StoredFinding("new", details)
-            source = [
-                i for i in self.incidents.values() if i["source_id"] == incidents.source_of(details)
-            ]
-            grouping = incidents.group_new(details, incidents.choose(source, details, gap))
+            source = by_source.setdefault(incidents.source_of(details), {})
+            grouping = incidents.group_new(
+                details, incidents.choose(list(source.values()), details, gap)
+            )
             incidents.label(details, grouping, None)
             self._append_anomaly(layer, details)
             self.incidents[grouping.incident["incident_id"]] = grouping.incident
+            source[grouping.incident["incident_id"]] = grouping.incident
             return StoredFinding("new", details, incident="opened" if grouping.opened else "joined")
         stored = entry["anomaly_details"]
         merged = merge(stored, details) if merge is not None else None
@@ -284,6 +290,9 @@ class MockStorage:
             grouping = incidents.group_revision(merged, incident)
             incidents.label(merged, grouping, stored)
             self.incidents[incident["incident_id"]] = grouping.incident
+            by_source.setdefault(grouping.incident["source_id"], {})[incident["incident_id"]] = (
+                grouping.incident
+            )
         entry["anomaly_layer"] = ",".join(merged["layers"])
         entry["anomaly_details"] = merged
         alert_revision = merged.get("alert_revision", merged["revision"])

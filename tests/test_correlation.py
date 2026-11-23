@@ -1,10 +1,16 @@
 import json
 from datetime import datetime, timedelta
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from protego_cps.detection.correlation import MAX_RECORD_IDS, FindingLinker, correlate
+from protego_cps.detection.correlation import (
+    MAX_RECORD_IDS,
+    FindingLinker,
+    correlate,
+    window_findings,
+)
 from protego_cps.findings import finding_id, merge_findings
 
 T0 = datetime(2026, 1, 1, 12, 0, 0)
@@ -376,3 +382,58 @@ def test_a_finding_without_significant_layers_is_not_linked():
     }
     linked = linker.link([attack, silence])[1]
     assert "linked_layers" not in linked and linked["correlated"] is False
+
+
+@pytest.mark.parametrize("hop", [None, 15])
+def test_many_sources_are_judged_as_each_alone(hop):
+    """#127: buckets are summed in one pass; each source must be judged as on its own."""
+    calibration = {
+        layer: {"fp_rate": 0.01, "strong_threshold": -2.5}
+        for layer in ("sensor", "network", "application")
+    }
+
+    def frame(seed):
+        count = 3000
+        rng = np.random.default_rng(seed)
+        return pd.DataFrame(
+            {
+                "id": rng.permutation(count) + 1,
+                "timestamp": [T0 + timedelta(seconds=float(s)) for s in rng.uniform(0, 240, count)],
+                "score": np.where(rng.random(count) < 0.02, np.nan, rng.normal(0, 1, count)),
+                "is_anomaly": rng.random(count) < 0.15,
+                "repeated": rng.random(count) < 0.01,
+                "beyond_limits": rng.random(count) < 0.01,
+                "source_id": rng.choice([f"s{i}" for i in range(200)], count),
+            }
+        )
+
+    layers = {"sensor": frame(1), "network": frame(2), "application": frame(3)}
+    options = {"min_layers": 1, "calibration": calibration, "hop_seconds": hop}
+    together = window_findings(layers, **options)
+    alone = []
+    for source in sorted({s for f in layers.values() for s in f["source_id"]}):
+        alone += window_findings(
+            {layer: f[f["source_id"] == source] for layer, f in layers.items()}, **options
+        )
+
+    def order(finding):
+        return finding["window_start"], finding["source_id"]
+
+    # NaN scores aside, which never compare equal.
+    assert json.dumps(sorted(together, key=order)) == json.dumps(sorted(alone, key=order))
+    assert len(together) > 200
+    # Record ids stay bounded, in the frame's order within a window.
+    for finding in together:
+        for stats in finding["per_layer"].values():
+            assert 0 < len(stats["record_ids"]) <= MAX_RECORD_IDS
+    if hop is not None:
+        return
+    sensor = layers["sensor"]
+    first = next(f for f in together if "sensor" in f["per_layer"])
+    rows = sensor[
+        (sensor["source_id"] == first["source_id"])
+        & sensor["is_anomaly"]
+        & (sensor["timestamp"] >= pd.Timestamp(first["window_start"]))
+        & (sensor["timestamp"] < pd.Timestamp(first["window_end"]))
+    ]
+    assert first["per_layer"]["sensor"]["record_ids"] == rows["id"].tolist()[:MAX_RECORD_IDS]
