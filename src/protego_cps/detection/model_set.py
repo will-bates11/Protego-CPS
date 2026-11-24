@@ -19,6 +19,7 @@ from protego_cps.detection.anomaly_detection import (
     MODEL_SUFFIX,
     ModelIntegrityError,
     ModelMismatchError,
+    ModelUnreadableError,
     load_layer_model,
     manifest_path,
     model_path,
@@ -65,6 +66,8 @@ class ModelSet:
         self._mtimes: dict[tuple[str, str | None], int] = {}
         # Pickle models of earlier versions already reported as not used.
         self._legacy_hinted: set[str] = set()
+        # Unreadable models already logged and counted: {key: (manifest mtime, reason)}.
+        self._reported_unreadable: dict[tuple[str, str | None], tuple[int | None, str]] = {}
         self._waiting_logged = False
 
     def load(self) -> bool:
@@ -154,6 +157,9 @@ class ModelSet:
         except FileNotFoundError:
             self._hint_legacy(path, layer)
             return None
+        except OSError as e:
+            self._unreadable(key, None, layer, f"cannot look at its manifest: {e.strerror}")
+            return None
         if self._mtimes.get(key) == mtime:
             return None
         self._mtimes[key] = mtime
@@ -170,10 +176,14 @@ class ModelSet:
             logger.error("Not using %s model: %s", name, e)
             metrics.MODEL_REJECTED.inc(layer=layer, reason="missing_model")
             return None
+        except ModelUnreadableError as e:
+            self._unreadable(key, mtime, layer, str(e), e.reason)
+            return None
         except (ModelIntegrityError, ModelMismatchError) as e:
             logger.error("Not using %s model: %s", name, e)
             metrics.MODEL_REJECTED.inc(layer=layer, reason=e.reason)
             return None
+        self._reported_unreadable.pop(key, None)
         # Never score records the model was trained on.
         trained_until = bundle.get("train_last_id") or 0
         self.trained_until[layer] = max(self.trained_until[layer], trained_until)
@@ -192,6 +202,22 @@ class ModelSet:
                 name,
             )
         return bundle
+
+    def _unreadable(self, key, mtime, layer, message, reason="unreadable_manifest"):
+        """
+        A model the operating system would not let this process read.
+
+        Unlike a model that fails verification, it may become readable without
+        its manifest changing (permissions corrected, a volume mounted), so it
+        is tried again every cycle; it is logged and counted once per version.
+        """
+        self._mtimes.pop(key, None)
+        if self._reported_unreadable.get(key) == (mtime, reason):
+            return
+        self._reported_unreadable[key] = (mtime, reason)
+        name = layer if key[1] is None else f"{layer} ({key[1]})"
+        logger.error("Not using %s model: %s", name, message)
+        metrics.MODEL_REJECTED.inc(layer=layer, reason=reason)
 
     def _hint_legacy(self, path, layer):
         """Say once why a pickle model left by an earlier version is not used."""

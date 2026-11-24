@@ -211,6 +211,41 @@ def test_tampered_replacement_keeps_verified_model(service, storage, tmp_path, c
     assert "Not using sensor model" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "suffix, reason", [("", "unreadable_model"), (".manifest.json", "unreadable_manifest")]
+)
+def test_a_model_the_service_cannot_read_is_waited_for(
+    storage, tmp_path, clock, caplog, suffix, reason
+):
+    """Issue #128: not a reason to exit; used once it can be read, without a restart."""
+    from protego_cps import metrics
+    from protego_cps.status_server import ServiceStatus
+
+    seed_and_train(storage, str(tmp_path))
+    path = model_path(str(tmp_path), "sensor") + suffix
+    aside = path + ".aside"
+    # A directory in the file's place cannot be read by any user, root included.
+    os.rename(path, aside)
+    os.mkdir(path)
+    service = DetectionService(storage, str(tmp_path), TRUSTED, CORRELATION, clock=clock)
+    with caplog.at_level("ERROR"):
+        assert service.load_models() is False
+        assert service.run_cycle() == ([], False)
+        assert service.load_models() is False
+    errors = [r.getMessage() for r in caplog.records if "Not using sensor model" in r.getMessage()]
+    assert len(errors) == 1 and "Unreadable" in errors[0]
+    assert model_path(str(tmp_path), "sensor") in errors[0]
+    assert metrics.MODEL_REJECTED.value(layer="sensor", reason=reason) == 1
+    checks = ServiceStatus(30, ingest=False).checks()
+    assert checks["model_sensor"] is False and checks["model_network"] is True
+    assert "network" in service.bundles
+    # Readable again, the manifest unchanged: loaded on the next cycle.
+    os.rmdir(path)
+    os.rename(aside, path)
+    assert service.load_models() is True
+    assert ServiceStatus(30, ingest=False).checks()["model_sensor"] is True
+
+
 def test_model_with_wrong_key_is_not_used(storage, tmp_path, clock):
     seed_and_train(storage, str(tmp_path))
     stranger = TrustedKeys.of(Ed25519PrivateKey.generate().public_key())

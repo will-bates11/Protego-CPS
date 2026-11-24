@@ -110,3 +110,20 @@ def test_programming_errors_keep_their_tracebacks(monkeypatch):
     monkeypatch.setitem(main.COMMANDS, "migrate", broken)
     with pytest.raises(KeyError):
         main.main(["migrate"])
+
+
+@pytest.mark.usefixtures("restore_root_logging", "detector_keys")
+@pytest.mark.parametrize(
+    "argv, name",
+    [(["ingest"], "Ingestion service"), (["detect"], "Detection service")],
+)
+def test_services_report_an_unreachable_database_at_start(argv, name, unreachable, capsys):
+    """Issue #128: one line and exit 1 for the supervisor, as when it is lost while running."""
+    assert main.main(argv) == main.EXIT_FAILURE == 1
+    captured = capsys.readouterr()
+    errors = [line for line in captured.err.splitlines() if "ERROR" in line]
+    assert len(errors) == 1, captured.err
+    assert f"{name} could not start: cannot use the database 'cps_data'" in errors[0]
+    assert f"127.0.0.1:{unreachable} as 'protego'" in errors[0]
+    assert "Traceback" not in captured.err
+    assert PASSWORD not in captured.err + captured.out

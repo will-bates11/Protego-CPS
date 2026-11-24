@@ -1552,8 +1552,13 @@ The message names the variable that is missing or invalid (exit status 2). Secre
 `protego-cps-health --service` (or `/readyz`) lists the failing checks:
 
 - `model_<layer>`: no verified model yet. Run `protego-cps train` (compose: `docker compose --profile train run --rm trainer`). If a model exists but is rejected, the log and `protego_model_rejected_total{reason}` say why: for example `untrusted_key` when the trainer signs with a key missing from `MODEL_TRUSTED_KEYS_FILE`, `pickle` for models of earlier versions (see "Upgrading to skops models and Ed25519 signing"), or `metadata_mismatch` when the models were trained with another feature definition.
+  A model or manifest file the service cannot read (owned by another user, a directory in its place) is reported the same way, once: `Not using sensor model: Unreadable model file models/sensor_model.skops: Permission denied`, counted with the reason `unreadable_model` or `unreadable_manifest`. The service stays up, keeps a model it had verified before, and tries the file again every cycle, so correcting the permissions is enough; no restart is needed. The detection service runs as uid 10001 in the image.
 - `consumer_<layer>`: the Kafka consumer is not running; check broker connectivity and credentials with `protego-cps-health`.
 - `detection_loop`: no detection cycle completed recently; check the service logs.
+
+### A service restarts over and over with "could not start: cannot use the database"
+
+`Ingestion service could not start: cannot use the database 'cps_data' at postgres:5432 as 'protego_ingest': ...` (or `Detection service ...`) is logged once per attempt, and the service exits with status 1 for its supervisor to restart it: the database was unreachable or refused the login while the service started. The line names the host, port and user, never the password, followed by the driver's reason (connection refused, a host name that does not resolve, authentication failed). The services start by themselves once the database accepts them, and records waiting in Kafka are stored then. When the database is lost while a service is running, the line is `Ingestion service failed: OperationalError: ...` instead, with the same exit and restart.
 
 ### Training fails with "Not enough records"
 
