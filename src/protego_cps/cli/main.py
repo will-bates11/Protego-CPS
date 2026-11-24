@@ -16,10 +16,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import psycopg2
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from protego_cps import metrics, provenance, synthetic
+from protego_cps import incidents, metrics, provenance, synthetic
 from protego_cps.cli import view
 from protego_cps.cli.arguments import parse_main as parse_args
 from protego_cps.cli.keygen import cmd_keygen
@@ -42,10 +43,10 @@ from protego_cps.config.settings import (
     STATUS,
     legacy_hmac_key,
 )
-from protego_cps.detection import first_training, screening
+from protego_cps.detection import first_training, injected, screening
 from protego_cps.detection.adversarial import evaluate_adversarial
 from protego_cps.detection.adversarial_scenarios import SCENARIOS as ADVERSARIAL_SCENARIOS
-from protego_cps.detection.alerts import AlertPublisher
+from protego_cps.detection.alerts import AlertPublisher, should_alert
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
     class_model_files,
@@ -74,9 +75,14 @@ from protego_cps.detection.service import DetectionService
 from protego_cps.detection.stix_export import StixDirectory, StixExporter, TaxiiCollection
 from protego_cps.detection.syslog_export import SyslogExporter
 from protego_cps.device_classes import DeviceClassifier
-from protego_cps.feature_config import custom_field_layers, model_features, separate_classes
+from protego_cps.feature_config import (
+    custom_field_layers,
+    model_features,
+    separate_classes,
+    stored_fields,
+)
 from protego_cps.ingestion.consumer import consume_layer
-from protego_cps.layers import LAYERS
+from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.logging_setup import configure_logging
 from protego_cps.model_signing import (
     ModelIntegrityError,
@@ -87,6 +93,7 @@ from protego_cps.model_signing import (
 from protego_cps.processing.features import never_flags
 from protego_cps.status_server import ServiceStatus, start_status_server
 from protego_cps.storage import get_storage
+from protego_cps.storage.mock_database import MockStorage
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +200,7 @@ def train_models(
     screen=True,
     accept_threshold_change=False,
     export_dir=None,
+    since=None,
 ):
     """
     Train every layer on the records stored in the last TRAIN_WINDOW_HOURS.
@@ -224,6 +232,8 @@ def train_models(
     :param accept_threshold_change: Save models even if their threshold rose.
     :param export_dir: Also write each model's training records there (see
         protego_cps.provenance.write_training_data); None writes none.
+    :param since: Train on the records from this time on instead of the last
+        TRAIN_WINDOW_HOURS (for evaluation runs on records of any age).
     :return: Mapping of layer to the saved shared bundle (none for a layer whose
         shared model was not trained).
     :raises TrainingDataError: If a layer has fewer than TRAIN_MIN_RECORDS records,
@@ -233,7 +243,7 @@ def train_models(
     """
     now = now or _utcnow()
     model_dir = model_dir or MODEL_DIR
-    since = now - timedelta(hours=SERVICE["train_window_hours"])
+    since = since or now - timedelta(hours=SERVICE["train_window_hours"])
     minimum = SERVICE["train_min_records"]
     query = provenance.TrainingQuery(since, now, SERVICE["train_max_records"])
     run = provenance.new_run(now)
@@ -1051,6 +1061,227 @@ def cmd_demo(args):
 # evaluate
 
 
+# Records an injected evaluation reads from a CSV file, and the file's size.
+INJECTED_MAX_CSV_BYTES = 1024**3
+INJECTED_MAX_RECORDS = 2_000_000
+
+
+def read_records_csv(layer, path, fields):
+    """
+    A layer's records from a CSV file with a "timestamp" column (ISO 8601; UTC
+    unless it carries an offset), a column per stored field of the layer, and
+    optionally "source_id".
+    :raises ValueError: If the file cannot be used; the message says why.
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        raise ValueError(f"{path} cannot be read ({e.strerror})") from None
+    if size > INJECTED_MAX_CSV_BYTES:
+        raise ValueError(f"{path} is larger than {INJECTED_MAX_CSV_BYTES} bytes")
+    try:
+        frame = pd.read_csv(path, nrows=INJECTED_MAX_RECORDS + 1, low_memory=False)
+    except (OSError, ValueError, pd.errors.ParserError, UnicodeDecodeError) as e:
+        raise ValueError(f"{path} is not a readable CSV file ({type(e).__name__})") from None
+    if len(frame) > INJECTED_MAX_RECORDS:
+        raise ValueError(f"{path} has more than {INJECTED_MAX_RECORDS} records")
+    missing = [name for name in ("timestamp", *fields) if name not in frame]
+    if missing:
+        raise ValueError(
+            f"{path} lacks the {layer} column(s) {', '.join(str(m)[:70] for m in missing[:5])}"
+        )
+    stamps = pd.to_datetime(frame["timestamp"], errors="coerce", utc=True, format="ISO8601")
+    records = pd.DataFrame({"timestamp": stamps.dt.tz_localize(None)})
+    if "source_id" in frame:
+        sources = frame["source_id"].astype("string").str.slice(0, 255)
+        records["source_id"] = sources.fillna(DEFAULT_SOURCE_ID).astype(object)
+    else:
+        records["source_id"] = DEFAULT_SOURCE_ID
+    for name in fields:
+        values = pd.to_numeric(frame[name], errors="coerce").to_numpy(dtype=float)
+        records[name] = np.where(np.isfinite(values), values, np.nan)
+    # A record needs a time and every field, as ingestion requires.
+    records = records.dropna().sort_values("timestamp", kind="stable").reset_index(drop=True)
+    if records.empty:
+        raise ValueError(f"{path} has no record with a time and every {layer} field")
+    return records
+
+
+def _rows(frame, names):
+    """A frame's records as ingestion stores them."""
+    columns = [
+        pd.to_numeric(frame[name], errors="coerce").to_numpy(dtype=float)
+        if name in frame
+        else np.full(len(frame), np.nan)
+        for name in names
+    ]
+    stamps = pd.to_datetime(frame["timestamp"]).dt.to_pydatetime()
+    sources = frame["source_id"].astype(str).to_numpy(dtype=object)
+    return [
+        {
+            "timestamp": stamps[i],
+            "source_id": sources[i],
+            # A field the record does not carry (another device class's) stays out.
+            **{
+                name: float(column[i])
+                for name, column in zip(names, columns, strict=True)
+                if not np.isnan(column[i])
+            },
+        }
+        for i in range(len(frame))
+    ]
+
+
+def run_injected(
+    frames, seed=0, train_share=0.7, max_events=injected.MAX_EVENTS, inject_layers=None
+):
+    """
+    Evaluate the configured models on a site's own attack-free records (issue
+    #120; see protego_cps.detection.injected): train as `protego-cps train`
+    does on the earlier part, manipulate single fields in the later part, and
+    run the detection service over it, in memory.
+
+    The models are signed with a key generated for the run and written to a
+    temporary directory: nothing is stored, and MODEL_DIR is not touched.
+    :param frames: Layer -> records (timestamp, source_id and the layer's
+        stored fields), attack-free.
+    :param train_share: The share of the records' time span that trains.
+    :param inject_layers: The layers whose fields are manipulated; all by default.
+    :return: The report.
+    :raises TrainingDataError: If the training part has too few records for a layer.
+    """
+    window_seconds = CORRELATION["window_seconds"]
+    stored = stored_fields(FEATURES, CLASS_FEATURES)
+    split = injected.split_time(frames, train_share)
+    train = {layer: f[pd.to_datetime(f["timestamp"]) < split] for layer, f in frames.items()}
+    test = {
+        layer: f[pd.to_datetime(f["timestamp"]) >= split].reset_index(drop=True)
+        for layer, f in frames.items()
+    }
+    classifier = DeviceClassifier(DEVICE_CLASSES)
+
+    def fields_of(layer, source):
+        device_class = classifier.classify(source)
+        return model_features(FEATURES, CLASS_FEATURES, layer, device_class).fields
+
+    chosen = set(inject_layers or LAYERS)
+    changed, events, attacked = injected.inject(
+        train,
+        {layer: frame for layer, frame in test.items() if layer in chosen},
+        fields_of,
+        window_seconds,
+        seed,
+        max_events,
+    )
+    for layer, frame in test.items():
+        changed.setdefault(layer, frame)
+        attacked.setdefault(layer, np.zeros(len(frame), dtype=bool))
+    total = sum(len(f) for f in frames.values())
+    storage = MockStorage(max_rows=max(total, 1), fields=stored)
+    for layer in LAYERS:
+        if layer in train:
+            storage.insert_records(layer, _rows(train[layer], stored[layer]))
+    signer = Signer.from_private_key(Ed25519PrivateKey.generate())
+    first = min(pd.to_datetime(f["timestamp"]).min() for f in frames.values() if len(f))
+    with tempfile.TemporaryDirectory(prefix="protego-injected-") as model_dir:
+        train_models(
+            storage,
+            signer,
+            now=split.to_pydatetime(),
+            model_dir=model_dir,
+            screen=False,
+            since=first.to_pydatetime(),
+        )
+        for layer in LAYERS:
+            if layer in changed:
+                storage.insert_records(layer, _rows(changed[layer], stored[layer]))
+        service = _service(storage, TrustedKeys.of(signer.public_key()), model_dir=model_dir)
+        findings = service.run_until_caught_up(flush=True)
+    about_sources = [f for f in findings if f.get("kind", "anomaly") == "anomaly"]
+    minimum = ALERTS["min_severity"]
+    result = injected.outcome(
+        about_sources,
+        events,
+        window_seconds,
+        alerted=lambda f: should_alert(dict(f), minimum),
+        episodes=lambda false: len(incidents.group(false, window_seconds)),
+    )
+    spans = [
+        (pd.to_datetime(f["timestamp"]).max() - pd.to_datetime(f["timestamp"]).min())
+        for f in test.values()
+        if len(f)
+    ]
+    days = max(spans).total_seconds() / 86400 if spans else 0.0
+    result["false_alarm_episodes_per_day"] = (
+        round(result["false_alarm_episodes"] / days, 2) if days else None
+    )
+    return {
+        "records": {
+            layer: {"train": len(train[layer]), "test": len(test[layer])} for layer in frames
+        },
+        "split": split.isoformat(),
+        "test_days": round(days, 3),
+        "clean_outside_training": injected.clean_outside_training(train, test, attacked, stored),
+        "other_findings": dict(
+            Counter(f["kind"] for f in findings if f.get("kind", "anomaly") != "anomaly")
+        ),
+        **result,
+        "injected": [event.as_dict() for event in events],
+        "parameters": {
+            "seed": seed,
+            "train_share": train_share,
+            "inject_layers": [layer for layer in LAYERS if layer in chosen],
+            "window_seconds": window_seconds,
+            "event_windows": injected.EVENT_WINDOWS,
+            "bias_sd": injected.BIAS_SD,
+            "ramp_sd": injected.RAMP_SD,
+            "alert_min_severity": minimum,
+            "min_layers": CORRELATION["min_layers"],
+            "detection": dict(DETECTION),
+        },
+        "notes": [injected.CAVEAT],
+    }
+
+
+def _evaluate_injected(args):
+    stored = stored_fields(FEATURES, CLASS_FEATURES)
+    try:
+        if args.records:
+            paths: dict[str, str] = {}
+            for item in args.records:
+                layer, _, path = item.partition("=")
+                if layer not in LAYERS or not path or layer in paths:
+                    raise ValueError(
+                        "--records takes LAYER=FILE once per layer "
+                        f"({', '.join(LAYERS)}), not {item[:80]!r}"
+                    )
+                paths[layer] = path
+            frames = {
+                layer: read_records_csv(layer, path, stored[layer]) for layer, path in paths.items()
+            }
+        else:
+            storage = get_storage()
+            now = _utcnow()
+            since = now - timedelta(hours=SERVICE["train_window_hours"])
+            frames = {
+                layer: storage.fetch_records(
+                    layer, since=since, until=now, limit=SERVICE["train_max_records"]
+                )
+                for layer in LAYERS
+            }
+            frames = {layer: frame for layer, frame in frames.items() if len(frame)}
+        if not frames:
+            raise ValueError("there are no records to evaluate on")
+        report = run_injected(
+            frames, seed=args.seed, train_share=args.train_share, inject_layers=args.layer
+        )
+    except (ValueError, TrainingDataError) as e:
+        print(f"Injected evaluation: {e}", file=sys.stderr)
+        return EXIT_CONFIG
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return EXIT_OK
+
+
 def _evaluate_dataset(args):
     from protego_cps.datasets import DatasetError, loaders
     from protego_cps.detection.dataset_evaluation import CONFIGURATIONS, evaluate_dataset
@@ -1078,13 +1309,28 @@ def _evaluate_dataset(args):
 
 
 def cmd_evaluate(args):
-    modes = (args.device_classes, args.windowing, args.history, args.adversarial, args.dataset)
+    modes = (
+        args.device_classes,
+        args.windowing,
+        args.history,
+        args.adversarial,
+        args.dataset,
+        args.injected,
+    )
     if sum(map(bool, modes)) > 1:
         print(
-            "Use only one of --device-classes, --windowing, --history, --adversarial and --dataset",
+            "Use only one of --device-classes, --windowing, --history, --adversarial, "
+            "--dataset and --injected",
             file=sys.stderr,
         )
         return EXIT_CONFIG
+    if (args.records or args.layer or args.train_share is not None) and not args.injected:
+        print("--records, --layer and --train-share need --injected", file=sys.stderr)
+        return EXIT_CONFIG
+    if args.injected:
+        if args.train_share is None:
+            args.train_share = 0.7
+        return _evaluate_injected(args)
     if args.scenario and not args.adversarial:
         print("--scenario needs --adversarial", file=sys.stderr)
         return EXIT_CONFIG
