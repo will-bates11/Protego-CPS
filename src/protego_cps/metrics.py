@@ -303,6 +303,11 @@ BRIDGE_MESSAGES = counter(
 BRIDGE_CONNECTED = gauge(
     "protego_bridge_connected", "1 while a bridge is connected to its source.", ["bridge"]
 )
+BRIDGE_CONNECT_FAILURES = counter(
+    "protego_bridge_connect_failures_total",
+    "Attempts of a bridge to connect to its source that failed, by reason.",
+    ["bridge", "reason"],
+)
 BRIDGE_LAST_PRODUCED = gauge(
     "protego_bridge_last_produced_timestamp_seconds",
     "Unix time a bridge last produced a record to Kafka.",
