@@ -11,9 +11,17 @@ Versions differ in format: 20.07 separates columns with ";", and 23.05 keeps
 each test file's labels in a separate file (label-test1.csv for
 hai-test1.csv), whose rows must match the test file's timestamps (see
 _labels_match).
+
+HAIEnd 23.05 ("haiend-23.05") is the same experiment as 23.05 seen from inside
+the boiler's controller: the internal tags of its DCS logic in place of the
+field tags, with 23.05's label files. Its tags are named by logic block
+("1001.2-OUT") or signal ("DM-FT01Z"), so its stages are the blocks, and each
+of its files starts one reading before the matching 23.05 file.
 """
 
 import os
+import re
+from collections.abc import Callable
 from typing import NamedTuple
 
 import pandas as pd
@@ -46,6 +54,16 @@ LABEL_FILES = {
 }
 
 
+def _prefix_stage(tag: str) -> str:
+    return tag.split("_")[0].lower()
+
+
+def _block_stage(tag: str) -> str:
+    """HAIEnd: the DCS logic block a tag belongs to, or "dm" for the named signals."""
+    block = re.match(r"(\d{4})\.", tag)
+    return f"b{block.group(1)}" if block else "dm"
+
+
 class Version(NamedTuple):
     """Where a version's files are and how they are laid out; files map to (sha256, bytes)."""
 
@@ -57,6 +75,11 @@ class Version(NamedTuple):
     separator: str = ","
     # Test file -> the file holding its labels, in a column named label_column.
     labels: dict[str, str] = {}
+    # Directory of the files, in the repository and under the data directory.
+    directory: str | None = None
+    # Readings at the start of each test file that come before its label file's first row.
+    label_lead: int = 0
+    stage: Callable[[str], str] = _prefix_stage
 
 
 VERSIONS = {
@@ -210,6 +233,43 @@ VERSIONS = {
         },
         labels={"hai-test1.csv": "label-test1.csv", "hai-test2.csv": "label-test2.csv"},
     ),
+    "haiend-23.05": Version(
+        LFS,
+        "Timestamp",
+        "label",
+        {
+            "end-train1.csv": (
+                "112ab5a553e53b14f48e6fc7c8b81a844ee82c2bf3284cc422345e129b3af476",
+                256552242,
+            ),
+            "end-train2.csv": (
+                "7f2367efabbb2fa5a65ef1e95c06b687c47836577f7b2e7fbee6238e00e41855",
+                266924893,
+            ),
+            "end-train3.csv": (
+                "92dbb6a92a4f05cbd5cf9d6d9747a9e9938d544ef7fe1edb1954cabce52a4c08",
+                115378733,
+            ),
+            "end-train4.csv": (
+                "b995dabac6321a34e5b69bdd01abec08f7f844dbdc489bdb5f9935a8da0b2038",
+                180186249,
+            ),
+        },
+        {
+            "end-test1.csv": (
+                "e1929829ce3437281eddb97f549121ebc4676384a390136c2b052ce649eb8d58",
+                49351620,
+            ),
+            "end-test2.csv": (
+                "587dc7a73eb92dd119dc7e3f902d2fa308b8af47352d1aa388ea5ef9da63390c",
+                209737755,
+            ),
+        },
+        labels={"end-test1.csv": "label-test1.csv", "end-test2.csv": "label-test2.csv"},
+        directory="haiend-23.05",
+        label_lead=1,
+        stage=_block_stage,
+    ),
 }
 
 
@@ -219,9 +279,12 @@ def _labels_match(labels, times, version):
     label-test2.csv writes its times to the minute only ("2022-08-17 0:00"),
     so times that equal the readings' times truncated to the minute match too.
     """
-    if len(labels) != len(times) or version.label_column not in labels:
+    time_column = next(
+        (c for c in labels.columns if c.lower() == version.time_column.lower()), None
+    )
+    if len(labels) != len(times) or version.label_column not in labels or time_column is None:
         return False
-    label_times = pd.to_datetime(labels[version.time_column], format="mixed").to_numpy()
+    label_times = pd.to_datetime(labels[time_column], format="mixed").to_numpy()
     return bool(
         (label_times == times.to_numpy()).all()
         or (label_times == times.dt.floor("min").to_numpy()).all()
@@ -233,12 +296,18 @@ def _read(path, version, segment, label_path=None):
     frame.columns = [str(c).strip() for c in frame.columns]
     labels = [c for c in frame.columns if c.lower().startswith("attack")]
     result = frame.drop(columns=[version.time_column, *labels])
-    result.insert(0, "timestamp", pd.to_datetime(frame[version.time_column]))
+    result.insert(0, "timestamp", pd.to_datetime(frame[version.time_column], format="mixed"))
     result.insert(1, "segment", segment)
     label_column = version.label_column
     if label_path is not None:
         label_frame = pd.read_csv(label_path, sep=version.separator)
         label_frame.columns = [str(c).strip() for c in label_frame.columns]
+        lead = version.label_lead
+        if lead:
+            # The readings start `lead` rows before the labels and end as much before them:
+            # the readings without a label and the labels without a reading are left out.
+            result = result.iloc[lead:].reset_index(drop=True)
+            label_frame = label_frame.iloc[: len(label_frame) - lead].reset_index(drop=True)
         if not _labels_match(label_frame, result["timestamp"], version):
             raise DatasetError(f"{label_path} does not match the rows of {path}")
         frame = label_frame
@@ -251,7 +320,8 @@ def load(directory: str, version: str | None = None, fetch: bool = False) -> Dat
     if version not in VERSIONS:
         raise ValueError(f"HAI version must be one of {', '.join(VERSIONS)}")
     layout = VERSIONS[version]
-    directory = os.path.join(directory, f"hai-{version}")
+    folder = layout.directory or f"hai-{version}"
+    directory = os.path.join(directory, folder)
     pinned = {
         **layout.train,
         **layout.test,
@@ -259,9 +329,7 @@ def load(directory: str, version: str | None = None, fetch: bool = False) -> Dat
     }
     if fetch:
         for name, (sha, size) in pinned.items():
-            download(
-                f"{layout.base}/hai-{version}/{name}", os.path.join(directory, name), sha, size
-            )
+            download(f"{layout.base}/{folder}/{name}", os.path.join(directory, name), sha, size)
     require_files(
         directory, list(pinned), "Pass --download, or copy the files from the HAI repository."
     )
@@ -291,5 +359,5 @@ def load(directory: str, version: str | None = None, fetch: bool = False) -> Dat
     test = test.rename(columns=names)
     stages: dict[str, list[str]] = {}
     for tag in tags:
-        stages.setdefault(tag.split("_")[0].lower(), []).append(names[tag])
+        stages.setdefault(layout.stage(tag), []).append(names[tag])
     return Dataset(NAME, version, train, test, stages, 1.0, 60, files)
