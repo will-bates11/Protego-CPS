@@ -8,7 +8,7 @@
 # on loopback inside each container only. With it, the ingestion and
 # detection services also join "monitoring", an internal network shared only
 # with Prometheus, without a route out or an address for the host, and bind
-# their status endpoints to their alias on that network. They are then
+# their status endpoints to their own address on that network. They are then
 # reachable from Prometheus only: not from the other services on the default
 # network, nor from the Docker host or beyond. Prometheus's own interface,
 # which has no authentication either, is published on 127.0.0.1 only, through
@@ -16,7 +16,7 @@
 services:
   ingest:
     environment:
-      STATUS_BIND: ingest-status
+      STATUS_BIND: facing:ingest-status
     networks:
       default:
       monitoring:
@@ -24,7 +24,9 @@ services:
 
   protego-cps:
     environment:
-      STATUS_BIND: protego-cps-status
+      # With --scale protego-cps=N every replica has this alias; each binds its
+      # own address on the monitoring network, and Prometheus finds them all.
+      STATUS_BIND: facing:protego-cps-status
     networks:
       default:
       monitoring:

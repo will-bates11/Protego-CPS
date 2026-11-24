@@ -131,6 +131,47 @@ def test_status_endpoints(status_server):
     assert _get(status_server + "/nope")[0] == 404
 
 
+def test_a_status_address_facing_a_name_is_the_local_address_towards_it():
+    """Issue #125: replicas sharing an alias each bind their own address."""
+    from protego_cps.status_server import bind_address
+
+    assert bind_address("127.0.0.1") == "127.0.0.1"
+    assert bind_address("0.0.0.0") == "0.0.0.0"  # noqa: S104
+    assert bind_address("facing:127.0.0.1") == "127.0.0.1"
+    assert bind_address("facing:localhost") == "127.0.0.1"
+    with pytest.raises(OSError):
+        bind_address("facing:no-such-host.invalid")
+
+
+def test_the_status_server_binds_the_address_facing_a_name():
+    status = ServiceStatus(10, ingest=False, clock=Clock(1000.0))
+    server = start_status_server(status, "facing:localhost", 0)
+    try:
+        assert server.server_address[0] == "127.0.0.1"
+        assert _get(f"http://127.0.0.1:{server.server_address[1]}/healthz")[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_service_check_resolves_a_facing_address(monkeypatch):
+    from protego_cps.cli import health_check
+
+    status = ServiceStatus(10, ingest=False, clock=Clock(1000.0))
+    server = start_status_server(status, "127.0.0.1", 0)
+    try:
+        _all_ready(ingest=False)
+        monkeypatch.setitem(health_check.STATUS, "bind", "facing:localhost")
+        monkeypatch.setitem(health_check.STATUS, "port", server.server_address[1])
+        assert health_check.check_service() == (True, "ready")
+        monkeypatch.setitem(health_check.STATUS, "bind", "facing:no-such-host.invalid")
+        ok, detail = health_check.check_service()
+        assert not ok and detail.startswith("unreachable")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_readiness_is_degraded_while_a_model_file_is_altered(status_server):
     _all_ready(ingest=False)
     metrics.MODEL_FILE_ALTERED.set(1, layer="network")

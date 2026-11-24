@@ -545,3 +545,13 @@ def test_model_verify_interval_setting():
     for value in ("-1", "86401", "soon"):
         with pytest.raises(ValueError, match="MODEL_VERIFY_INTERVAL_SECONDS"):
             load(DB_MOCK="true", MODEL_VERIFY_INTERVAL_SECONDS=value)
+
+
+def test_status_bind_setting():
+    assert load(DB_MOCK="true").status["bind"] == "127.0.0.1"
+    assert load(DB_MOCK="true", STATUS_BIND="10.0.0.5").status["bind"] == "10.0.0.5"
+    facing = load(DB_MOCK="true", STATUS_BIND="facing:protego-cps-status")
+    assert facing.status["bind"] == "facing:protego-cps-status"
+    for value in ("facing:", "facing:two words", "facing:-x"):
+        with pytest.raises(ConfigError, match="STATUS_BIND"):
+            load(DB_MOCK="true", STATUS_BIND=value)

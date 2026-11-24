@@ -17,6 +17,7 @@ import urllib.request
 
 from protego_cps.cli.arguments import parse_health as parse_args
 from protego_cps.config.settings import DATABASE, KAFKA, LOGGING, MODEL_DIR, SOURCE_TOPICS, STATUS
+from protego_cps.status_server import bind_address
 
 TIMEOUT_SECONDS = 5
 
@@ -100,9 +101,9 @@ def check_service():
         return False, "STATUS_PORT is 0, so the service has no status endpoint"
     # A wildcard bind address is reached through loopback from inside the container.
     wildcard = STATUS["bind"] in ("0.0.0.0", "::", "")  # noqa: S104
-    host = "127.0.0.1" if wildcard else STATUS["bind"]
-    url = f"http://{host}:{STATUS['port']}/readyz"
     try:
+        host = "127.0.0.1" if wildcard else bind_address(STATUS["bind"])
+        url = f"http://{host}:{STATUS['port']}/readyz"
         with urllib.request.urlopen(url, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
             body = json.load(response)
             return True, body.get("status", "ready")

@@ -381,11 +381,22 @@ _SEVERITIES = ("low", "medium", "high")
 _TOPIC = re.compile(r"[A-Za-z0-9._-]{1,249}")
 
 
+_HOST = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.:_-]{0,252}[A-Za-z0-9])?")
+
+
+def _status_bind(env):
+    """An address, or "facing:NAME" (see protego_cps.status_server.bind_address)."""
+    value = _required(env, "STATUS_BIND", "127.0.0.1")
+    if value.startswith("facing:") and not _HOST.fullmatch(value[len("facing:") :]):
+        raise ConfigError("STATUS_BIND: facing: must be followed by a host name or address")
+    return value
+
+
 def _status(env):
     return {
         # The listener has no authentication; keep it on loopback unless a
         # trusted scraper on another host needs it.
-        "bind": _required(env, "STATUS_BIND", "127.0.0.1"),
+        "bind": _status_bind(env),
         "port": _int(env, "STATUS_PORT", 8000, 0, 65535),
     }
 

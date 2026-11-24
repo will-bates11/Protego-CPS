@@ -20,6 +20,7 @@ to STATUS_BIND (127.0.0.1 by default); expose it only to trusted networks.
 
 import json
 import logging
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -150,11 +151,39 @@ def _handler(status):
     return Handler
 
 
+FACING = "facing:"
+
+
+def bind_address(bind: str) -> str:
+    """
+    The address STATUS_BIND stands for.
+
+    "facing:NAME" is the local address this host would use to reach NAME:
+    the one on the network it shares with NAME. Several replicas of a service
+    share one network alias, which resolves to any of them, so a replica
+    cannot bind the alias itself; facing it (or the scraper) gives each
+    replica its own address on that network, and nothing on its others.
+    Anything else is used as it is.
+    :raises OSError: If NAME does not resolve or cannot be routed to.
+    """
+    if not bind.startswith(FACING):
+        return bind
+    name = bind[len(FACING) :]
+    # IPv4, as the status server listens on.
+    peer = socket.getaddrinfo(name, 9, socket.AF_INET, socket.SOCK_DGRAM)[0][4]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        # Connecting a datagram socket sends nothing; it only picks the route.
+        probe.connect(peer)
+        return str(probe.getsockname()[0])
+
+
 def start_status_server(status, bind, port):
     """
     Serve the status endpoints from a daemon thread.
+    :param bind: STATUS_BIND (see bind_address).
     :return: The server; call shutdown() and server_close() to stop it.
     """
+    bind = bind_address(bind)
     server = ThreadingHTTPServer((bind, port), _handler(status))
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, name="status-server", daemon=True)
