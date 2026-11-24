@@ -110,6 +110,74 @@ def test_help_needs_no_configuration(function_name, argv):
     assert result.stdout.startswith("usage:") and result.stderr == ""
 
 
+ENTRY_POINTS = {
+    "pipeline": "protego-cps",
+    "health": "protego-cps-health",
+    "generate": "protego-cps-generate",
+    "validate": "protego-cps-validate",
+    "bridge": "protego-cps-bridge",
+}
+
+
+@pytest.mark.parametrize("function_name", sorted(ENTRY_POINTS))
+def test_every_entry_point_prints_its_version_without_configuration(function_name):
+    """Issue #135."""
+    from importlib.metadata import version
+
+    result = _launch_in_subprocess(function_name, ["--version"], _empty_environment())
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"{ENTRY_POINTS[function_name]} {version('protego-cps')}"
+    assert result.stderr == ""
+
+
+def test_the_version_names_the_build_commit_when_known():
+    from protego_cps.cli import arguments
+
+    env = {**_empty_environment(), "PROTEGO_BUILD_COMMIT": "0123ABCD"}
+    result = _launch_in_subprocess("pipeline", ["--version"], env)
+    assert result.stdout.strip().endswith("(commit 0123abcd)")
+    # Something that is not a commit id is left out, not printed.
+    env["PROTEGO_BUILD_COMMIT"] = "not a commit; rm -rf"
+    result = _launch_in_subprocess("pipeline", ["--version"], env)
+    assert "commit" not in result.stdout and result.returncode == 0
+    assert arguments.version_text("x").startswith("x ")
+
+
+@pytest.mark.parametrize("rounds", ["0", "-1", "-5", "many"])
+def test_the_generator_refuses_rounds_that_send_nothing(rounds):
+    result = _launch_in_subprocess("generate", ["--rounds", rounds], _empty_environment())
+    assert result.returncode == 2
+    assert "--rounds" in result.stderr and "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [*([command] for command in COMMANDS), ["models", "convert"]],
+)
+def test_the_help_of_every_subcommand_says_what_it_does(argv):
+    result = _launch_in_subprocess("pipeline", [*argv, "--help"], _empty_environment())
+    lines = result.stdout.splitlines()
+    usage_end = next(n for n, line in enumerate(lines) if not line.strip())
+    rest = [line for line in lines[usage_end:] if line.strip()]
+    # A description comes before the options (or the positional arguments).
+    assert rest and not rest[0].startswith(("options:", "positional arguments:")), result.stdout
+
+
+def test_prune_help_says_what_is_deleted_and_how_it_exits():
+    result = _launch_in_subprocess("pipeline", ["prune", "--help"], _empty_environment())
+    text = " ".join(result.stdout.split())
+    assert "records of every layer" in text and "cannot be recovered" in text
+    assert "4 database unreachable" in text and "RETENTION_DAYS" in text
+
+
+@pytest.mark.parametrize("command", ["findings", "incidents"])
+def test_the_read_only_commands_say_when_they_read_an_empty_mock_store(command, capsys):
+    assert main.main([command]) == 0
+    captured = capsys.readouterr()
+    assert "DB_MOCK=true: reading an empty in-memory store" in captured.err
+    assert "DB_MOCK" not in captured.out
+
+
 def test_the_help_tests_cover_every_command():
     assert set(COMMANDS) == set(main.COMMANDS)
 

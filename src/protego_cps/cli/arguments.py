@@ -8,6 +8,9 @@ commands that use it.
 """
 
 import argparse
+import os
+import re
+from importlib import metadata
 
 from protego_cps.cli import view
 from protego_cps.detection.adversarial_scenarios import SCENARIOS
@@ -27,6 +30,67 @@ VERIFY_HELP = (
     "check a model's signature and whether its training records are unchanged "
     "(exit 0 unchanged, 1 changed or invalid, 3 cannot check, 4 database unreachable)"
 )
+
+
+def version_text(prog: str) -> str:
+    """
+    What --version prints: the installed package version and, when the image
+    or environment records it (PROTEGO_BUILD_COMMIT), the commit it was built
+    from. Read here, not from the settings, so that it needs no configuration.
+    """
+    try:
+        version = metadata.version("protego-cps")
+    except metadata.PackageNotFoundError:
+        version = "unknown (not installed as a package)"
+    commit = os.environ.get("PROTEGO_BUILD_COMMIT", "").strip().lower()
+    built = f" (commit {commit})" if re.fullmatch(r"[0-9a-f]{7,40}", commit) else ""
+    return f"{prog} {version}{built}"
+
+
+def add_version(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=version_text(parser.prog),
+        help="print the version, and the build commit when it is known, and exit",
+    )
+
+
+def _describe(commands) -> None:
+    """Give every subcommand without a description of its own its one-line help as one."""
+    summaries = {action.dest: action.help for action in commands._choices_actions}
+    for name, parser in commands.choices.items():
+        if parser.description is None and summaries.get(name):
+            parser.description = summaries[name][0].upper() + summaries[name][1:] + "."
+
+
+PRUNE_DESCRIPTION = """Delete stored data older than a number of days: the records of every layer
+and the findings older than that, with the alert deliveries of those
+findings, and incidents left without findings. Models, keys, detection
+checkpoints and the schema are not touched. Deleted data cannot be recovered;
+a model trained on deleted records stays usable, but can be verified against
+its training records only from an export (train --export-training-data).
+
+exit status:
+  0  done (the number of rows deleted is logged)
+  2  configuration error, or neither --days nor RETENTION_DAYS is set
+  4  database unreachable
+"""
+
+MIGRATE_DESCRIPTION = """Apply the database schema migrations that are not applied yet,
+in order, and record them. Safe to run again: applied migrations are skipped.
+Needs a role that may change the schema (the owner, or protego_migrate).
+
+exit status:
+  0  the schema is up to date
+  2  configuration error
+  4  database unreachable
+"""
+
+DEMO_DESCRIPTION = """A self-contained demonstration on synthetic data: trains models in a temporary
+directory with a throwaway key, replays a timeline with attacks, and prints
+the findings. Needs DB_MOCK=true; it reads and writes no database and no Kafka.
+"""
 
 
 def _positive_float(value):
@@ -88,6 +152,7 @@ def parse_main(argv=None):
     parser = argparse.ArgumentParser(
         prog="protego-cps", description="Cross-layer anomaly detection for CPS environments."
     )
+    add_version(parser)
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     detect = commands.add_parser(
@@ -172,7 +237,12 @@ def parse_main(argv=None):
         "without changing anything.",
     )
     _view_arguments(incidents, "incidents")
-    commands.add_parser("migrate", help="apply pending database schema migrations")
+    commands.add_parser(
+        "migrate",
+        help="apply pending database schema migrations",
+        description=MIGRATE_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     roles = commands.add_parser(
         "roles",
         help="apply the least-privilege database roles (after migrate) and create or update "
@@ -193,13 +263,21 @@ def parse_main(argv=None):
         help="write a new random password (mode 0600) to each missing PASSWORD_FILE",
     )
     prune_parser = commands.add_parser(
-        "prune", help="delete records and findings older than a number of days"
+        "prune",
+        help="delete records and findings older than a number of days",
+        description=PRUNE_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     prune_parser.add_argument(
-        "--days", type=_positive_float, default=None, help="defaults to RETENTION_DAYS"
+        "--days",
+        type=_positive_float,
+        default=None,
+        help="delete what is older than this many days (default: RETENTION_DAYS)",
     )
     demo = commands.add_parser(
-        "demo", help="self-contained demonstration on synthetic data (DB_MOCK=true)"
+        "demo",
+        help="self-contained demonstration on synthetic data (DB_MOCK=true)",
+        description=DEMO_DESCRIPTION,
     )
     demo.add_argument("--seed", type=int, default=0)
     evaluate_parser = commands.add_parser(
@@ -310,11 +388,14 @@ def parse_main(argv=None):
         metavar="FILE",
         help="public keys version 2 manifests may be signed with, besides the signing key's own",
     )
+    _describe(commands)
+    _describe(model_commands)
     return parser.parse_args(argv)
 
 
 def parse_health(argv=None):
     parser = argparse.ArgumentParser(prog="protego-cps-health", description=HEALTH_DESCRIPTION)
+    add_version(parser)
     parser.add_argument("--skip-kafka", action="store_true", help="do not contact Kafka")
     parser.add_argument(
         "--service",
@@ -349,6 +430,7 @@ def parse_generate(argv=None):
     parser = argparse.ArgumentParser(
         prog="protego-cps-generate", description="Send synthetic data to the Kafka topics."
     )
+    add_version(parser)
     parser.add_argument("--interval", type=_positive, default=1.0, help="seconds between rounds")
     parser.add_argument(
         "--anomaly-rate",
@@ -357,7 +439,12 @@ def parse_generate(argv=None):
         help="probability that a round contains an anomaly (default 0)",
     )
     parser.add_argument("--seed", type=int, default=None, help="random seed")
-    parser.add_argument("--rounds", type=int, default=None, help="stop after this many rounds")
+    parser.add_argument(
+        "--rounds",
+        type=_positive_int,
+        default=None,
+        help="stop after this many rounds (at least 1; default: run until stopped)",
+    )
     parser.add_argument(
         "--sources",
         type=_non_negative_int,
@@ -384,6 +471,7 @@ def parse_bridge(argv=None):
         description=BRIDGE_DESCRIPTION,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    add_version(parser)
     kinds = parser.add_subparsers(dest="kind", required=True, metavar="KIND")
     mqtt = kinds.add_parser("mqtt", help="subscribe to an MQTT broker")
     mqtt.add_argument(
@@ -392,4 +480,5 @@ def parse_bridge(argv=None):
         metavar="FILE",
         help="the broker and how its messages become records (JSON)",
     )
+    _describe(kinds)
     return parser.parse_args(argv)

@@ -7,6 +7,8 @@ import argparse
 import os
 import sys
 
+from protego_cps.cli.arguments import add_version
+
 MODEL_FILE_SUFFIX = "_model.skops"
 
 
@@ -193,6 +195,7 @@ def parse_args(argv=None):
             "a setting this host may not need), 1 when a check failed."
         ),
     )
+    add_version(parser)
     return parser.parse_args(argv)
 
 

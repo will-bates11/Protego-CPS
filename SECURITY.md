@@ -14,7 +14,7 @@ Please do not open a public issue for a security problem. Report it privately th
 
 https://github.com/will-bates11/Protego-CPS/security/advisories/new
 
-Include the affected version or commit, the configuration involved, steps to reproduce and the impact you expect. You should receive an acknowledgement within 7 days. Please allow time for a fix to be released before disclosing the problem publicly.
+Include the affected version or commit (`protego-cps --version` prints both in the image), the configuration involved, steps to reproduce and the impact you expect. You should receive an acknowledgement within 7 days. Please allow time for a fix to be released before disclosing the problem publicly.
 
 ## Scope
 
