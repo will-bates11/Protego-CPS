@@ -36,6 +36,12 @@ third extension, docs/stix/source-flood-extension-v1.json: flood_id, layers,
 since, until, max_new_sources, and the records and sources not judged so far
 with a sample of their ids.
 
+Records the service could not score (see DetectionService._score_isolating)
+are an `incident` too, one per layer and detection cycle with such records,
+with a fourth extension, docs/stix/scoring-failure-extension-v1.json:
+failure_id, layers, first_record, last_record, records, sources,
+sample_sources, record_ids and errors (the types of the errors).
+
 Ids are deterministic (UUIDv5 under the project's namespace), so replays and
 re-deliveries never create new objects. The runtime builds plain JSON; tests
 validate it with the OASIS stix2-validator.
@@ -59,7 +65,14 @@ import pandas as pd
 
 from protego_cps.detection.alerts import OutboxExporter, _utcnow
 from protego_cps.detection.syslog_export import default_hostname
-from protego_cps.findings import FEED_RESTORED, SEVERITY_RANK, is_feed_event, is_source_flood
+from protego_cps.findings import (
+    FEED_RESTORED,
+    SEVERITY_RANK,
+    is_feed_event,
+    is_scoring_failure,
+    is_service_event,
+    is_source_flood,
+)
 from protego_cps.layers import LAYERS
 
 logger = logging.getLogger(__name__)
@@ -77,6 +90,10 @@ FEED_EXTENSION_ID = f"extension-definition--{uuid.uuid5(NAMESPACE, 'feed-extensi
 FEED_SCHEMA_URL = SCHEMA_URL.replace("incident-extension-v1", "feed-extension-v1")
 FLOOD_EXTENSION_ID = f"extension-definition--{uuid.uuid5(NAMESPACE, 'source-flood-extension-v1')}"
 FLOOD_SCHEMA_URL = SCHEMA_URL.replace("incident-extension-v1", "source-flood-extension-v1")
+SCORING_EXTENSION_ID = (
+    f"extension-definition--{uuid.uuid5(NAMESPACE, 'scoring-failure-extension-v1')}"
+)
+SCORING_SCHEMA_URL = SCHEMA_URL.replace("incident-extension-v1", "scoring-failure-extension-v1")
 TAXII_MEDIA_TYPE = "application/taxii+json;version=2.1"
 TAXII_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -141,6 +158,22 @@ FLOOD_EXTENSION_DEFINITION = {
     "version": "1.0.0",
     "extension_types": ["property-extension"],
 }
+SCORING_EXTENSION_DEFINITION = {
+    "type": "extension-definition",
+    "spec_version": SPEC,
+    "id": SCORING_EXTENSION_ID,
+    "created_by_ref": PROJECT_IDENTITY_ID,
+    "created": DEFINED,
+    "modified": DEFINED,
+    "name": "Protego CPS scoring failure",
+    "description": (
+        "Stored records Protego CPS could not score, because scoring them raised an "
+        "error: they were skipped, and every other record was scored."
+    ),
+    "schema": SCORING_SCHEMA_URL,
+    "version": "1.0.0",
+    "extension_types": ["property-extension"],
+}
 
 
 class StixRejected(ValueError):
@@ -175,6 +208,8 @@ def incident_key(finding: dict[str, Any]) -> str:
         return "feed|" + str(finding["feed_id"])
     if is_source_flood(finding):
         return "flood|" + str(finding["finding_id"])
+    if is_scoring_failure(finding):
+        return "scoring|" + str(finding["finding_id"])
     return str(finding.get("incident_id") or finding["finding_id"])
 
 
@@ -259,6 +294,40 @@ def flood_incident_object(finding: dict[str, Any], identity_id: str) -> dict[str
     }
 
 
+def scoring_incident_object(finding: dict[str, Any], identity_id: str) -> dict[str, Any]:
+    """Records of one layer that could not be scored in one detection cycle."""
+    layers = _layers(finding)
+    unscored = finding.get("unscored") or {}
+    errors = [str(e) for e in unscored.get("errors") or []]
+    extension: dict[str, Any] = {
+        "extension_type": "property-extension",
+        "failure_id": finding["finding_id"],
+        "layers": layers,
+        "first_record": timestamp(finding["window_start"]),
+        "last_record": timestamp(finding["window_end"]),
+        "records": int(unscored.get("records", 0)),
+        "sources": int(unscored.get("sources", 0)),
+        "sample_sources": [str(s) for s in unscored.get("sample_sources") or []],
+        "record_ids": [int(i) for i in unscored.get("record_ids") or []],
+        "errors": errors,
+    }
+    detected = pd.Timestamp(finding["detected_at"])
+    return {
+        "type": "incident",
+        "spec_version": SPEC,
+        "id": incident_stix_id(incident_key(finding)),
+        "created": timestamp(detected),
+        "modified": timestamp(max(detected, _changed_at(finding))),
+        "created_by_ref": identity_id,
+        "name": f"CPS records not scored ({', '.join(layers)})",
+        "description": (
+            f"{extension['records']} {', '.join(layers)} records of {extension['sources']} "
+            f"sources could not be scored ({', '.join(errors)}) and were skipped."
+        ),
+        "extensions": {SCORING_EXTENSION_ID: extension},
+    }
+
+
 def incident_stix_id(key: str) -> str:
     return f"incident--{uuid.uuid5(NAMESPACE, 'incident|' + key)}"
 
@@ -337,6 +406,9 @@ def bundle(findings: list[dict[str, Any]], identity: dict[str, Any]) -> dict[str
     elif is_source_flood(findings[0]):
         incident = flood_incident_object(findings[-1], identity["id"])
         definition = FLOOD_EXTENSION_DEFINITION
+    elif is_scoring_failure(findings[0]):
+        incident = scoring_incident_object(findings[-1], identity["id"])
+        definition = SCORING_EXTENSION_DEFINITION
     else:
         incident = incident_object(findings, identity["id"])
         definition = EXTENSION_DEFINITION
@@ -456,7 +528,7 @@ class StixExporter(OutboxExporter):
         sent = 0
         for key, pending in incidents.items():
             try:
-                if is_feed_event(pending[0]) or is_source_flood(pending[0]):
+                if is_service_event(pending[0]):
                     # The loss's events in this batch; the latest is its current version.
                     findings = pending
                 else:

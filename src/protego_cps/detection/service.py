@@ -34,6 +34,7 @@ correlated. Records that arrive after their window was closed are correlated
 on their own as a separate finding for that window.
 """
 
+import hashlib
 import logging
 import time
 from collections import Counter
@@ -68,6 +69,7 @@ from protego_cps.detection.silence import SilenceTracker
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import beyond_limits, model_features
 from protego_cps.findings import (
+    SCORING_FAILED,
     escalated,
     finding_id,
     finding_severity,
@@ -109,6 +111,27 @@ FROM_FINDINGS = "from_findings"
 MAX_HISTORY_SOURCES = 10_000
 # Marks a record no loaded model can score; never a class name (see device_classes).
 UNSCORED = ""
+
+
+# Failed attempts at scoring parts of one batch before the rest of it is skipped.
+SCORING_ATTEMPTS = 64
+# Sources and record ids named in the log line and the finding of a scoring failure.
+FAILURE_SAMPLE = 10
+SCORING_FAILED_DOMAIN = "protego-cps.scoring-failed.v1"
+
+
+class ScoringError(Exception):
+    """
+    Scoring a batch of records raised.
+    :ivar cause: The error.
+    :ivar retry: Whether nothing was changed, so that parts of the batch can be
+        scored again; False when the replay memory may already hold its records.
+    """
+
+    def __init__(self, cause: Exception, retry: bool):
+        super().__init__(f"{type(cause).__name__}: {cause}")
+        self.cause = cause
+        self.retry = retry
 
 
 def _from_findings(start):
@@ -258,6 +281,8 @@ class DetectionService:
         self._monotonic = monotonic
         self._saved_checkpoint: dict[str, Any] | None = None
         self._from_findings: dict[str, Any] | None = None
+        # Records that could not be scored since the last cycle's findings, per layer.
+        self._scoring_failures: dict[str, dict[str, Any]] = {}
         # Findings recovered from a checkpoint saved with other window settings.
         self._carried: list[dict[str, Any]] = []
         self._pending: dict[str, list[pd.DataFrame]] = {layer: [] for layer in LAYERS}
@@ -391,31 +416,48 @@ class DetectionService:
         sources = self._sources(records)
         model_classes = self._model_classes(layer, sources)
         unscored = (model_classes == UNSCORED).to_numpy(dtype=bool)
-        if unscored.any():
-            self._report_unscored(layer, records[unscored], sources[unscored])
         groups = model_classes.map(
             lambda c: None if c == UNSCORED else self._history_group(layer, c)
         )
+        # First everything that changes nothing but the history tails, which
+        # are replaced whole: if any of it raises, the tails are put back and
+        # the batch can be tried again in parts (see _score_isolating).
+        tails = dict(self._tails)
+        staged = []
+        try:
+            for group in _classes(groups[~unscored]):
+                in_group = (groups.isna() if group is None else groups == group).to_numpy(
+                    dtype=bool
+                )
+                in_group = in_group & ~unscored
+                enriched = self._with_history(layer, records[in_group], group)
+                classes = model_classes[in_group]
+                for device_class in _classes(classes):
+                    if device_class is None:
+                        rows = classes.isna()
+                        bundle = self.bundles[layer]
+                    else:
+                        rows = classes == device_class
+                        bundle = self.class_bundles[(layer, device_class)]
+                    subset = enriched[rows.to_numpy(dtype=bool)]
+                    part = score_records(bundle["pipeline"], subset)
+                    part["device_class"] = device_class
+                    self._mark_outside(part, subset, bundle)
+                    staged.append((part, subset, bundle, device_class))
+        except Exception as e:
+            self._tails = tails
+            raise ScoringError(e, retry=True) from e
+        if unscored.any():
+            self._report_unscored(layer, records[unscored], sources[unscored])
         parts = []
-        for group in _classes(groups[~unscored]):
-            in_group = (groups.isna() if group is None else groups == group).to_numpy(dtype=bool)
-            in_group = in_group & ~unscored
-            enriched = self._with_history(layer, records[in_group], group)
-            classes = model_classes[in_group]
-            for device_class in _classes(classes):
-                if device_class is None:
-                    rows = classes.isna()
-                    bundle = self.bundles[layer]
-                else:
-                    rows = classes == device_class
-                    bundle = self.class_bundles[(layer, device_class)]
-                subset = enriched[rows.to_numpy(dtype=bool)]
-                part = score_records(bundle["pipeline"], subset)
-                part["device_class"] = device_class
-                self._mark_outside(part, subset, bundle)
+        try:
+            for part, subset, bundle, device_class in staged:
+                # Remembers the records for the replay check: not to be repeated.
                 self._mark_repeated(layer, part, subset, bundle)
                 self._mark_beyond_limits(layer, part, subset, device_class)
                 parts.append(part)
+        except Exception as e:
+            raise ScoringError(e, retry=False) from e
         if not parts:
             empty = score_records(None, records.iloc[:0])
             empty["device_class"] = pd.Series(dtype=object)
@@ -424,6 +466,121 @@ class DetectionService:
             self._mark_beyond_limits(layer, empty, records.iloc[:0], None)
             return empty
         return pd.concat(parts).sort_index()
+
+    def _score_isolating(self, layer, records):
+        """
+        Score records, leaving out those whose scoring raises (issue #137).
+
+        A stored record that makes feature derivation, a detector or a check
+        raise would otherwise fail the cycle, and every cycle after it, for
+        every source. The batch is tried again in halves of its sources until
+        the sources whose records raise are alone; those records are skipped,
+        counted and reported (see _scoring_events), and the others are scored
+        as usual. After SCORING_ATTEMPTS failed attempts in one batch the rest
+        of it is skipped too, so a batch that fails throughout costs a bounded
+        amount of work.
+        :return: The scored records, or None if none could be scored.
+        """
+        try:
+            return self._score(layer, records)
+        except ScoringError as raised:
+            first = raised
+        sources = self._sources(records)
+        attempts = [1]
+        parts: list[pd.DataFrame] = []
+        failed: list[tuple[pd.DataFrame, ScoringError]] = []
+
+        def attempt(names, error):
+            subset = records[sources.isin(names).to_numpy(dtype=bool)]
+            if not error.retry or len(names) == 1 or attempts[0] >= SCORING_ATTEMPTS:
+                failed.append((subset, error))
+                return
+            half = len(names) // 2
+            for part in (names[:half], names[half:]):
+                rows = records[sources.isin(part).to_numpy(dtype=bool)]
+                try:
+                    parts.append(self._score(layer, rows))
+                except ScoringError as e:
+                    attempts[0] += 1
+                    attempt(part, e)
+
+        attempt(list(dict.fromkeys(sources)), first)
+        for subset, reason in failed:
+            self._note_scoring_failure(layer, subset, self._sources(subset), reason)
+        parts = [part for part in parts if not part.empty]
+        return pd.concat(parts).sort_index() if parts else None
+
+    def _note_scoring_failure(self, layer, records, sources, error):
+        """Count and log records that could not be scored, and keep them for the finding."""
+        names = list(dict.fromkeys(sources))
+        ids = [int(i) for i in records["id"]] if "id" in records else []
+        kind = type(error.cause).__name__
+        metrics.RECORDS_SCORING_FAILED.inc(len(records), layer=layer)
+        # The error's own text may quote readings; only its type is logged and stored.
+        logger.error(
+            "Could not score %d %s record(s) of %d source(s)%s: %s. Skipped and reported "
+            "as a scoring_failed finding; sources %s%s, record ids %s%s",
+            len(records),
+            layer,
+            len(names),
+            "" if self.shard is None else f" in shard {self.shard}",
+            kind,
+            ", ".join(names[:FAILURE_SAMPLE]),
+            ", ..." if len(names) > FAILURE_SAMPLE else "",
+            ", ".join(str(i) for i in ids[:FAILURE_SAMPLE]),
+            ", ..." if len(ids) > FAILURE_SAMPLE else "",
+        )
+        times = pd.to_datetime(records["timestamp"]) if "timestamp" in records else None
+        known = self._scoring_failures.setdefault(
+            layer,
+            {"records": 0, "sources": {}, "ids": [], "errors": {}, "start": None, "end": None},
+        )
+        known["records"] += len(records)
+        known["sources"].update(dict.fromkeys(names))
+        known["ids"].extend(ids)
+        known["errors"][kind] = None
+        if times is not None and len(times):
+            start, end = times.min(), times.max()
+            known["start"] = start if known["start"] is None else min(known["start"], start)
+            known["end"] = end if known["end"] is None else max(known["end"], end)
+
+    def _scoring_events(self):
+        """This cycle's records that could not be scored, one finding per layer."""
+        failures, self._scoring_failures = self._scoring_failures, {}
+        now = pd.Timestamp(self.clock())
+        events = []
+        for layer in LAYERS:
+            known = failures.get(layer)
+            if known is None:
+                continue
+            ids = sorted(known["ids"])
+            start = known["start"] if known["start"] is not None else now
+            end = known["end"] if known["end"] is not None else now
+            anchor = f"{ids[0]}" if ids else now.isoformat()
+            identity = f"{SCORING_FAILED_DOMAIN}|{self.scope}|{layer}|{anchor}"
+            events.append(
+                {
+                    "kind": SCORING_FAILED,
+                    "source_id": None,
+                    "window_start": start.isoformat(),
+                    "window_end": end.isoformat(),
+                    "layers": [layer],
+                    "layer_count": 0,
+                    "correlated": False,
+                    "severity": "high",
+                    "per_layer": {},
+                    "finding_id": hashlib.sha256(identity.encode()).hexdigest(),
+                    "alert_reason": SCORING_FAILED,
+                    "unscored": {
+                        "records": known["records"],
+                        "sources": len(known["sources"]),
+                        "sample_sources": list(known["sources"])[:FAILURE_SAMPLE],
+                        "record_ids": ids[:FAILURE_SAMPLE],
+                        "errors": sorted(known["errors"]),
+                    },
+                }
+            )
+        return events
 
     def _report_unscored(self, layer, records, sources):
         """Count records no loaded model can score, and say why once per class."""
@@ -513,8 +670,10 @@ class DetectionService:
 
     def _absorb(self, layer, records, count=True):
         """Score records and add them to the correlation buffers."""
-        scored = self._score(layer, records)
+        scored = self._score_isolating(layer, records)
         self._note_scored_until(layer, records)
+        if scored is None:
+            return
         if count:
             metrics.RECORDS_SCORED.inc(len(scored), layer=layer)
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
@@ -1519,6 +1678,7 @@ class DetectionService:
         more = self._score_new_records()
         findings = self._carried + self._closed_findings(flush=False) + self._feed_events()
         findings += self._flood_events()
+        findings += self._scoring_events()
         self._carried = []
         return self._emit(findings), more
 

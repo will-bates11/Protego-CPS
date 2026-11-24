@@ -76,6 +76,17 @@ refused record to the latest as its window, alert_reason "source_flood", and
 once, outside incidents, when the flood is noticed; the stored finding keeps
 counting until the flood ends. "flood" is null for every other kind.
 
+A scoring failure reports stored records the detection service could not
+score, because scoring them raised an error: they were skipped, and every
+other record was scored ("scoring_failed", severity high). It has source_id,
+device_class, incident_id and feed_id null, the layer in "layers", the event
+times of the first and last such record as its window, alert_reason
+"scoring_failed", and "unscored": {"records" (how many), "sources" (how many
+sources sent them), "sample_sources" and "record_ids" (up to 10 of each) and
+"errors" (the types of the errors, never their text)}. There is one per layer
+and detection cycle with such records, alerted on once, outside incidents.
+"unscored" is null for every other kind.
+
 New fields may be added within v1; a change to existing fields gets a new
 schema name.
 """
@@ -93,7 +104,13 @@ from aiokafka.errors import (
 )
 
 from protego_cps import metrics
-from protego_cps.findings import ANOMALY, FEED_KINDS, SOURCE_FLOOD, is_feed_event
+from protego_cps.findings import (
+    ANOMALY,
+    FEED_KINDS,
+    SCORING_FAILED,
+    SOURCE_FLOOD,
+    is_feed_event,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +138,7 @@ _FIELDS = (
     "alert_reason",
     "feed_id",
     "flood",
+    "unscored",
 )
 
 
@@ -138,9 +156,14 @@ def build_alert(finding: dict[str, Any]) -> dict[str, Any]:
 
 
 def alert_key(alert: dict[str, Any]) -> str:
-    """The partition key: the source, for a feed event its layer, for a source flood "flood"."""
+    """
+    The partition key: the source; for a feed event or a scoring failure its
+    layer, for a source flood "flood".
+    """
     if alert.get("source_id") is None and alert.get("kind") == SOURCE_FLOOD:
         return "flood"
+    if alert.get("source_id") is None and alert.get("kind") == SCORING_FAILED:
+        return "scoring:" + ",".join(alert.get("layers") or [])
     if alert.get("source_id") is None and alert.get("kind") in FEED_KINDS:
         return "feed:" + ",".join(alert.get("layers") or [])
     return str(alert["source_id"])

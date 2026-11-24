@@ -37,6 +37,12 @@ Source floods (see protego_cps.detection.new_sources) have signatureId
 start and end the first and latest refused record, cs6 "source_flood", cs1
 and cs3 empty, and the counts in msg.
 
+Scoring failures (see DetectionService._score_isolating) have signatureId
+"protego-cps:scoring_failed", name "CPS records not scored (sensor)", cat
+"scoring", start and end the first and last record that could not be scored,
+cs6 "scoring_failed", cs1 and cs3 empty, and the counts and some of the
+sources in msg.
+
 Header values escape "\\" and "|", extension values "\\", "=", CR and LF (as
 \\r and \\n); CR and LF in header values become spaces. Each value is limited
 to 1023 characters after escaping.
@@ -57,7 +63,13 @@ from urllib.parse import urlsplit
 import pandas as pd
 
 from protego_cps.detection.alerts import OutboxExporter, _utcnow, build_alert
-from protego_cps.findings import FEED_LOST, is_feed_event, is_source_flood
+from protego_cps.findings import (
+    FEED_LOST,
+    is_feed_event,
+    is_scoring_failure,
+    is_service_event,
+    is_source_flood,
+)
 from protego_cps.layers import LAYERS
 
 logger = logging.getLogger(__name__)
@@ -167,7 +179,7 @@ def ordered_layers(finding: dict[str, Any]) -> list[str]:
 
 
 def signature_id(finding: dict[str, Any]) -> str:
-    if is_feed_event(finding) or is_source_flood(finding):
+    if is_service_event(finding):
         return f"protego-cps:{finding['kind']}"
     return "protego-cps:" + "+".join(ordered_layers(finding))
 
@@ -179,6 +191,8 @@ def event_name(finding: dict[str, Any]) -> str:
         return f"CPS data feed {state} ({layers})"
     if is_source_flood(finding):
         return f"CPS source flood ({layers})"
+    if is_scoring_failure(finding):
+        return f"CPS records not scored ({layers})"
     kind = "Correlated CPS anomaly" if finding.get("correlated") else "CPS anomaly"
     return f"{kind} ({layers})"
 
@@ -199,6 +213,14 @@ def _summary(finding: dict[str, Any], severity: str, layers: list[str]) -> str:
             f"{'' if flood.get('sources_exact') else 'at least '}{flood.get('sources')} "
             f"further sources not judged since {finding.get('window_start')}"
         )
+    if is_scoring_failure(finding):
+        unscored = finding.get("unscored") or {}
+        return (
+            f"{unscored.get('records')} {', '.join(layers)} records of "
+            f"{unscored.get('sources')} sources could not be scored "
+            f"({', '.join(unscored.get('errors') or [])}) and were skipped; sources "
+            f"{', '.join(str(s) for s in unscored.get('sample_sources') or [])}"
+        )
     return (
         f"{severity} {'correlated' if finding.get('correlated') else 'single-layer'} finding "
         f"for {finding.get('source_id')}: {', '.join(layers)} in window {window}"
@@ -210,6 +232,8 @@ def _category(finding: dict[str, Any]) -> str:
         return "feed"
     if is_source_flood(finding):
         return "flood"
+    if is_scoring_failure(finding):
+        return "scoring"
     return "correlated" if finding.get("correlated") else "single-layer"
 
 

@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 SEVERITIES = ("low", "medium", "high")
-FINDING_KINDS = ("anomaly", "feed_lost", "feed_restored", "source_flood")
+FINDING_KINDS = ("anomaly", "feed_lost", "feed_restored", "source_flood", "scoring_failed")
 MAX_LIMIT = 1000
 INCIDENT_FIELDS = (
     "incident_id",
@@ -34,7 +34,12 @@ _UNITS = {"m": "minutes", "h": "hours", "d": "days"}
 # crafted source id cannot move the cursor or recolour an operator's terminal.
 _UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # What the SOURCE column shows for findings that are not about one source.
-_NO_SOURCE = {"feed_lost": "(feed)", "feed_restored": "(feed)", "source_flood": "(flood)"}
+_NO_SOURCE = {
+    "feed_lost": "(feed)",
+    "feed_restored": "(feed)",
+    "source_flood": "(flood)",
+    "scoring_failed": "(scoring)",
+}
 
 
 def parse_since(text: str) -> timedelta | datetime:
