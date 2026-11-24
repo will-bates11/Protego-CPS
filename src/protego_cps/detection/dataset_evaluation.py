@@ -60,10 +60,13 @@ from protego_cps.detection.outside_share import BUCKETS, OutsideShare
 from protego_cps.device_classes import DeviceClassifier, parse_device_class_file
 from protego_cps.feature_config import DEFAULTS, LayerFeatures, model_features, parse_features
 from protego_cps.processing.features import (
+    MIN_FP_RATE,
     add_history,
     fit_layer,
+    outside_extent,
     outside_training,
     score_records,
+    training_extent,
     training_range,
 )
 
@@ -469,6 +472,59 @@ def evaluate_configuration(
     }
 
 
+# The margins a range alert is reported at (see protego_cps.feature_config).
+RANGE_ALERT_MARGINS = (0.1, 0.25, 0.5)
+
+
+def evaluate_range_alert(
+    dataset: Dataset, window_seconds: int, margins: tuple[float, ...] = RANGE_ALERT_MARGINS
+) -> dict[str, Any]:
+    """
+    What a range alert on every tag would raise on its own, without a model
+    (issue #121): a finding for each window with a reading outside its tag's
+    training minimum and maximum, widened by the margin.
+    :return: {"tags": count, "margins": {margin: event metrics, with
+        "normal_outside_range", the share of normal readings outside}}.
+    """
+    staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
+    features = _definition(varying(dataset.train, staged), None)
+    extent = training_extent(LAYER, dataset.train, features)
+    test = dataset.test.reset_index(drop=True)
+    normal = ~test["attack"].to_numpy(dtype=bool)
+    events = attack_events(test)
+    days = _test_days(test, dataset.interval_seconds)
+    scored = pd.DataFrame(
+        {
+            "id": np.arange(1, len(test) + 1),
+            "timestamp": test["timestamp"].to_numpy(),
+            "source_id": "plant@" + test["segment"].astype(str).to_numpy(),
+            "score": 0.0,
+        }
+    )
+    # Only the alert makes a window significant: no score is strong.
+    calibration = {"fp_rate": MIN_FP_RATE, "strong_threshold": -np.inf}
+    report: dict[str, Any] = {"tags": len(features.fields), "margins": {}}
+    for margin in margins:
+        outside = np.asarray(
+            outside_extent(test, extent, features.fields, margin).any(axis=1), dtype=bool
+        )
+        scored["is_anomaly"] = outside
+        scored["outside_range"] = outside
+        findings = correlate(
+            {LAYER: scored},
+            window_seconds,
+            1,
+            calibration={LAYER: calibration},
+            alpha=0.0,
+            hop_seconds=window_seconds,
+        )
+        report["margins"][str(margin)] = {
+            "normal_outside_range": _share(outside[normal]),
+            **event_metrics(findings, events, window_seconds, days),
+        }
+    return report
+
+
 def evaluate_dataset(
     dataset: Dataset,
     detection: dict[str, Any],
@@ -534,4 +590,5 @@ def evaluate_dataset(
             warn_minutes,
             warn_share,
         )
+    report["range_alert"] = evaluate_range_alert(dataset, window)
     return report

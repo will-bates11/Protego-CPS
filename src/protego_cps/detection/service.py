@@ -78,7 +78,12 @@ from protego_cps.findings import (
     merge_findings,
 )
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
-from protego_cps.processing.features import add_history, outside_training, score_records
+from protego_cps.processing.features import (
+    add_history,
+    outside_extent,
+    outside_training,
+    score_records,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +302,8 @@ class DetectionService:
         self._busy_warned = False
         # Layers already warned about coarsely reported readings (see _report_rounding).
         self._rounding_warned: set[str] = set()
+        # (layer, device class) whose model has no training extent for a range alert.
+        self._range_warned: set[tuple[str, str | None]] = set()
         # Per layer, which sources keep running outside the training range.
         self._outside_share = {
             layer: OutsideShare(training_range_warn_minutes * 60.0, training_range_warn_share)
@@ -455,6 +462,7 @@ class DetectionService:
                 # Remembers the records for the replay check: not to be repeated.
                 self._mark_repeated(layer, part, subset, bundle)
                 self._mark_beyond_limits(layer, part, subset, device_class)
+                self._mark_outside_range(layer, part, subset, bundle, device_class)
                 parts.append(part)
         except Exception as e:
             raise ScoringError(e, retry=False) from e
@@ -464,6 +472,7 @@ class DetectionService:
             self._mark_outside(empty, records.iloc[:0], {})
             empty["repeated"] = pd.Series(dtype=bool)
             self._mark_beyond_limits(layer, empty, records.iloc[:0], None)
+            self._mark_outside_range(layer, empty, records.iloc[:0], {}, None)
             return empty
         return pd.concat(parts).sort_index()
 
@@ -679,11 +688,13 @@ class DetectionService:
             metrics.RECORD_ANOMALIES.inc(int(scored["is_anomaly"].sum()), layer=layer)
             self._report_repeated(layer, scored)
             self._report_beyond_limits(layer, scored)
+            self._report_outside_range(layer, scored)
             self._report_rounding(layer, scored)
             self._report_outside(layer, scored)
         # Only counted; correlation and the checkpoint never see them.
         scored = scored.drop(
-            columns=["outside_training", "outside_fields", "beyond_fields"], errors="ignore"
+            columns=["outside_training", "outside_fields", "beyond_fields", "range_fields"],
+            errors="ignore",
         )
         # Correlation needs every window's record count, not only its anomalies.
         self._totals[layer].update(window_totals(scored, self.hop))
@@ -780,6 +791,65 @@ class DetectionService:
         scored["beyond_limits"] = flagged
         scored["beyond_fields"] = fields
         scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | flagged
+
+    def _mark_outside_range(self, layer, scored, records, bundle, device_class):
+        """
+        Add "outside_range" (a reading of a field with a range alert outside
+        the field's training minimum and maximum, widened by the alert's
+        margin; see protego_cps.feature_config) and "range_fields" (those
+        fields) to scored records. Such a record is anomalous whatever its
+        score, and a strong anomaly in correlation. The alert configured now
+        applies, to the minimum and maximum saved with the model.
+        """
+        alert = model_features(self.features, self.class_features, layer, device_class).range_alert
+        fields: list[tuple[str, ...]] = [()] * len(scored)
+        scored["outside_range"] = False
+        scored["range_fields"] = fields
+        if alert is None or scored.empty:
+            return
+        extent = bundle.get("training_extent")
+        if not extent:
+            if (layer, device_class) not in self._range_warned:
+                logger.warning(
+                    "%s has a range alert configured, but its model%s was trained before "
+                    "training minima and maxima were recorded; retrain it for the alert to "
+                    "apply",
+                    layer,
+                    f" for class {device_class}" if device_class else "",
+                )
+                self._range_warned.add((layer, device_class))
+            return
+        names, margin = alert
+        outside = outside_extent(records, extent, names, margin)
+        flagged = outside.any(axis=1)
+        labels = np.array(names, dtype=object)
+        for i in np.flatnonzero(flagged):
+            fields[i] = tuple(labels[outside[i]])
+        scored["outside_range"] = flagged
+        scored["range_fields"] = fields
+        scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | flagged
+
+    def _report_outside_range(self, layer, scored):
+        if "outside_range" not in scored:
+            return
+        outside = scored[scored["outside_range"].eq(True)]
+        if outside.empty:
+            return
+        metrics.RECORDS_OUTSIDE_RANGE.inc(len(outside), layer=layer)
+        fields = sorted({field for names in outside["range_fields"] for field in names})
+        sources = (
+            sorted(set(outside["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)))
+            if "source_id" in outside
+            else []
+        )
+        logger.warning(
+            "%d %s records have readings outside the training range of fields with a range "
+            "alert (fields: %s)%s",
+            len(outside),
+            layer,
+            ", ".join(fields[:10]),
+            f"; sources: {', '.join(sources[:10])}" if sources else "",
+        )
 
     def _report_beyond_limits(self, layer, scored):
         if "beyond_limits" not in scored:

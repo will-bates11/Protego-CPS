@@ -474,6 +474,7 @@ Metrics (all prefixed `protego_`):
 | `event_times_replaced_total` | layer, reason | Records stored at the ingest time because their event time was more than `INGEST_MAX_PAST_SKEW_SECONDS` before it (`past`) or five minutes after it (`future`): check the producers' clocks |
 | `records_repeated_total` | layer | Records repeating earlier records of their source, singly or as a run (see "Replayed readings"): investigate the sources the warning names |
 | `records_beyond_limits_total` | layer | Records with a reading beyond its field's configured physical limits (see "Physical limits"): a fault or an attack at the sources the warning names |
+| `records_outside_range_total` | layer | Records with a reading outside the training range of a field with a range alert (see "Range alerts"): an attack or a fault at the sources the warning names, or operation the training did not cover |
 | `records_late_total` | layer | Records kept with an event time more than one correlation window before ingestion |
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
@@ -541,7 +542,7 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "silent_layers": [],
   "linked_layers": [],
   "linked_findings": [],
-  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "beyond_limits": 0, "record_ids": [1042]}},
+  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "beyond_limits": 0, "outside_range": 0, "record_ids": [1042]}},
   "model_versions": {"sensor": "2026-01-01T00:00:05"},
   "model_runs": {"sensor": "3f6c1e..."},
   "incident_id": "9a40d2...",
@@ -1047,9 +1048,41 @@ Some readings are impossible whatever the data shows: a negative level, a valve 
 
 Set limits at what the plant cannot do, not at what it usually does: a limit inside normal operation flags every record that crosses it.
 
+### Range alerts
+
+A reading that no training record came near is counted (see "Outside the training range") but is not by itself an alert: models judge it by how far out it lies against a threshold set on held-out data, and a manipulation of two standard deviations often stays below it (#119, #121). Where a field's training covers its normal operation, a site can make leaving that range an alert, per field, in `FEATURES_FILE` or in a device class's own features:
+
+```json
+{"sensor": {"range_alert": {"fields": ["sensor_1", "sensor_3"], "margin": 0.25}}}
+```
+
+- `fields` lists the fields alerted on; left out, every field of the layer is. `except` lists the fields left out instead (not together with `fields`).
+- `margin` widens each field's training minimum and maximum, on each side, by that share of their distance: 0.25 for a field that ran from 40 to 60 in training alerts below 35 and above 65. It is 0 to 10, and 0.1 when omitted. A field constant in training alerts on any other value.
+- **Training** saves every field's smallest and largest reading with the model (`training_extent`, signed like the other fitted values), whether or not an alert is configured.
+- **Detection** flags a record with such a reading as anomalous whatever the model scores, and as a strong anomaly, so it makes its layer significant in its window; the finding's per-layer `outside_range` counts such records. `protego_records_outside_range_total{layer}` counts them, and each cycle with any logs one warning naming the fields and sources. The alert configured when the service starts applies, to the minimum and maximum the model saved: changing the fields or the margin needs no retraining. A model trained before these were saved raises no range alert, and the service says so once. A reading equal to a widened bound is within it, and a missing reading is never outside.
+- A range alert is not a physical limit: training keeps the records, and the bounds move with every retraining.
+
+Use it only for fields whose training covers how the plant is run. Measured on the public datasets with an alert on every tag and no model (`protego-cps evaluate --dataset` reports this as `range_alert`), attacks with a finding and false alarm episodes in the attack-free test data:
+
+| Dataset | margin 0.1 | margin 0.25 | margin 0.5 |
+|---|---|---|---|
+| HAI 21.03 (50 attacks, 4.7 days) | 46, 4 episodes | 45, 4 | 40, 3 |
+| HAI 22.04 (58, 4.2 days) | 21, 3 | 15, 0 | 10, 0 |
+| HAI 23.05 (52, 3.3 days) | 15, 5 | 10, 3 | 6, 1 |
+| HAI 20.07 (38, 5.2 days) | 34, 28 | 34, 22 | 33, 18 |
+| BATADAL (7, 174 days) | 7, 40 | 3, 0 | 2, 0 |
+| Tennessee Eastman (21, 44 days) | 21, 36 | 21, 9 | 20, 0 |
+| SKAB (34, 0.46 days) | 34, 60 | 34, 57 | 34, 55 |
+
+- Where the test data runs as training did (HAI 21.03, 22.04 and 23.05, Tennessee Eastman at 0.5), the alert alone finds attacks at few or no false alarms, within a minute on HAI. Where it does not, it alerts continuously: 37% of HAI 20.07's normal readings and 86% of SKAB's lie outside a range widened by 0.25, so the detections there mean nothing (attacks would be hit as often by chance).
+- The false alarms usually come from a few fields. On BATADAL all 40 episodes at 0.1 come from one pressure tag; with it left out (`"except"`), 5 of 7 attacks are found with none. On HAI 20.07, at 0.1, 20 of 51 tags leave their range on normal test data; the other 31 find 21 of 38 attacks with no false alarm. Which fields those are is not visible in training: choosing the fields whose first four fifths of training bound the last fifth did not separate them. Start with the fields known to be regulated or bounded, read the warning's field names, and take out the ones that alert in normal operation.
+- Of #119's injected manipulations (80 per HAI version; a tag frozen, shifted by two standard deviations, ramped or replayed), the alert at 0.1 found 20 on HAI 21.03 and 20 on HAI 23.05, with 5 and 1 false alarm episodes; at 0.5, 11 and 6 with none. Shifts and ramps that stay within the range, freezes and replays are not its business.
+- On top of the whole-plant model (`plant_dynamics` at `DETECTOR_CONTAMINATION=0.00003`), an alert on every tag at 0.25 found 48 of HAI 21.03's 50 attacks where the model alone finds 40 (11 false alarm episodes against 9; eTaPR F1 0.71 against 0.53), 29 of HAI 22.04's 58 against 23 (2 episodes either way; 0.46 against 0.36) and 30 of HAI 23.05's 52 against 27 (6 against 4; 0.42 against 0.33). BATADAL was unchanged (7 of 7, 1 episode). On HAI 20.07 it found 35 of 38 against 25 but raised 22 false alarm episodes where the model raises none, and flagged 37% of normal readings.
+- Alerting when a source's share of readings outside the training range passes a level (the warning of "Outside the training range" turned into a finding) was measured too and not adopted: at half the readings over 60 minutes it found 0 or 1 attack on every dataset, since attacks are shorter than that.
+
 History is computed per `source_id` in event-time order. A source's first records, before enough earlier ones exist, get missing values, which are imputed. The detection service keeps the latest records of up to 10,000 sources between cycles to continue their history, and restores them from the database after a restart. A source that drops out of the 10,000 most recently seen starts its history afresh when it returns.
 
-Changing the definition changes the models' inputs, so retrain afterwards (limits alone excepted, see "Physical limits"): until then the detection service refuses the old models and reports not ready. Give the trainer and the detection service the same file, and update producers first, since messages without the new fields are rejected. Records store only the fields configured when they arrived. Training leaves out records that lack any configured field (and logs how many), so a model for new fields can be trained once enough records with them have been ingested (`TRAIN_MIN_RECORDS` within `TRAIN_WINDOW_HOURS`).
+Changing the definition changes the models' inputs, so retrain afterwards (limits and range alerts alone excepted, see "Physical limits" and "Range alerts"): until then the detection service refuses the old models and reports not ready. Give the trainer and the detection service the same file, and update producers first, since messages without the new fields are rejected. Records store only the fields configured when they arrived. Training leaves out records that lack any configured field (and logs how many), so a model for new fields can be trained once enough records with them have been ingested (`TRAIN_MIN_RECORDS` within `TRAIN_WINDOW_HOURS`).
 
 Choose history features sparingly. `protego-cps evaluate --history` compares per-record features with the mean and standard deviation of the last 20 readings on a sensor, over slow drifts (the process value creeps up by 1.7 standard deviations, so every reading stays plausible) and frozen sensors (one normal reading repeated). Over five seeds with the default (deviation) detector, the per-record model detected none of the 92 drifts and 96 freezes, and the history model detected all of them, with 0.25% of normal readings flagged. Using 10 readings instead of 20 detected fewer (92% of drifts, 71% of freezes). With `DETECTOR=isolation_forest` the history model detected 77% of drifts and 71% of freezes, and adding more history features detected fewer, because every extra feature dilutes Isolation Forest.
 
@@ -1290,6 +1323,7 @@ Records that arrive after every window containing them has been reported are cor
 
 - **records**: precision, recall and false positive rate per reading; with several models, a reading is flagged when any model flagged it. `normal_outside_training` is the share of normal readings outside the training range of the model scoring them (see "Outside the training range"). `etapr` is the enhanced time-series aware precision and recall that HAI's benchmark reports (Hwang et al., ACM SAC 2022), over the flagged readings in test order, with θp 0.5, θr 0.1 and δ 0, the reference implementation's defaults; `attacks_detected` there is the share of attacks with at least θr of their readings flagged (see "eTaPR").
 - **events**: the share of attacks with a finding while the attack ran or within one window after it; the time from an attack's start to the end of that first window, when the finding can be stored; and findings outside any attack per day of test data. `detection_rate_by_chance` is the share of attacks the same false alarms would hit at random times, so a detection rate is only meaningful well above it.
+- **range_alert** (once per report, not per configuration): what a range alert on every tag would raise without any model, at margins 0.1, 0.25 and 0.5 (see "Range alerts"): the same event figures, and `normal_outside_range`, the share of normal readings outside the widened range.
 
 Eight configurations are compared, all with every tag that varies during training (constant tags carry nothing):
 

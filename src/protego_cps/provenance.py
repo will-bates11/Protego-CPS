@@ -574,8 +574,8 @@ def reproduce(
 
     The comparison scores the training records (a probe set fixed by the
     provenance) with both pipelines, and compares the calibration, training
-    range and repeat check. Identical results need the same records, code and library versions;
-    the report lists the versions that differ.
+    range and extent, and repeat check. Identical results need the same
+    records, code and library versions; the report lists the versions that differ.
     :param bundle: The model, as load_signed_bundle returns it.
     :param training_data: A training data export to use instead of the database
         (see check_training_data).
@@ -584,7 +584,7 @@ def reproduce(
     """
     from protego_cps.detection import repeats
     from protego_cps.feature_config import LayerFeatures
-    from protego_cps.processing.features import fit_layer, training_range
+    from protego_cps.processing.features import fit_layer, training_extent, training_range
 
     check = check_training_data(storage, bundle, device_classes, training_data)
     report: dict[str, Any] = {"data": check.status, "detail": check.detail}
@@ -610,6 +610,11 @@ def reproduce(
     same_range = "training_range" not in bundle or (
         training_range(layer, records, features) == bundle["training_range"]
     )
+    # The fields' minima and maxima (range alerts) count with the range.
+    if "training_extent" in bundle:
+        same_range = same_range and (
+            training_extent(layer, records, features) == bundle["training_extent"]
+        )
     saved_repeats = bundle.get("repeats")
     # A check saved before resolutions were learned (#87) cannot be learned again.
     same_repeats = (

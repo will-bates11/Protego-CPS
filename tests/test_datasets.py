@@ -559,6 +559,15 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
     classes = report["configurations"]["device_classes"]
     assert classes == report["configurations"]["per_stage"]
     assert "cross-layer correlation is not measured" in report["notes"][0]
+    # A range alert on every varying tag, without a model (#121): the attacks
+    # move the level and the speed far outside what training saw.
+    alert = report["range_alert"]
+    assert alert["tags"] == 3 and list(alert["margins"]) == ["0.1", "0.25", "0.5"]
+    for margin, events in alert["margins"].items():
+        assert events["attacks"] == 3 and events["attacks_detected"] == 3, margin
+    for margin in ("0.25", "0.5"):
+        assert alert["margins"][margin]["false_alarms"] == 0
+        assert alert["margins"][margin]["normal_outside_range"] == 0.0
 
 
 def test_a_subset_of_configurations_reports_the_full_runs_numbers(hai_fixture):

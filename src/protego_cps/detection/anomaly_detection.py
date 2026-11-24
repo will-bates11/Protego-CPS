@@ -32,7 +32,12 @@ from protego_cps.model_signing import (
     verify_manifest,
 )
 from protego_cps.processing.detectors import MaxDeviation, RelationResiduals, TailScaler
-from protego_cps.processing.features import derive_features, fit_layer, training_range
+from protego_cps.processing.features import (
+    derive_features,
+    fit_layer,
+    training_extent,
+    training_range,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +231,7 @@ class ModelMismatchError(Exception):
 # saved before it was recorded have none, and their models report no readings
 # outside it. They may also carry "repeats", the sources whose replayed
 # readings are flagged (see protego_cps.detection.repeats); without it none are.
+# And "training_extent" (see training_extent), which range alerts need.
 BUNDLE_FORMAT = 3
 MODEL_SUFFIX = ".skops"
 # Model files of earlier versions: pickles, converted by `protego-cps models convert`.
@@ -377,6 +383,7 @@ def fit_bundle(
         "pipeline": pipeline,
         "calibration": calibration,
         "training_range": training_range(layer, records, features),
+        "training_extent": training_extent(layer, records, features),
         "trained_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
         "train_rows": int(len(records)),
         "train_first_id": int(records["id"].min()) if "id" in records else None,
@@ -417,6 +424,8 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
         )
     if "training_range" in found and not _valid_range(found["training_range"], found):
         raise ModelMismatchError(f"{path} has a malformed training range; retrain", reason)
+    if "training_extent" in found and not _valid_range(found["training_extent"], found):
+        raise ModelMismatchError(f"{path} has a malformed training extent; retrain", reason)
     if "repeats" in found and not repeats.valid(found["repeats"]):
         raise ModelMismatchError(f"{path} has a malformed repeat check; retrain", reason)
     trained = found.get("feature_names")
