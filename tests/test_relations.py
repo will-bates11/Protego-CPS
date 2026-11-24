@@ -32,6 +32,7 @@ from protego_cps.processing.features import (
     fit_layer,
     never_flags,
     score_records,
+    threshold_field,
 )
 
 DETECTION = {
@@ -670,3 +671,42 @@ def test_records_outside_the_regime_are_counted_and_reported_once(storage, tmp_p
     assert len(warnings) == 1 and "15 of 35 sensor records" in warnings[0].getMessage()
     # The same records are outside the range every model records (issue #60).
     assert metrics.OUTSIDE_TRAINING.value(layer="sensor") == 16
+
+
+def test_a_field_that_sets_the_threshold_alone_is_named(caplog):
+    """#124: the detector has one threshold for a record's largest feature. A
+    field whose held-out records lie far above every other field's sets it for
+    all of them, and training says which field that is."""
+    train = _process(6000, seed=1)
+    spread = float(train["pressure"].std())
+    # Only in the held-out last fifth, and more records than the threshold's quantile skips.
+    train.loc[5500:5509:3, "pressure"] += 40 * spread
+    with caplog.at_level("WARNING", logger="protego_cps.processing.features"):
+        pipeline, _ = fit_layer("sensor", DETECTION, train, LAGGED)
+    assert "is set by pressure alone" in caplog.text
+    assert not never_flags(pipeline)
+    held = add_history(train, "sensor", LAGGED).iloc[4800:]
+    seen = pipeline[:-1].transform(held)
+    found = threshold_field(pipeline, seen, list(LAGGED.fields))
+    assert found is not None and found["field"] == "pressure"
+    assert found["threshold"] > 2 * found["others"]
+    assert found["reach"] >= found["threshold"]
+    # Names that do not match the columns are not guessed at.
+    unnamed = threshold_field(pipeline, seen, ["valve"])
+    assert unnamed is not None and unnamed["field"] == "feature 2"
+    # One column cannot be compared with any other.
+    assert threshold_field(pipeline, seen[:, :1], ["valve"]) is None
+
+
+def test_no_field_is_named_when_several_share_the_threshold(caplog):
+    train = _process(6000, seed=1)
+    with caplog.at_level("WARNING", logger="protego_cps.processing.features"):
+        pipeline, _ = fit_layer("sensor", DETECTION, train, LAGGED)
+        # Models whose fields are not equalised: a heavier tail there is ordinary.
+        values, _ = fit_layer("sensor", DETECTION, train, VALUES)
+        fit_layer("sensor", DETECTION, train, RELATIONS)
+        fit_layer("sensor", {**DETECTION, "detector": "isolation_forest"}, train, VALUES)
+    assert "alone" not in caplog.text
+    held = add_history(train, "sensor", LAGGED).iloc[4800:]
+    assert threshold_field(pipeline, pipeline[:-1].transform(held), list(LAGGED.fields)) is None
+    assert threshold_field(values, values[:-1].transform(held), list(VALUES.fields)) is None
