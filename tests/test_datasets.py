@@ -568,6 +568,29 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
     for margin in ("0.25", "0.5"):
         assert alert["margins"][margin]["false_alarms"] == 0
         assert alert["margins"][margin]["normal_outside_range"] == 0.0
+    # The stuck-value check on every varying tag, without a model (#122): the
+    # attacks shift readings and hold none still, and neither does normal operation.
+    held = report["stuck_values"]
+    assert held["tags"] == 3 and list(held["factors"]) == ["2.0", "3.0"]
+    for factor, events in held["factors"].items():
+        assert events["attacks"] == 3 and events["attacks_detected"] == 0, factor
+        assert events["false_alarms"] == 0 and events["normal_stuck"] == 0.0, factor
+
+
+def test_the_stuck_value_report_finds_a_tag_held_still(hai_fixture):
+    import dataclasses
+
+    from protego_cps.detection.dataset_evaluation import evaluate_stuck_values
+
+    dataset = hai.load(str(hai_fixture))
+    test = dataset.test.copy()
+    # The first attack now holds the level at one value instead of shifting it.
+    first, last = 600, 719
+    test.loc[first:last, "p1_lit01"] = test.loc[first, "p1_lit01"]
+    held = evaluate_stuck_values(dataclasses.replace(dataset, test=test), dataset.window_seconds)
+    for events in held["factors"].values():
+        assert events["attacks_detected"] == 1 and events["false_alarms"] == 0
+        assert events["normal_stuck"] == 0.0
 
 
 def test_a_subset_of_configurations_reports_the_full_runs_numbers(hai_fixture):
