@@ -164,6 +164,11 @@ MODEL_TRAINED = gauge(
     "Unix time the model in use was trained.",
     ["layer"],
 )
+MODEL_FILE_ALTERED = gauge(
+    "protego_model_file_altered",
+    "Model files in use that no longer match their signed manifest on disk.",
+    ["layer"],
+)
 MODEL_REJECTED = counter(
     "protego_model_rejected_total",
     "Model files that failed verification or checks, or whose key was revoked.",

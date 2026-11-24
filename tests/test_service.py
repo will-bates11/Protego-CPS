@@ -246,6 +246,110 @@ def test_a_model_the_service_cannot_read_is_waited_for(
     assert ServiceStatus(30, ingest=False).checks()["model_sensor"] is True
 
 
+def _alter(path, keep_stat=False):
+    """Change one byte of a file in place. :return: The original bytes."""
+    stat = os.stat(path)
+    with open(path, "rb") as f:
+        original = f.read()
+    with open(path, "wb") as f:
+        f.write(original[:-1] + bytes([original[-1] ^ 1]))
+    if keep_stat:
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    return original
+
+
+@pytest.mark.parametrize("keep_stat", [False, True])
+def test_a_model_file_altered_in_place_is_reported_and_the_model_kept(
+    service, storage, tmp_path, caplog, keep_stat
+):
+    """Issue #129: noticed while running, not only as a missing model after a restart."""
+    from protego_cps import metrics
+    from protego_cps.detection import model_set
+    from protego_cps.status_server import ServiceStatus
+
+    seed_and_train(storage, str(tmp_path))
+    now = [1000.0]
+    service.models._monotonic = lambda: now[0]
+    assert service.load_models() is True
+    verified = service.bundles["sensor"]
+    path = model_path(str(tmp_path), "sensor")
+    original = _alter(path, keep_stat)
+    status = ServiceStatus(30, ingest=False)
+
+    def reports():
+        return [
+            r.getMessage() for r in caplog.records if "signed manifest it was" in r.getMessage()
+        ]
+
+    with caplog.at_level("INFO"):
+        if keep_stat:
+            # Same size and modification time: found by the periodic check only.
+            service.load_models()
+            now[0] += model_set.ALTERED_GRACE_SECONDS + 1
+            service.load_models()
+            assert reports() == []
+            now[0] += model_set.VERIFY_INTERVAL_SECONDS
+        # First seen: the manifest may be about to follow, as when training writes.
+        service.load_models()
+        assert reports() == [] and status.models_altered() == []
+        now[0] += model_set.ALTERED_GRACE_SECONDS + 1
+        assert service.load_models() is True
+        assert len(reports()) == 1 and "no longer matches" in reports()[0] and path in reports()[0]
+        assert metrics.MODEL_REJECTED.value(layer="sensor", reason="model_hash") == 1
+        assert metrics.MODEL_FILE_ALTERED.value(layer="sensor") == 1
+        assert status.models_altered() == ["sensor"]
+        assert status.checks()["model_sensor"] is True
+        # The verified model stays in use.
+        assert service.bundles["sensor"] is verified
+        # Repeated at a low rate, counted once.
+        service.load_models()
+        now[0] += model_set.ALTERED_LOG_SECONDS + 1
+        service.load_models()
+        assert len(reports()) == 2 and "still does not match" in reports()[1]
+        assert metrics.MODEL_REJECTED.value(layer="sensor", reason="model_hash") == 1
+        # Restored: the state clears.
+        with open(path, "wb") as f:
+            f.write(original)
+        now[0] += model_set.VERIFY_INTERVAL_SECONDS
+        service.load_models()
+    assert "matches its signed manifest again" in caplog.text
+    assert metrics.MODEL_FILE_ALTERED.value(layer="sensor") == 0
+    assert status.models_altered() == []
+    assert service.bundles["sensor"] is verified
+
+
+def test_retraining_is_not_taken_for_an_altered_model_file(service, storage, tmp_path, caplog):
+    from protego_cps import metrics
+    from protego_cps.detection import model_set
+
+    seed_and_train(storage, str(tmp_path))
+    now = [1000.0]
+    service.models._monotonic = lambda: now[0]
+    service.load_models()
+    # Training has written the model file; its manifest follows.
+    path = model_path(str(tmp_path), "sensor")
+    manifest = path + ".manifest.json"
+    with open(manifest, "rb") as f:
+        old_manifest = f.read()
+    seed_and_train(storage, str(tmp_path))
+    with open(manifest, "rb") as f:
+        new_manifest = f.read()
+    with open(manifest, "wb") as f:
+        f.write(old_manifest)
+    os.utime(manifest, ns=(1, service.models._files[("sensor", None)]["manifest_mtime"]))
+    with caplog.at_level("ERROR"):
+        service.load_models()
+        with open(manifest, "wb") as f:
+            f.write(new_manifest)
+        now[0] += model_set.ALTERED_GRACE_SECONDS + 1
+        assert service.load_models() is True
+        now[0] += model_set.ALTERED_GRACE_SECONDS + 1
+        service.load_models()
+    assert "signed manifest it was" not in caplog.text
+    assert metrics.MODEL_FILE_ALTERED.value(layer="sensor") == 0
+    assert metrics.MODEL_REJECTED.value(layer="sensor", reason="model_hash") == 0
+
+
 def test_model_with_wrong_key_is_not_used(storage, tmp_path, clock):
     seed_and_train(storage, str(tmp_path))
     stranger = TrustedKeys.of(Ed25519PrivateKey.generate().public_key())

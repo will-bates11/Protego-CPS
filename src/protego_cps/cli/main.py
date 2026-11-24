@@ -639,6 +639,7 @@ def _sharded(storage, trusted_keys, model_dir=None):
         DeviceClassifier(DEVICE_CLASSES),
         FEATURES,
         CLASS_FEATURES,
+        verify_interval=SERVICE["model_verify_interval_seconds"],
     )
 
     def make_service(models, shard, fencing, activity):
