@@ -107,6 +107,13 @@ def _positive_int(value):
     return number
 
 
+def _share(value):
+    number = float(value)
+    if not 0.1 <= number <= 0.95:
+        raise argparse.ArgumentTypeError("must be 0.1 to 0.95")
+    return number
+
+
 def _limit(value):
     number = int(value)
     if not 1 <= number <= view.MAX_LIMIT:
@@ -318,6 +325,31 @@ def parse_main(argv=None):
         action="append",
         choices=SCENARIOS,
         help="with --adversarial, run only this scenario (repeatable; default: all)",
+    )
+    evaluate_parser.add_argument(
+        "--injected",
+        action="store_true",
+        help="inject labelled manipulations into the site's own attack-free records and "
+        "report what the configured models detect (the last TRAIN_WINDOW_HOURS in the "
+        "database, or --records)",
+    )
+    evaluate_parser.add_argument(
+        "--records",
+        action="append",
+        metavar="LAYER=FILE",
+        help="with --injected, read a layer's records from a CSV file (timestamp, the "
+        "layer's fields, optionally source_id) instead of the database; once per layer",
+    )
+    evaluate_parser.add_argument(
+        "--layer",
+        action="append",
+        choices=LAYERS,
+        help="with --injected, manipulate only this layer's fields (repeatable; default: all)",
+    )
+    evaluate_parser.add_argument(
+        "--train-share",
+        type=_share,
+        help="with --injected, the share of the records' time span to train on (default: 0.7)",
     )
     evaluate_parser.add_argument(
         "--dataset",

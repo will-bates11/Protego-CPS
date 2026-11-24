@@ -1592,6 +1592,39 @@ What this shows:
 - `plant_dynamics`, the best configuration on HAI's real attacks, detected 26% and 5% of the injections on HAI 21.03 and 23.05, against 46% and 39% for per-stage `dynamics`. The cause is the single threshold (#124): on both versions the few most extreme held-out training records all belonged to one tag (`p4_st_po` on 21.03, `p2_manualsd` on 23.05), which put the whole-plant threshold 3 to 8 times above the thresholds of the per-stage models without that tag, while the changed tag's own error was the same size in both. A per-stage model confines such a tag to its stage. Training names such a tag when it stands alone, as on 23.05; on 21.03 other fields reach within a factor of two of the threshold and there is no warning (see "With earlier values (dynamics)").
 - `dynamics_unchecked` detected the most of every type, with few false alarms on the clean test data except on SKAB (37% of normal readings flagged). It suits plants whose training covers their operation, as above.
 
+## Evaluation on a site's own records
+
+Which feature definition detects best depends on the plant: across the public datasets, the definition that did best on the others was often far from the best on the one left out (#119). A site has no labelled attacks to tell by, so `protego-cps evaluate --injected` makes labelled events out of the site's own attack-free records and reports what the configured models find (#120):
+
+1. It takes the records of the last `TRAIN_WINDOW_HOURS` from the database (at most `TRAIN_MAX_RECORDS` a layer), or CSV files given with `--records LAYER=FILE`, one per layer: a `timestamp` column (ISO 8601; UTC unless it carries an offset), a column for each of the layer's fields, and optionally `source_id`. Rows without a time or a numeric value for every field are left out. A file may hold up to 2,000,000 records and 1 GiB.
+2. The first 70% of the records' time span (`--train-share`, 0.1 to 0.95) trains the models exactly as `protego-cps train` would, with `FEATURES_FILE`, `DEVICE_CLASSES_FILE` and every detection setting in force. As for `train`, every layer needs `TRAIN_MIN_RECORDS` there.
+3. In the rest, single fields are changed for five correlation windows at a time (`--layer` limits this to some layers; `--seed` fixes the draw; at most 80 events):
+   - **freeze**: the field stays at its value when the event starts;
+   - **bias**: the field is shifted by 2 standard deviations of its training readings, up or down;
+   - **ramp**: the field drifts away, reaching 3 standard deviations at the end;
+   - **replay**: the field repeats its source's own readings from three event lengths earlier.
+
+   Only fields with more than 10 distinct training readings are changed. Events never overlap, whatever their sources and layers, and at least one event length of untouched records separates them.
+4. The detection service runs over those records in memory, with the checks and limits configured (range alerts, the stuck-value check, physical limits, the replay check), and the findings are compared with the events.
+
+Nothing is stored and `MODEL_DIR` is not touched: the models are signed with a key made for the run and written to a temporary directory. The report is JSON:
+
+- `events`, `detected`, `share_detected`, and `by_type` with the same per type: an event is detected when its source has a finding in a window during the event or the one after it. `alerted` counts the events with a finding that would be sent as an alert (`ALERT_MIN_SEVERITY`); with the default `CORRELATION_MIN_LAYERS` of 2, a change in one layer alone gives a low-severity finding and no alert, as in service.
+- `false_alarms`, `false_alarm_episodes` (as incidents group them) and `false_alarm_episodes_per_day`: findings of a source outside its events.
+- `clean_outside_training`: the share of untouched test records with a reading outside its field's training minimum and maximum. Where it is high, the later part ran as the earlier part did not, and the run says more about the split than about the definition (see "What training has to cover").
+- `events_outside_training`, with `detected_outside_training` and `detected_within_training`: how many events pushed a reading outside the training range, and how detection differs between those and the rest.
+- `injected`: every event (type, layer, source, field, times, records, mean change in standard deviations), and `parameters`.
+
+To choose between definitions, run it once per candidate `FEATURES_FILE` (and `DEVICE_CLASSES_FILE`) with the same records and seed, and compare the shares per type together with the false alarm episodes: the events are the same in every run as long as the fields and sources are. Runs differ by seed, by several events out of sixteen in the checks below, so compare over a few seeds before preferring one definition for a small difference.
+
+What it does not tell:
+
+- The events change one field in a simple shape. Real attacks usually move several fields through the process, and the two rank configurations differently: on HAI 23.05 the whole-plant model found 5% of such events and 52% of the real attacks (#119, #124). The shares rank definitions on comparable events; they do not predict how many real attacks would be found.
+- A shift of two standard deviations is large for a smooth field and small for one that switches between states.
+- The records must be attack-free: an attack in the training part is learned as normal, and one in the rest counts as a false alarm.
+
+Checked against the research runs it replaces (#119), on BATADAL's attack-free year at that study's settings (`DETECTOR_CONTAMINATION=0.00003`, `CORRELATION_ALPHA=1e-9`, one layer enough for a finding, 12-hour windows, sensor fields only): one relation model with earlier values over all 36 tags found 10 to 15 of 16 or 17 events over four seeds, where the study's harness finds 13 to 16 of 17 over three; a values-only model found none of 16, and 0 to 2 of 17 in the harness. On the last 300,000 attack-free records of HAI 21.03 (57 tags, one-minute windows), the relation model found 33 of 80 events and the values-only model 1, with no false alarm in either; the study's harness, trained on a sample of the whole training split, found 21 of 80 with the same kind of model. That run took three and a half minutes and 5.4 GB of memory, the values-only one 2.9 GB: the records are held in memory as the service's store holds them, so use fewer records, or a machine with room, for long exports.
+
 ## Adversarial evaluation
 
 The evaluations above measure detection against a cooperative data stream. `protego-cps evaluate --adversarial` measures what happens today when an attacker targets the detector or the pipeline around it (`--scenario NAME` runs only the named scenarios; `--seed` and `--windows` as for the other evaluations). It needs no database or keys and takes about twelve minutes at the defaults.
