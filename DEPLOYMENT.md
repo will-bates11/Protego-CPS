@@ -116,6 +116,19 @@ docker compose down
 - Host tools can connect to `localhost:9094` with SASL_SSL, the same CA and the same credentials.
 - The generated material is for development. In production, use certificates from your PKI and supply passwords through a secrets store (`KAFKA_SASL_PASSWORD_FILE`).
 
+What holds state, in named volumes that `docker compose down` keeps and `docker compose down -v` deletes:
+
+| Volume | Holds |
+|---|---|
+| `postgres18_data` | Records, findings, incidents, checkpoints, the alert outbox |
+| `kafka_data` | The broker's topics and messages (records not yet stored by ingestion, and the alert topic), consumer offsets and the cluster id |
+| `models`, `trusted_keys`, `signing_key` | The signed models and the keys they are signed and verified with |
+| `db_password_*` | Each service's database login password |
+| `stix_bundles` | STIX bundles, when `ALERT_STIX_DIR` is set |
+| `prometheus_data` | Prometheus' samples, with the monitoring override |
+
+Kafka keeps messages for its default retention of 7 days, so `kafka_data` does not grow without bound. Before this volume existed the broker's data was in the container itself and was lost whenever the container was removed (`docker compose down`, an image update, `--force-recreate`); an upgrade needs no step, the volume starts empty as the broker did then.
+
 PostgreSQL data lives in the `postgres18_data` volume; the name carries the major version so a volume from another major is never mounted by accident. A `postgres_data` volume left from an earlier version of this stack (PostgreSQL 15) is no longer used and can be removed with `docker volume rm protego-cps_postgres_data`.
 
 ### Option 2: Manual Deployment

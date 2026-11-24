@@ -99,6 +99,12 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_NUM_PARTITIONS: 1
+      # Without this the broker writes to /tmp/kafka-logs in the container's
+      # own layer, and every topic, unread message and consumer offset is lost
+      # when the container is removed (docker compose down, an image update).
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
     ports:
       - "127.0.0.1:9094:9094"
     healthcheck:
@@ -379,6 +385,8 @@ services:
 
 volumes:
   postgres18_data:
+  # The broker's topics, messages and consumer offsets, and its cluster id.
+  kafka_data:
   models:
   # The trainer's private key; mounted by keygen and the trainer only.
   signing_key:
