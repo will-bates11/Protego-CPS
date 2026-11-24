@@ -937,7 +937,22 @@ def cmd_prune(args):
 # findings, incidents
 
 
+def _note_mock_store():
+    """
+    With DB_MOCK=true the read-only commands look at an empty store in this
+    process's memory, not at a database: say so, so that a shell with a stray
+    setting is not taken for a quiet plant.
+    """
+    if DATABASE.get("mock"):
+        print(
+            "DB_MOCK=true: reading an empty in-memory store, not a database; unset it and "
+            "set the DB_* variables to see stored findings and incidents",
+            file=sys.stderr,
+        )
+
+
 def cmd_findings(args):
+    _note_mock_store()
     found = get_storage().recent_findings(
         args.limit,
         since=view.since_time(args.since, _utcnow()),
@@ -952,6 +967,7 @@ def cmd_findings(args):
 
 
 def cmd_incidents(args):
+    _note_mock_store()
     found = get_storage().recent_incidents(
         args.limit,
         since=view.since_time(args.since, _utcnow()),
