@@ -330,6 +330,9 @@ MIN_FP_RATE = 1e-4
 HOLDOUT_SHARE = 0.2
 # Below this many records there is too little data to hold any out.
 MIN_HOLDOUT_RECORDS = 50
+# A deviation model's threshold this many times above every other field's
+# largest held-out value is reported as set by one field (see threshold_field).
+DOMINANT_FIELD_FACTOR = 2.0
 
 
 def holdout_mask(records: pd.DataFrame, share: float = HOLDOUT_SHARE) -> np.ndarray:
@@ -391,7 +394,9 @@ def fit_layer(
     reference = records[held] if held.any() else records
     pipeline = build_pipeline(layer, detection, definition).fit(records[~held])
     detector = pipeline.named_steps["detector"]
-    detector.set_offset(detector.score_samples(pipeline[:-1].transform(reference)))
+    transformed = pipeline[:-1].transform(reference)
+    reference_scores = detector.score_samples(transformed)
+    detector.set_offset(reference_scores)
     if never_flags(pipeline):
         logger.warning(
             "The %s model's threshold lies at the clip value (%.3g): it can never flag a "
@@ -399,14 +404,76 @@ def fit_layer(
             layer,
             detector.offset_,
         )
-    scores = pipeline.decision_function(reference)
+    else:
+        dominant = threshold_field(pipeline, transformed, _column_names(layer, definition))
+        if dominant is not None:
+            logger.warning(
+                "The %s model's threshold (%.3g) is set by %s alone: its held-out training "
+                "records reach %.3g, those of every other field %.3g at most, so a deviation "
+                "of another field must be %.1f times its largest held-out value to be flagged. "
+                "The field behaved differently in the last part of the training period than "
+                "before; a model without it is more sensitive to the other fields.",
+                layer,
+                dominant["threshold"],
+                dominant["field"],
+                dominant["reach"],
+                dominant["others"],
+                dominant["threshold"] / dominant["others"],
+            )
     # A strong anomaly deviates twice as far as anything in the reference data.
-    strongest = float(np.min(detector.score_samples(pipeline[:-1].transform(reference))))
+    strongest = float(np.min(reference_scores))
     return pipeline, {
-        "fp_rate": max(float(np.mean(scores < 0)), MIN_FP_RATE),
+        "fp_rate": max(float(np.mean(reference_scores - detector.offset_ < 0)), MIN_FP_RATE),
         "strong_threshold": 2 * strongest - detector.offset_,
         "holdout_records": int(held.sum()),
     }
+
+
+def _column_names(layer: str, definition: LayerFeatures) -> list[str]:
+    """The names of the columns the detector sees: the fields for relation
+    models, whose other features are predictors only; every feature otherwise."""
+    if definition.relations == "linear":
+        return list(definition.fields)
+    return list(definition.feature_names(layer))
+
+
+def threshold_field(
+    pipeline: Pipeline, transformed: np.ndarray, names: list[str]
+) -> dict[str, Any] | None:
+    """
+    The one field that sets a lag-relation model's threshold, when it does so
+    alone: the threshold lies more than DOMINANT_FIELD_FACTOR times above the
+    largest reference value of every other field. The detector compares a
+    record's largest feature with one threshold, so such a field hides
+    deviations of all the others (#124).
+
+    Only for models whose fields were brought to the same reach on the fitted
+    records (TailScaler): there, one field far above the rest on the held-out
+    records means it behaved differently in that period. In other models a
+    field with a heavier tail than the rest is ordinary.
+    :param transformed: The reference records as the detector sees them.
+    :return: {"field", "threshold", "reach", "others"}, or None.
+    """
+    detector = pipeline.named_steps.get("detector")
+    if not isinstance(detector, MaxDeviation) or "equalise" not in pipeline.named_steps:
+        return None
+    values = np.abs(
+        np.clip(
+            np.nan_to_num(np.asarray(transformed, dtype=float), nan=0.0, posinf=CLIP, neginf=-CLIP),
+            -CLIP,
+            CLIP,
+        )
+    )
+    if values.ndim != 2 or values.shape[1] < 2 or not len(values):
+        return None
+    reach = values.max(axis=0)
+    top = int(np.argmax(reach))
+    others = float(np.max(np.delete(reach, top)))
+    threshold = float(-detector.offset_)
+    if others <= 0 or threshold <= DOMINANT_FIELD_FACTOR * others:
+        return None
+    name = names[top] if len(names) == values.shape[1] else f"feature {top}"
+    return {"field": name, "threshold": threshold, "reach": float(reach[top]), "others": others}
 
 
 def never_flags(pipeline: Pipeline) -> bool:
