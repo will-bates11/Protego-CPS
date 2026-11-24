@@ -386,6 +386,8 @@ STATUS_PORT=8003 protego-cps ingest --layer network --layer application
 
 `protego-cps train` trains every layer on the records stored in the last `TRAIN_WINDOW_HOURS` and fails without writing anything if any layer has fewer than `TRAIN_MIN_RECORDS`. Train on a period believed to be free of attacks: the threshold assumes the training data is normal.
 
+With few training records, `DETECTOR_CONTAMINATION` has no effect. The deviation detector sets its threshold at that quantile of the last fifth of each source's training records; with fewer held-out records than about one over the setting (3,300 at the default 0.0003, which is some 17,000 training records per model, and ten times as many at 0.00003), the quantile is the most extreme held-out record or close to it, whatever the setting. On Tennessee Eastman's 500 training samples, and on other training sets of 500 to 3,600 samples (#115), 0.0003 and 0.00003 gave the same results, so the 0.00003 rows for Tennessee Eastman under "Evaluation on public datasets" say nothing about the setting. Such a model flags only what is more extreme than all of its held-out data, and more training data changes more than the threshold does: trained on 20 fault-free runs instead of one of the Tennessee Eastman data of Rieth et al., `dynamics` flagged 0.07% of normal readings instead of 1.7%, and its eTaPR F1 rose from 0.78 to 0.88, with no false alarm episode either way.
+
 A model's threshold is set by the most extreme of its held-out training records, so a few attack records late in the training window set it above that attack: on the synthetic plant, 10 among 2,000 training records were enough (see "Adversarial evaluation"). How far a record deviates cannot tell an attack from the plant's own rare extremes (on BATADAL, a pump switching in attack-free data deviates 104 times as far as most records), but the model in service can, since it was trained on earlier data. When a model is in service, retraining is therefore guarded (#80):
 
 - The model in service scores the new training records first, and those it rates as strong anomalies (at least twice as extreme as anything in its own held-out training data) are left out. The run logs a warning with their number, and the new model's provenance records their ids (`screened`), so `verify-model` and `train --reproduce` still check the same records.
@@ -954,6 +956,18 @@ Relation models check their own regime on the records their relations were fitte
 
 Models trained before the range was recorded keep working and report nothing outside it; the service logs once that retraining enables the count. `protego-cps evaluate --dataset` reports the share of normal test readings outside the training range as `normal_outside_training`.
 
+#### What training has to cover
+
+A model that has not seen a way of running the plant cannot judge it, and no configuration or transformation that was tried changes that. This was measured on public data from plants that run in several ways (#115, #118; "Further datasets" under "Evaluation on public datasets" says what these measurements are and are not):
+
+- **A mode absent from training is flagged as a whole.** On six operating modes of the Tennessee Eastman process (the multi-mode data of Liu, Li and He, IEEE Transactions on Industrial Informatics 20(4), 2024), every configuration trained on one mode flagged essentially all normal readings of every other mode, in all 30 pairs, with 100% of them outside the training range. Training on five modes and testing the sixth failed too: `dynamics` flagged 87% of the held-out mode's normal readings, and the other configurations 20% to 100%.
+- **Training over all the modes works, with one model.** One `dynamics` model trained on all six modes detected 129 of 168 disturbances with 5 false alarm episodes in 216 normal hours, against 133 and 12 for six models each trained on its own mode. Models per mode, or something choosing among them, would add little. Values-only models lose more from pooled training (`per_record`: 55 of 168 against 131), since one range has to hold every mode.
+- **Normalising per regime and a moving baseline are not remedies.** Standardising readings within regimes found by k-means was worse in every setting. Subtracting each tag's mean over the previous readings made an unseen Tennessee Eastman mode usable, but that data has no transitions. On a real flow rig stepping through about 20 air and water flow settings in four hours (PRONTO, Cranfield University; Stief et al., Journal of Process Control 79, 2019), `dynamics` raised a finding in 51% of one-minute windows, in 27% with a 10-minute baseline and in 55% with a 30-minute one, and the baseline spoiled the one case that worked without it (1.7% of normal readings flagged became 37%).
+- **Another day at the same set points is enough; another season, or other set points, is not.** On that rig, trained on one day's normal periods together with a healthy recording from nine months later, and tested on a day four days earlier at the same two flow settings, `relations` and `dynamics` detected all 3 seeded faults with no false alarm and flagged 1 to 2% of normal readings. Trained on the later recording alone, every normal reading was outside the training range and every configuration flagged everything. The reverse direction failed as well: the other day's normal periods lacked one flow setting and the transitions of the day tested.
+- **Training on a sweep of set points can blind a model.** Trained on the four-hour sweep, every configuration detected none of the 7 faults and raised no alarm. Part of the cause is where the threshold is set: on the last fifth of the training records in time, which here were flow settings the model had not been fitted on, so their novelty set the threshold (#123).
+
+So train on a period that contains every way the plant is run on purpose (each mode, product or set point, and the transitions between them), recent enough that slow drift has not moved the readings. Nothing in a training window shows what it lacks; the count and the warning above are how that comes to light, and when the plant is running as intended the answer is to retrain on a window that includes the new operation.
+
 ### Replayed readings
 
 An attacker who reports an earlier normal record of a source, copied, instead of what is happening, is invisible to every model in that layer: the copy looks normal. Readings of most sources carry measurement noise, so once anything has changed they never repeat exactly; a source with few, quantised or discrete readings (valve states, setpoints) repeats them as a matter of course.
@@ -1453,6 +1467,63 @@ eTaPR scores ranges of flagged readings against attacks rather than single readi
 Judging each source by the mean of its last 10 or 30 scores instead, with the threshold set the same way on the smoothed held-out scores, was tried (#79). It helped where the process is slow: eTaPR F1 0.68 against 0.50 on BATADAL and 0.86 against 0.79 on Tennessee Eastman with `dynamics`, with no more false alarms. On HAI it raised recall but turned small lasting shifts in normal operation into false alarms (109 episodes a day on HAI 21.03), and with the threshold widened to compensate it detected no more than without smoothing at the same false alarm rate. It is not part of the service.
 
 Nonlinear relations were tried too (#79), in place of the linear ones in `plant_dynamics`: each tag predicted from the others and their earlier values by gradient-boosted trees, or all tags reconstructed through a small autoencoder (scikit-learn's `MLPRegressor`, three layers of 64, a quarter of the tags and 64 units), with the later scaling fitted on errors from models trained on the other half of the training data. Neither was better. On HAI 21.03 the autoencoder detected 72% at 0.64 false alarm episodes a day (eTaPR F1 0.55) against 84% at 2.1 a day (0.53), and the trees 64% at 1.7 a day (0.36); on HAI 23.05 they detected 27% and 6% against 54%; on BATADAL both detected every attack but flagged so many normal readings that eTaPR F1 fell to 0.27 and 0.22 against 0.42. More flexible models follow the training period more closely and carry over worse to test periods that differ from it. Their settings were not tuned, so that tuning would not fit them to the test data.
+
+### Further datasets
+
+Research on 2026-11-17 (#115, #118, #119) ran the same harness, configurations and metrics on public datasets this repository has no loaders for, each plant with its own models. It is recorded here because it bears on which configuration to choose, within these limits:
+
+- `protego-cps evaluate` does not reproduce it. The conversion and run scripts are in the issues; nothing from the datasets is in the repository.
+- It was measured with the code before #116's fix to relation models. Only the datasets of the tables above were measured again afterwards, so for HAI, BATADAL, SKAB and Tennessee Eastman (Braatz) the tables above hold where they differ, and the summary rows below include their earlier figures.
+- Each dataset was run once, except where seeds are named. The faults of the process datasets are disturbances and seeded mechanical faults, not attacks.
+- No loader is planned for them: they are small, lack timestamps or need a new dependency to read (see #79).
+
+| Dataset | What it is |
+|---|---|
+| Tennessee Eastman, Rieth et al. ([Harvard Dataverse](https://doi.org/10.7910/DVN/6C3JR1), public domain) | The simulation of the Braatz data with 500 runs per case; here 20 seeds, each trained on one fault-free run of 500 samples and tested on 20 faults |
+| Multi-mode Tennessee Eastman ([Liu, Li and He 2024](https://github.com/Lichen0102/Multi-mode-Fault-Diagnosis-Datasets-with-TE-process), no licence file, used for evaluation only) | Six operating modes with 28 disturbances each, no transitions; here each mode trained and tested on itself, summed over the modes |
+| PRONTO ([Zenodo 1341583](https://zenodo.org/records/1341583), CC BY 4.0; Stief et al. 2019) | A multiphase flow rig with seeded faults and set-point changes, 18 tags once a second; here trained on one fault day's normal periods and a later healthy recording, tested on the other fault day (3 faults) |
+| WDSEventDB ([Zenodo 17547955](https://zenodo.org/records/17547955), CC BY 4.0) | A water distribution testbed, 15 tags, 14 labelled events (4 cyberattacks, 3 leaks, 7 sensor failures), no timestamps |
+| SMD ([NetManAIOps/OmniAnomaly](https://github.com/NetManAIOps/OmniAnomaly), MIT) | Telemetry of 28 server machines, 38 metrics once a minute, 327 labelled anomalies: not a plant, included to see whether the conclusions are specific to process data |
+
+Events detected (detection by chance) / false alarm episodes a day / eTaPR F1, at `DETECTOR_CONTAMINATION=0.00003` (PRONTO at 0.0003, the only setting it was run at); with one stage, `plant_dynamics` is `dynamics`:
+
+| Dataset | per_record | per_stage | relations | dynamics | dynamics_unchecked |
+|---|---|---|---|---|---|
+| Tennessee Eastman (Rieth, mean of 20 seeds) | 91% (30%) / 0.055 / 0.83 | 94% (43%) / 0.13 / 0.87 | 90% (12%) / 0.0085 / 0.86 | 83% (0%) / 0 / 0.77 | 85% (0%) / 0 / 0.88 |
+| Multi-mode Tennessee Eastman (6 modes) | 77% (51%) / 0.1 / 0.77 | 85% (41%) / 0.1 / 0.80 | 69% (56%) / 0.18 / 0.65 | 79% (65%) / 0.12 / 0.80 | 78% (26%) / 0.057 / 0.81 |
+| PRONTO | 100% (0%) / 0 / 0.74 | 100% (100%) / 13 / 0.75 | 100% (0%) / 0 / 0.73 | 100% (0%) / 0 / 0.70 | 100% (100%) / 19 / 0.96 |
+| WDSEventDB | 79% (25%) / 28 / 0.69 | 86% (39%) / 45 / 0.51 | 50% (52%) / 34 / 0.43 | 71% (43%) / 45 / 0.63 | 100% (98%) / 90 / 0.29 |
+| SMD (28 machines) | 17% (11%) / 0.1 / 0.13 | 31% (15%) / 0.57 / 0.20 | 7% (5%) / 0.36 / 0.02 | 31% (19%) / 0.6 / 0.16 | 40% (26%) / 0.67 / 0.24 |
+
+On the multi-mode data the chance figures are inflated by short normal pieces between long disturbances. On WDSEventDB and SMD, 42 to 52% and 36% of normal test readings lie outside the training range, and no configuration detects much beyond what its own false alarms would hit by chance: the coverage problem of "What training has to cover" is not specific to process plants.
+
+Over these five datasets together with HAI 20.07 to 23.05, BATADAL and SKAB (11 datasets, each weighing the same, as measured then):
+
+| | per_record | per_stage | relations | dynamics | dynamics_unchecked | plant_dynamics |
+|---|---|---|---|---|---|---|
+| Mean eTaPR F1, counted as 0 where detection by chance exceeds 50% | 0.27 | 0.37 | 0.25 | 0.38 | 0.38 | 0.41 |
+| Datasets where it detects at least half the events at no more than 10% by chance | 1 | 3 | 2 | 5 | 4 | 6 |
+
+What this shows:
+
+- `dynamics` and `plant_dynamics` at 0.00003 stay the recommendation, and `per_record` is last. `dynamics_unchecked` has the highest plain mean eTaPR F1 (0.54), but on three datasets it earns it by flagging most of the normal time, which eTaPR rewards when events fill most of the test.
+- No configuration is best on every plant, and a choice made on other plants does not carry over. Choosing among the six configurations at two contamination settings on seven datasets and scoring the choice on an eighth matched the best setting there on none of the seven datasets with a usable result, and lost up to 0.8 eTaPR F1 against it. Evaluating a site's configuration on its own normal data, with injected attacks, is planned (#120).
+- The relational configurations' Tennessee Eastman results do not depend on the seed (`dynamics`: 16 or 17 of 20 faults, no false alarm in any of 20 seeds), while the values-only configurations' false alarms (0 to 25 episodes) and their detections of faults 3, 9 and 15 do, as the chance figure beside the published 21 of 21 for `per_record` suggests.
+
+**Injected single-tag attacks.** For #119, 599 attacks were injected into the attack-free test data of eight of these datasets, each changing one tag for five windows: a freeze at the current value, a step of 2 training standard deviations, a ramp to 3, or a replay of the tag's own earlier values. Share detected at 0.00003, as the mean over datasets:
+
+| Type | per_record | per_stage | relations | dynamics | dynamics_unchecked | plant_dynamics |
+|---|---|---|---|---|---|---|
+| freeze | 0% | 6% | 22% | 23% | 22% | 19% |
+| step | 0% | 26% | 38% | 31% | 64% | 23% |
+| ramp | 4% | 46% | 41% | 50% | 68% | 46% |
+| replay | 1% | 7% | 34% | 47% | 48% | 38% |
+| all | 1% | 24% | 33% | 36% | 51% | 30% |
+
+- These rank configurations on comparable events; they do not predict detection of real attacks, which usually move several tags through the process. The replays here change one tag of a record, which the replay checks of "Replayed readings" (whole records of a source) do not look for.
+- Whether the changed value leaves the tag's training range matters more than the size of the change, and yet leaving the range is rarely enough: of the 191 injections that left it, the configurations detected 3% (`per_record`) to 45% (`dynamics_unchecked`). Freezes and replays almost never leave it (1% and 3%) and are the hardest. Follow-ups: #121 (readings outside the range), #122 (a stuck-value check).
+- `plant_dynamics`, the best configuration on HAI's real attacks, detected 26% and 5% of the injections on HAI 21.03 and 23.05, against 46% and 39% for per-stage `dynamics`. Why is not known (#124).
+- `dynamics_unchecked` detected the most of every type, with few false alarms on the clean test data except on SKAB (37% of normal readings flagged). It suits plants whose training covers their operation, as above.
 
 ## Adversarial evaluation
 
