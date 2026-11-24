@@ -26,6 +26,7 @@ from protego_cps.model_format import (
 )
 from protego_cps.model_signing import (
     ModelIntegrityError,
+    ModelUnreadableError,
     Signer,
     TrustedKeys,
     verify_manifest,
@@ -128,8 +129,9 @@ def read_manifest(model_path: str) -> Any:
             f"No manifest for {model_path}; refusing to load", "missing_manifest"
         ) from None
     except OSError as e:
-        raise ModelIntegrityError(
-            f"Unreadable manifest for {model_path}: {e.strerror}", "unreadable_manifest"
+        raise ModelUnreadableError(
+            f"Unreadable manifest for {model_path}: {e.strerror or type(e).__name__}",
+            "unreadable_manifest",
         ) from None
     if len(raw) > MAX_MANIFEST_BYTES:
         raise ModelIntegrityError(
@@ -165,8 +167,16 @@ def verify_model_file(model_path: str, trusted_keys: TrustedKeys) -> tuple[bytes
             "refusing to load a renamed model",
             "renamed",
         )
-    with open(model_path, "rb") as f:
-        data = f.read(MAX_MODEL_BYTES + 1)
+    try:
+        with open(model_path, "rb") as f:
+            data = f.read(MAX_MODEL_BYTES + 1)
+    except OSError as e:
+        # Owned by another user, a directory, a failing disk: refused like any
+        # other model that cannot be verified, not a reason to stop the caller.
+        raise ModelUnreadableError(
+            f"Unreadable model file {model_path}: {e.strerror or type(e).__name__}",
+            "unreadable_model",
+        ) from None
     if len(data) > MAX_MODEL_BYTES:
         raise ModelIntegrityError(f"Model file {model_path} exceeds the size limit", "size_limit")
     expected = manifest.get("model_sha256")

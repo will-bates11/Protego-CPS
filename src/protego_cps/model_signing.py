@@ -54,6 +54,14 @@ class ModelIntegrityError(Exception):
         self.reason = reason
 
 
+class ModelUnreadableError(ModelIntegrityError):
+    """
+    The operating system would not let the process read a model or manifest
+    file (permissions, a directory in its place, a failing disk). Unlike other
+    integrity failures it can end without the files changing.
+    """
+
+
 def key_id(public_key: Ed25519PublicKey) -> str:
     raw = public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     return hashlib.sha256(raw).digest()[:16].hex()

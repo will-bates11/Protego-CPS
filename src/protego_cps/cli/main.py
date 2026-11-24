@@ -764,6 +764,12 @@ async def _serve(name, status, run):
     except (OSError, StartRefused) as e:
         logger.error("%s could not start: %s", name, e)
         return EXIT_FAILURE
+    except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+        # The database is unreachable or refused the login while starting. One
+        # line and exit 1, for the supervisor to restart, as when it is lost
+        # while running.
+        logger.error("%s could not start: %s", name, _database_error(e))
+        return EXIT_FAILURE
     finally:
         if server is not None:
             server.shutdown()
