@@ -356,6 +356,9 @@ class BridgeStatus:
     def feed_lost(self):
         return []
 
+    def models_altered(self):
+        return []
+
     def shards(self):
         return None
 
