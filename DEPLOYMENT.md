@@ -131,6 +131,21 @@ Kafka keeps messages for its default retention of 7 days, so `kafka_data` does n
 
 PostgreSQL data lives in the `postgres18_data` volume; the name carries the major version so a volume from another major is never mounted by accident. A `postgres_data` volume left from an earlier version of this stack (PostgreSQL 15) is no longer used and can be removed with `docker volume rm protego-cps_postgres_data`.
 
+#### Container hardening
+
+The image runs as a non-root user (uid 10001). The compose stack also runs every application container (`ingest`, `protego-cps`, `trainer`, `pruner`, `view`, `db-init`, `keygen`, `test-data-generator`) with:
+
+- a read-only root filesystem (`read_only: true`), with an in-memory `/tmp` of 64 MB. What they write goes to named volumes: models (trainer only; read-only in detection), keys, the database login passwords, STIX bundles. Logs go to stderr (`LOG_FILE=""`); with a log file, mount a volume at `/app/logs`;
+- no Linux capabilities (`cap_drop: [ALL]`): no service binds a port below 1024 or changes user;
+- `no-new-privileges`, so a setuid binary cannot raise privileges;
+- at most 256 processes and threads (`deploy.resources.limits.pids`), beside the memory limits.
+
+The third-party images get what they support: Kafka and the TLS override's `kafka-init` run without capabilities and with `no-new-privileges`, but with a writable root filesystem, since the image writes its configuration there; PostgreSQL runs with `no-new-privileges` and its default capabilities, which its entrypoint needs to prepare the data directory and switch user; Prometheus (monitoring override) runs read-only, without capabilities and with `no-new-privileges`.
+
+`scripts/check-compose-roles.sh` checks, from `docker inspect`, that every running application container has the first three, and `make docker` runs the image's smoke checks with them. Checked on a running stack through the quickstart (training, detection, alerts, the view commands, pruning), with two detection replicas and the monitoring override, and with the TLS override: nothing was refused by the filesystem or for a missing capability.
+
+Under another orchestrator, apply the same: a read-only root filesystem with a writable `/tmp`, all capabilities dropped, no privilege escalation, a non-root user, and limits on memory and processes. In Kubernetes terms: `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, `allowPrivilegeEscalation: false`, `runAsNonRoot: true`, an `emptyDir` at `/tmp`, and resource limits.
+
 ### Option 2: Manual Deployment
 
 #### 1. Database Setup

@@ -81,9 +81,25 @@ x-app-environment: &app-environment
   STATUS_BIND: 127.0.0.1
   STATUS_PORT: 8000
 
+# Container hardening for the application services (issue #136): a read-only
+# root filesystem with a small in-memory /tmp, no Linux capabilities (no
+# service binds a port below 1024 or changes user), no privilege gain through
+# setuid binaries, and a bound on processes and threads. What the services
+# write goes to named volumes.
+x-hardening: &hardening
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
 services:
   kafka:
     image: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+    # Runs as its own non-root user and needs no capabilities. Its root
+    # filesystem stays writable: the image writes its configuration there.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
       # Single-node KRaft broker (no ZooKeeper).
       KAFKA_NODE_ID: 1
@@ -118,6 +134,9 @@ services:
 
   postgres:
     image: postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+    # The entrypoint starts as root to prepare the data directory and then
+    # switches user, which needs its default capabilities.
+    security_opt: ["no-new-privileges:true"]
     environment:
       POSTGRES_DB: ${DB_NAME:-cps_data}
       POSTGRES_USER: ${DB_USER:-cps_user}
@@ -144,6 +163,7 @@ services:
   #   docker compose run --rm keygen --name <new name>
   keygen:
     build: .
+    <<: *hardening
     entrypoint:
       - protego-cps
       - keygen
@@ -160,6 +180,10 @@ services:
     volumes:
       - signing_key:/app/keys/signing
       - trusted_keys:/app/keys/trusted
+    deploy:
+      resources:
+        limits:
+          pids: 256
     healthcheck:
       disable: true
     restart: "no"
@@ -169,6 +193,7 @@ services:
   # generates any missing login password into that service's volume. Then exits.
   db-init:
     build: .
+    <<: *hardening
     entrypoint: ["sh", "-c"]
     command:
       - >-
@@ -197,6 +222,10 @@ services:
       - db_password_train:/app/keys/db/train
       - db_password_prune:/app/keys/db/prune
       - db_password_view:/app/keys/db/view
+    deploy:
+      resources:
+        limits:
+          pids: 256
     healthcheck:
       disable: true
     restart: "no"
@@ -205,6 +234,7 @@ services:
   # and nothing else.
   ingest:
     build: .
+    <<: *hardening
     command: ["protego-cps", "ingest"]
     depends_on:
       kafka:
@@ -229,12 +259,14 @@ services:
       resources:
         limits:
           memory: 1g
+          pids: 256
 
   # Continuous detection on stored records, as protego_detector: it can read
   # records and write findings, but not records or the schema. Models are
   # read-only here; only the trainer can write them.
   protego-cps:
     build: .
+    <<: *hardening
     command: ["protego-cps", "detect", "--no-ingest"]
     depends_on:
       kafka:
@@ -268,6 +300,7 @@ services:
       resources:
         limits:
           memory: 2g
+          pids: 256
 
   # Trains all layer models on recent stored records, as protego_trainer, which
   # can only read records:
@@ -275,6 +308,7 @@ services:
   # The detection service picks up new models automatically.
   trainer:
     build: .
+    <<: *hardening
     command: ["protego-cps", "train"]
     depends_on:
       db-init:
@@ -298,6 +332,7 @@ services:
       resources:
         limits:
           memory: 2g
+          pids: 256
     profiles: ["train"]
 
   # Shows findings and incidents, as protego_viewer, which can read findings
@@ -307,6 +342,7 @@ services:
   #   docker compose --profile view run --rm view incidents
   view:
     build: .
+    <<: *hardening
     entrypoint: ["protego-cps"]
     command: ["findings"]
     depends_on:
@@ -318,6 +354,10 @@ services:
       DB_PASSWORD_FILE: /app/keys/db/view/password
     volumes:
       - db_password_view:/app/keys/db/view:ro
+    deploy:
+      resources:
+        limits:
+          pids: 256
     healthcheck:
       disable: true
     restart: "no"
@@ -328,6 +368,7 @@ services:
   #   docker compose --profile retention up -d
   pruner:
     build: .
+    <<: *hardening
     entrypoint: ["sh", "-c"]
     command: ["while true; do protego-cps prune; sleep 3600; done"]
     depends_on:
@@ -347,10 +388,12 @@ services:
       resources:
         limits:
           memory: 512m
+          pids: 256
     profiles: ["retention"]
 
   test-data-generator:
     build: .
+    <<: *hardening
     # Three simulated devices; about one round in a hundred per device carries
     # a labelled anomaly. GENERATOR_ANOMALY_RATE=0 sends normal data only, to
     # collect a first training window (see "Option 1" in DEPLOYMENT.md).
@@ -382,6 +425,7 @@ services:
       resources:
         limits:
           memory: 256m
+          pids: 256
     profiles: ["testdata"]
 
 volumes:

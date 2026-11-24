@@ -119,6 +119,8 @@ lock-check:
 	$(call run_lock,,requirements.txt) | diff -u requirements.txt - && echo "requirements.txt is in sync"
 	$(call run_lock,--extra mqtt,requirements-mqtt.txt) | diff -u requirements-mqtt.txt - && echo "requirements-mqtt.txt is in sync"
 
+HARDENED = --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -e DB_MOCK=true -e LOG_FILE=
+
 # Builds the image and checks that it runs as a non-root user, contains only
 # the runtime directories in /app, and passes the validate, health and a
 # short evaluate run.
@@ -132,6 +134,11 @@ docker:
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-validate
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-health --skip-kafka
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps evaluate --windows 20 > /dev/null
+	# The same with the hardening the compose stack applies (read-only root, no
+	# capabilities, no privilege gain), logging to stderr as it does there.
+	docker run --rm $(HARDENED) --tmpfs /app/models:uid=10001,gid=10001 protego-cps:ci protego-cps-validate > /dev/null
+	docker run --rm $(HARDENED) protego-cps:ci protego-cps-health --skip-kafka > /dev/null
+	docker run --rm $(HARDENED) protego-cps:ci protego-cps evaluate --windows 20 > /dev/null
 	# The detection image has no bridge dependencies; the bridge variant has them.
 	! docker run --rm protego-cps:ci python -c 'import paho'
 	docker build --build-arg REQUIREMENTS=requirements-mqtt.txt -t protego-cps-bridge:ci .
