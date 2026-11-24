@@ -375,7 +375,9 @@ def parse_main(argv=None):
         help="download the dataset first and verify its pinned checksums (all but SWaT and WADI)",
     )
     evaluate_parser.add_argument(
-        "--version", help="dataset version (HAI: 20.07, 21.03, 22.04 or 23.05)"
+        "--version",
+        help="dataset version (HAI: 20.07, 21.03, 22.04, 23.05, or haiend-23.05 for the "
+        "controller's internal tags of 23.05)",
     )
     evaluate_parser.add_argument(
         "--train-max-records",

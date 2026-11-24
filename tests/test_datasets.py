@@ -280,6 +280,103 @@ def test_hai_label_times_written_to_the_minute(tmp_path, monkeypatch):
     assert int(hai.load(str(path), "23.05").test["attack"].sum()) == 120
 
 
+def _haiend_version(tmp_path, monkeypatch, label_shift=0):
+    """
+    A HAIEnd 23.05-style directory: tags named by block or signal, hours
+    written without a leading zero, every file one reading ahead of its labels.
+    """
+    rng = np.random.default_rng(4)
+    directory = tmp_path / "haiend-23.05"
+    directory.mkdir(exist_ok=True)
+    names = {
+        "time": "Timestamp",
+        "P1_LIT01": "DM-LIT01",
+        "P1_FT01": "1001.2-OUT",
+        "P1_CONST": "1001.7-OUT1",
+        "P2_SIT01": "GATEOPEN",
+    }
+    frames = {
+        "end-train1.csv": _hai_frame(1200, rng, START),
+        "end-test1.csv": _hai_frame(1200, rng, START + pd.Timedelta(days=1), attacks=((60, 179),)),
+    }
+    test = frames["end-test1.csv"]
+    # The label file starts at the second reading and ends one second after the last.
+    times = pd.to_datetime(test["time"]) + pd.Timedelta(seconds=1 + label_shift)
+    labels = pd.DataFrame(
+        {
+            "timestamp": times.dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "label": test["attack"].shift(-1, fill_value=0),
+        }
+    )
+    readings = {}
+    for name, frame in frames.items():
+        frame = frame.drop(columns=[c for c in frame if c.startswith("attack")])
+        parsed = pd.to_datetime(frame["time"])
+        frame["time"] = (
+            parsed.dt.strftime("%Y-%m-%d ")
+            + parsed.dt.hour.astype(str)
+            + parsed.dt.strftime(":%M:%S")
+        )
+        readings[name] = frame.rename(columns=names)
+    pinned = _pin(directory, readings, lambda f, p: f.to_csv(p, index=False))
+    label_pin = _pin(directory, {"label-test1.csv": labels}, lambda f, p: f.to_csv(p, index=False))
+    layout = hai.VERSIONS["haiend-23.05"]._replace(
+        train={"end-train1.csv": pinned["end-train1.csv"]},
+        test={"end-test1.csv": pinned["end-test1.csv"]},
+        labels={"end-test1.csv": "label-test1.csv"},
+    )
+    monkeypatch.setitem(hai.VERSIONS, "haiend-23.05", layout)
+    monkeypatch.setitem(hai.LABEL_FILES, "label-test1.csv", label_pin["label-test1.csv"])
+    return tmp_path
+
+
+def test_haiend_loader(tmp_path, monkeypatch):
+    path = _haiend_version(tmp_path, monkeypatch)
+    dataset = hai.load(str(path), "haiend-23.05")
+    assert (dataset.name, dataset.version) == ("hai", "haiend-23.05")
+    # Stages are the DCS logic blocks; named signals share one.
+    assert dataset.stages == {
+        "dm": ["dm_lit01", "gateopen"],
+        "b1001": ["t1001_2_out", "t1001_7_out1"],
+    }
+    # The first reading has no label and is left out; the labels follow the readings' times.
+    assert len(dataset.train) == 1200 and len(dataset.test) == 1199
+    first = START + pd.Timedelta(days=1)
+    assert dataset.test["timestamp"].iloc[0] == first + pd.Timedelta(seconds=1)
+    attacked = dataset.test.loc[dataset.test["attack"], "timestamp"]
+    assert len(attacked) == 120
+    assert attacked.iloc[0] == first + pd.Timedelta(seconds=60)
+    assert attacked.iloc[-1] == first + pd.Timedelta(seconds=179)
+    assert set(dataset.files) == {"end-train1.csv", "end-test1.csv", "label-test1.csv"}
+
+
+def test_haiend_refuses_labels_that_are_not_one_reading_behind(tmp_path, monkeypatch):
+    path = _haiend_version(tmp_path, monkeypatch, label_shift=-1)
+    with pytest.raises(DatasetError, match="does not match the rows"):
+        hai.load(str(path), "haiend-23.05")
+
+
+def test_haiend_refuses_a_file_that_does_not_match_its_checksum(tmp_path, monkeypatch):
+    path = _haiend_version(tmp_path, monkeypatch)
+    with open(path / "haiend-23.05" / "end-test1.csv", "a") as f:
+        f.write("2021-01-03 0:00:00,1,1,1,1\n")
+    with pytest.raises(DatasetError, match="SHA-256"):
+        hai.load(str(path), "haiend-23.05")
+
+
+def test_haiend_downloads_from_its_own_directory(tmp_path, monkeypatch):
+    urls = []
+
+    def fake(url, path, sha, size):
+        urls.append(url)
+
+    monkeypatch.setattr(hai, "download", fake)
+    with pytest.raises(DatasetError, match="Missing"):
+        hai.load(str(tmp_path), "haiend-23.05", fetch=True)
+    assert len(urls) == 8
+    assert all(url.startswith(f"{hai.LFS}/haiend-23.05/") for url in urls)
+
+
 def test_hai_refuses_labels_that_do_not_match_the_readings(tmp_path, monkeypatch):
     shifted = _labelled_version(
         tmp_path, monkeypatch, lambda times: pd.to_datetime(times) + pd.Timedelta(seconds=90)

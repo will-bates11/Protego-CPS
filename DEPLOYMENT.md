@@ -1373,7 +1373,7 @@ These datasets hold process readings only, so everything runs on the sensor laye
 
 | Dataset | Access | Command |
 |---------|--------|---------|
-| HAI 20.07, 21.03, 22.04, 23.05 ([icsdataset/hai](https://github.com/icsdataset/hai), CC BY-SA 4.0) | Downloaded by the command; every file's SHA-256 is pinned in `protego_cps/datasets/hai.py` and checked on every run. 23.05's labels come from its separate label files, whose rows must match the readings | `protego-cps evaluate --dataset hai --version 21.03 --download` |
+| HAI 20.07, 21.03, 22.04, 23.05 ([icsdataset/hai](https://github.com/icsdataset/hai), CC BY-SA 4.0) | Downloaded by the command; every file's SHA-256 is pinned in `protego_cps/datasets/hai.py` and checked on every run. 23.05's labels come from its separate label files, whose rows must match the readings. `--version haiend-23.05` loads HAIEnd 23.05 from the same repository (1.08 GB): the same experiment as 23.05, recorded inside the boiler's controller (see "A controller's internal tags") | `protego-cps evaluate --dataset hai --version 21.03 --download` |
 | BATADAL ([batadal.net](https://www.batadal.net/data.html)) | Downloaded by the command from the copies published by one of the competition's organisers with the AEED code ([rtaormina/aeed](https://github.com/rtaormina/aeed), `data/dataset03.csv` for training, `dataset04.csv` for testing with seven labelled attacks), with pinned SHA-256 values. Files copied from batadal.net under their own names (`BATADAL_dataset03.csv`, `BATADAL_dataset04.csv`) are used instead when present | `protego-cps evaluate --dataset batadal --download` |
 | SKAB v0.9 ([waico/SKAB](https://github.com/waico/SKAB), GPL-3.0): a water circulation testbed, trained on its anomaly-free session, tested on its 34 experiments with one labelled anomaly each | Downloaded by the command with pinned SHA-256 values | `protego-cps evaluate --dataset skab --download` |
 | Tennessee Eastman ([Braatz et al. data](https://github.com/camaramm/tennessee-eastman-profBraatz), University of Illinois licence; cite Downs and Vogel 1993 and Russell, Chiang and Braatz 2000): a simulated chemical plant sampled every three minutes, trained on 500 normal samples, tested on 48 hours of normal operation and 48 hours of each of 21 faults (from the 9th hour; one-hour windows). Faults are disturbances and failures, not attacks | Downloaded by the command with pinned SHA-256 values | `protego-cps evaluate --dataset tep --download` |
@@ -1534,6 +1534,43 @@ eTaPR scores ranges of flagged readings against attacks rather than single readi
 Judging each source by the mean of its last 10 or 30 scores instead, with the threshold set the same way on the smoothed held-out scores, was tried (#79). It helped where the process is slow: eTaPR F1 0.68 against 0.50 on BATADAL and 0.86 against 0.79 on Tennessee Eastman with `dynamics`, with no more false alarms. On HAI it raised recall but turned small lasting shifts in normal operation into false alarms (109 episodes a day on HAI 21.03), and with the threshold widened to compensate it detected no more than without smoothing at the same false alarm rate. It is not part of the service.
 
 Nonlinear relations were tried too (#79), in place of the linear ones in `plant_dynamics`: each tag predicted from the others and their earlier values by gradient-boosted trees, or all tags reconstructed through a small autoencoder (scikit-learn's `MLPRegressor`, three layers of 64, a quarter of the tags and 64 units), with the later scaling fitted on errors from models trained on the other half of the training data. Neither was better. On HAI 21.03 the autoencoder detected 72% at 0.64 false alarm episodes a day (eTaPR F1 0.55) against 84% at 2.1 a day (0.53), and the trees 64% at 1.7 a day (0.36); on HAI 23.05 they detected 27% and 6% against 54%; on BATADAL both detected every attack but flagged so many normal readings that eTaPR F1 fell to 0.27 and 0.22 against 0.42. More flexible models follow the training period more closely and carry over worse to test periods that differ from it. Their settings were not tuned, so that tuning would not fit them to the test data.
+
+### A controller's internal tags
+
+HAI 23.05 was also recorded from inside the boiler's controller: HAIEnd 23.05 holds the internal tags of its DCS logic (block outputs such as `1001.2-OUT` and signals such as `DM-FT01Z`) over the same days, with the same 52 labelled attacks. `protego-cps evaluate --dataset hai --version haiend-23.05 --download` evaluates on it (#143). Of its 225 tags 67 vary in training; the others are constant and left out, as everywhere. Its stages are the logic blocks (`b1001` to `b1020`, six of which have varying tags) and one stage, `dm`, for the named signals. Each of its files starts one reading before the matching HAI 23.05 file, so the first reading of each test file has no label and is left out, as are the labels of the last second: 284,398 test readings against HAI 23.05's 284,400, with the same 11,384 attack readings.
+
+Measured on 2026-11-24, 52 attacks in 3.3 test days. At the default settings:
+
+| Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarm episodes | Record precision / recall / FPR | eTaPR F1 |
+|---|---|---|---|---|---|---|---|
+| per_record | 67 | 6% (3) | 3.3% | 118 s | 1.5 a day | 0.33 / 0.05 / 0.46% | 0.04 |
+| history | 67 | 0% | 0.1% |  | 0.3 a day | 0.02 / 0.00 / 0.04% | 0 |
+| per_stage | 7, 7, 11, 2, 6, 34 | 42% (22) | 2.6% | 59 s | 5.8 a day | 0.76 / 0.23 / 0.30% | 0.28 |
+| relations | 7, 7, 11, 2, 6, 34 | 38% (20) | 1.9% | 58 s | 3.3 a day | 0.83 / 0.35 / 0.29% | 0.31 |
+| dynamics | 7, 7, 11, 2, 6, 34 | 73% (38) | 3.3% | 58 s | 7 a day | 0.81 / 0.36 / 0.36% | 0.54 |
+| dynamics_unchecked | 7, 7, 11, 2, 6, 34 | 71% (37) | 3.4% | 58 s | 7 a day | 0.81 / 0.42 / 0.41% | 0.53 |
+| plant_dynamics | 67 | 77% (40) | 1.7% | 58 s | 3.3 a day | 0.91 / 0.48 / 0.19% | 0.69 |
+
+With `DETECTOR_CONTAMINATION=0.00003`:
+
+| Configuration | Tags | Attacks detected | By chance | Median time to detection | False alarm episodes | Record precision / recall / FPR | eTaPR F1 |
+|---|---|---|---|---|---|---|---|
+| per_record | 67 | 6% (3) | 3.3% | 118 s | 1.5 a day | 0.33 / 0.05 / 0.46% | 0.04 |
+| history | 67 | 0% | 0.0% |  | 0 a day | 0.11 / 0.00 / 0.00% | 0 |
+| per_stage | 7, 7, 11, 2, 6, 34 | 21% (11) | 0.8% | 118 s | 2.1 a day | 0.76 / 0.09 / 0.13% | 0.12 |
+| relations | 7, 7, 11, 2, 6, 34 | 33% (17) | 0.4% | 58 s | 0.91 a day | 0.90 / 0.27 / 0.12% | 0.34 |
+| dynamics | 7, 7, 11, 2, 6, 34 | 65% (34) | 1.4% | 59 s | 2.4 a day | 0.86 / 0.27 / 0.18% | 0.49 |
+| dynamics_unchecked | 7, 7, 11, 2, 6, 34 | 67% (35) | 1.2% | 59 s | 2.7 a day | 0.86 / 0.34 / 0.22% | 0.49 |
+| plant_dynamics | 67 | 75% (39) | 0.8% | 58 s | 1.5 a day | 0.94 / 0.41 / 0.11% | 0.65 |
+
+`device_classes` equals `per_stage` at both settings. A full run took about 8 minutes and peaked at 6.3 GB of resident memory, `--config plant_dynamics` alone 2 minutes and 6.2 GB: more than HAI 21.03's 4.1 GB because all 225 tags are read before the constant ones are left out.
+
+What this shows, and what it does not:
+
+- The controller's view makes more of these attacks visible. At 0.00003 the whole-plant model detected 39 of the 52 attacks on the internal tags against 27 on HAI 23.05's field tags (eTaPR F1 0.65 against 0.33), at 1.5 against 1.2 false alarm episodes a day; per-stage `dynamics` 34 against 14. Values alone detect almost nothing on either view.
+- These are tags a deployment has only if it collects them from the controller. Field instruments and a historian's process tags do not include a controller's intermediate logic outputs.
+- HAI's attacks are made by the testbed's own tooling, which changes what the controller computes or what the field reports without keeping the two views consistent. An attacker who controls both could keep the internal tags plausible, so the gain here is an upper estimate of what the internal view adds against a careful attacker.
+- One testbed, one experiment, one run per setting. The two views were not evaluated as one model here: in the research of #115 a joined model was worse than the internal tags alone, which was not explained, and joining them is left to the redundant-reading check (#142).
 
 ### Further datasets
 
