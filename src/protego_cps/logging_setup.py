@@ -2,12 +2,39 @@
 Process-wide logging configuration for the command-line entry points.
 """
 
+import contextlib
+import contextvars
 import logging
 import logging.handlers
 import os
 import sys
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+# The shard a detection instance is working on, while it works on one (see
+# protego_cps.detection.leases): an instance runs one detection per shard it
+# holds, all logging the same messages through the same loggers.
+_SHARD: contextvars.ContextVar[int | None] = contextvars.ContextVar("protego_shard", default=None)
+
+
+@contextlib.contextmanager
+def shard_context(shard: int | None):
+    """Mark the log lines written inside the block as being about a shard."""
+    token = _SHARD.set(shard)
+    try:
+        yield
+    finally:
+        _SHARD.reset(token)
+
+
+class ShardFormatter(logging.Formatter):
+    """LOG_FORMAT, with " [shard N]" after the message of a line written about a shard."""
+
+    def formatMessage(self, record: logging.LogRecord) -> str:  # noqa: N802 (logging's name)
+        text = super().formatMessage(record)
+        shard = _SHARD.get()
+        return text if shard is None else f"{text} [shard {shard}]"
+
 
 # Bounded so a long-running process cannot fill the disk with logs.
 MAX_LOG_BYTES = 10 * 1024 * 1024
@@ -29,7 +56,7 @@ def configure_logging(level: str = "INFO", log_file: str | None = None) -> None:
             f"Invalid LOG_LEVEL {level!r}; expected one of DEBUG, INFO, WARNING, ERROR, CRITICAL"
         )
 
-    formatter = logging.Formatter(LOG_FORMAT)
+    formatter = ShardFormatter(LOG_FORMAT)
     handlers: list[logging.Handler] = []
 
     stream_handler = logging.StreamHandler(sys.stderr)

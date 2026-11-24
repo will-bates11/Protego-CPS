@@ -817,3 +817,134 @@ def test_checkpoint_times_on_postgres(postgres):
     first = store.checkpoint_times()[CHECKPOINT_SCOPE]
     store.save_cycle([], {"watermarks": {"sensor": 1}, "horizon": None, "state": {}}, "default")
     assert store.checkpoint_times()[CHECKPOINT_SCOPE] >= first
+
+
+# Log lines (issue #134)
+
+
+def _resume_messages(caplog, level):
+    names = ("Resumed from checkpoint", "Resumed silence", "Restored replay", "Restored history")
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == level and r.getMessage().startswith(names)
+    ]
+
+
+def test_an_instance_resuming_its_shards_logs_one_summary_not_a_line_per_shard(trained_dir, caplog):
+    storage = MockStorage(max_rows=1_000_000)
+    clock = Clock(T0)
+    storage.lease_clock = clock
+    first = _instance(storage, trained_dir, clock, TUMBLING, "i0")
+    stored = 0
+    # Up to the minute in which the quiet source is silent.
+    while clock.now <= T0 + timedelta(minutes=SILENT_MINUTES[-1]):
+        stored = _store_until(storage, clock.now, stored)
+        first.renew()
+        first.run_cycle()
+        clock.now += STEP
+    first.stop()
+    second = _instance(storage, trained_dir, clock, TUMBLING, "i1")
+    # Whatever the first instance logged, at whatever level other tests left.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        second.renew()
+        second.run_cycle()
+    summaries = [r.getMessage() for r in caplog.records if "more shard(s)" in r.getMessage()]
+    assert len(summaries) == 1
+    assert summaries[0].startswith(f"Detecting {SHARDS} more shard(s): 0, 1, 2")
+    assert f"{SHARDS} resumed from a checkpoint" in summaries[0]
+    # The shard with the silent source is named; the empty ones are not.
+    assert f"shard {shard_of(QUIET)} (" in summaries[0] and "silent" in summaries[0]
+    empty = next(s for s in range(SHARDS) if s not in {shard_of(x) for x in [*SOURCES, QUIET]})
+    assert f"shard {empty} (" not in summaries[0]
+    # Each shard's own lines about resuming are there at DEBUG, and none at INFO.
+    assert _resume_messages(caplog, logging.INFO) == []
+    assert len(_resume_messages(caplog, logging.DEBUG)) >= SHARDS
+    # A later cycle starts no shard and says nothing more.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        second.renew()
+        second.run_cycle()
+    assert not any("more shard(s)" in r.getMessage() for r in caplog.records)
+
+
+def test_a_single_service_still_logs_its_resume_lines_at_info(trained_dir, caplog):
+    storage = MockStorage(max_rows=1_000_000)
+    clock = Clock(T0 + timedelta(minutes=5))
+    _store_until(storage, clock.now, 0)
+    _service(storage, trained_dir, clock, TUMBLING).run_cycle()
+    with caplog.at_level(logging.INFO):
+        _service(storage, trained_dir, clock, TUMBLING).run_cycle()
+    assert any(
+        m.startswith("Resumed from checkpoint") for m in _resume_messages(caplog, logging.INFO)
+    )
+
+
+def test_lines_logged_while_a_shard_is_detected_name_the_shard(trained_dir):
+    import io
+
+    from protego_cps.logging_setup import LOG_FORMAT, ShardFormatter, shard_context
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(ShardFormatter(LOG_FORMAT))
+    log = logging.getLogger("protego_cps.detection.service")
+    log.addHandler(handler)
+    try:
+        log.warning("outside any shard")
+        with shard_context(7):
+            log.warning("Source %s is silent", "plc-1")
+        log.warning("after")
+    finally:
+        log.removeHandler(handler)
+    lines = stream.getvalue().splitlines()
+    assert lines[0].endswith("outside any shard")
+    assert lines[1].endswith("Source plc-1 is silent [shard 7]")
+    assert lines[2].endswith("after")
+
+    # The instance sets it around each shard's cycle.
+    storage = MockStorage(max_rows=1_000_000)
+    clock = Clock(T0 + timedelta(minutes=8))
+    storage.lease_clock = clock
+    _store_until(storage, clock.now, 0)
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(ShardFormatter("%(message)s"))
+    handler.setLevel(logging.INFO)
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        instance = _instance(storage, trained_dir, clock, TUMBLING, "i0")
+        instance.renew()
+        instance.run_cycle()
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(logging.NOTSET)
+    findings = [line for line in stream.getvalue().splitlines() if " finding " in line]
+    # The attack on plc-1 in minute 6 is the one finding so far.
+    assert len(findings) == 1, stream.getvalue()
+    assert findings[0].endswith(f"[shard {shard_of('plc-1')}]")
+
+
+def test_readings_outside_the_training_range_are_noted_once_per_instance(trained_dir, caplog):
+    storage = MockStorage(max_rows=1_000_000)
+    clock = Clock(T0 + timedelta(minutes=4))
+    storage.lease_clock = clock
+    rng = np.random.default_rng(5)
+    when = T0 + timedelta(minutes=1)
+    for source in SOURCES:
+        record = synthetic.normal_record("sensor", rng)
+        record = {
+            key: (value * 50 if key.startswith("sensor_") else value)
+            for key, value in record.items()
+        }
+        storage.insert_records("sensor", [{**record, "source_id": source, "timestamp": when}])
+    with caplog.at_level(logging.INFO):
+        instance = _instance(storage, trained_dir, clock, TUMBLING, "i0")
+        instance.renew()
+        instance.run_cycle()
+    notes = [
+        r for r in caplog.records if "outside the range the model was trained on" in r.getMessage()
+    ]
+    assert len({shard_of(s) for s in SOURCES}) > 3 and len(notes) == 1
