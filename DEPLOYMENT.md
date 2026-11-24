@@ -293,7 +293,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `SILENCE_WINDOWS` | Correlation windows a source must send nothing in a layer, while records keep arriving from other sources or its other layers, to be reported silent (0-1000; 0 turns it off); see "Sources that go silent" | 2 |
 | `FEED_LOSS_WINDOWS` | Correlation windows without any new record of a layer, after it has had some, before the feed of the whole layer is reported lost (0-10000; 0 turns it off); see "Whole layers that stop" | 3 |
 | `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service); 0 keeps everything | 0 |
-| `STATUS_BIND` | Address for the status endpoints | 127.0.0.1 |
+| `STATUS_BIND` | Address for the status endpoints, or `facing:NAME`: the local address the host would use to reach NAME, which is its address on the network it shares with NAME (see "Monitoring") | 127.0.0.1 |
 | `STATUS_PORT` | Port for the status endpoints; 0 disables them | 8000 |
 | `ALERT_TOPIC` | Kafka topic for alerts; empty disables publishing | none (compose: cps_alerts) |
 | `ALERT_MIN_SEVERITY` | Lowest severity published: low, medium or high | medium |
@@ -436,11 +436,12 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
 # with TLS; see "Kafka with TLS and SCRAM authentication")
 ```
 
-- Both services also join `monitoring`, an internal network that only Prometheus shares, and bind their status endpoints to their alias on it (`ingest-status`, `protego-cps-status`). The network has no route out and no address for the Docker host (`com.docker.network.bridge.gateway_mode_ipv4=isolated`).
+- Both services also join `monitoring`, an internal network that only Prometheus shares, and bind their status endpoints to their own address on it (`STATUS_BIND=facing:ingest-status` and `facing:protego-cps-status`, their aliases on that network). The network has no route out and no address for the Docker host (`com.docker.network.bridge.gateway_mode_ipv4=isolated`).
 - The endpoints have no authentication, so this keeps them reachable from Prometheus only: not from Kafka, PostgreSQL, the trainer or any other container on the default network, and not from the host. That was checked against a running stack on Docker Engine 29.9. On an engine without that network option, processes on the Docker host could reach the endpoints through the network's address; check yours with `curl -m 3 http://<monitoring address of ingest>:8000/metrics` from the host, which must fail. No host port is published for them in any case.
 - Prometheus's own interface (`http://127.0.0.1:9090`) has no authentication either, so it is published on loopback only, through a separate network. To reach it from elsewhere, use an SSH tunnel or a reverse proxy with authentication rather than publishing it more widely. Metrics are kept for `PROMETHEUS_RETENTION` (default `15d`) in the `prometheus_data` volume.
 - Prometheus is pinned by digest, like the other images; when updating it, take a release at least two weeks old.
 - The container health checks are unchanged: `protego-cps-health --service` connects to the address the endpoints are bound to.
+- Several detection instances (`docker compose up -d --scale protego-cps=3`, see "Several detection instances") are all scraped: the replicas share the alias `protego-cps-status`, each binds its own address on the monitoring network, and Prometheus looks the alias up every 30 seconds and scrapes every address behind it. The `instance` label is that address, which changes when a container is recreated, so aggregate over the job instead of naming instances: `sum(protego_detection_shards_owned{job="protego-detect"})` is 16 when every shard is detected, and the sums and maxima listed under "Several detection instances" work the same way. Checked on a running stack with three replicas: three targets up, 16 shards between them, and the endpoints still unreachable from the host and from the other containers.
 
 To scrape from an existing Prometheus elsewhere instead, the endpoints have to leave the host: bind them to a private interface reachable only by that Prometheus, never to a public one.
 

@@ -5,9 +5,17 @@ global:
   scrape_timeout: 10s
 
 scrape_configs:
+  # Every container behind each alias is a target of its own, so replicas
+  # started with --scale are all scraped; "instance" is its address.
   - job_name: protego-ingest
-    static_configs:
-      - targets: ["ingest-status:8000"]
+    dns_sd_configs:
+      - names: ["ingest-status"]
+        type: A
+        port: 8000
+        refresh_interval: 30s
   - job_name: protego-detect
-    static_configs:
-      - targets: ["protego-cps-status:8000"]
+    dns_sd_configs:
+      - names: ["protego-cps-status"]
+        type: A
+        port: 8000
+        refresh_interval: 30s
