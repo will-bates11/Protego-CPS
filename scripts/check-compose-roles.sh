@@ -188,9 +188,10 @@ echo "== ownership and data"
 
 # Container hardening (see "Container hardening" in DEPLOYMENT.md): every
 # running application container has a read-only root filesystem, no
-# capabilities and no-new-privileges.
+# capabilities and no-new-privileges. The MQTT bridge
+# (docker-compose.bridge.yml) is among them when it runs.
 echo "== container hardening"
-for service in ingest protego-cps trainer pruner view test-data-generator; do
+for service in ingest protego-cps trainer pruner view test-data-generator mqtt-bridge; do
   for container in $("${COMPOSE[@]}" ps -q "$service" 2>/dev/null); do
     state=$(docker inspect "$container" --format \
       '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}')
@@ -202,6 +203,24 @@ for service in ingest protego-cps trainer pruner view test-data-generator; do
       failures=$((failures + 1))
     fi
   done
+done
+
+# The MQTT bridge, when it runs, has no database settings beyond DB_MOCK: it
+# never connects to the database, so its container must hold no login and
+# none of the key volumes (database passwords, model signing keys).
+for container in $("${COMPOSE[@]}" ps -q mqtt-bridge 2>/dev/null); do
+  echo "== mqtt-bridge"
+  name=$(docker inspect "$container" --format '{{.Name}}')
+  settings=$(docker inspect "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' |
+    grep -E '^DB_' | grep -v '^DB_MOCK=true$' | cut -d= -f1 | tr '\n' ' ' || true)
+  keys=$(docker inspect "$container" --format \
+    '{{range .Mounts}}{{println .Destination}}{{end}}' | grep -c '^/app/keys' || true)
+  if [[ -z $settings && $keys == 0 ]]; then
+    echo "ok   ${name#/}: no database settings, no key volumes"
+  else
+    echo "FAIL ${name#/}: database settings: ${settings:-none}; key volumes mounted: $keys"
+    failures=$((failures + 1))
+  fi
 done
 
 if ((failures)); then
