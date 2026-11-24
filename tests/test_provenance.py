@@ -345,6 +345,21 @@ def test_reproduce_reports_a_different_model(trained, monkeypatch, capsys):
 
 
 @pytest.mark.usefixtures("restore_root_logging")
+def test_reproduce_reports_a_different_training_extent(trained, monkeypatch, capsys):
+    extent = processing.training_extent
+
+    def narrower(*args, **kwargs):
+        found = extent(*args, **kwargs)
+        return {**found, "high": [high - 1e-9 for high in found["high"]]}
+
+    monkeypatch.setattr(processing, "training_extent", narrower)
+    assert main.main(["train", "--reproduce", model_path(str(trained), "sensor")]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "different" and not report["training_range_identical"]
+    assert report["scores_identical"] and report["calibration_identical"]
+
+
+@pytest.mark.usefixtures("restore_root_logging")
 def test_reproduce_needs_the_training_data(trained, storage, capsys):
     path = model_path(str(trained), "sensor")
     _change_sensor_reading(storage)

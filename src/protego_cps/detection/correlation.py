@@ -101,7 +101,8 @@ def _bucket_stats(anomalies, keys):
     A layer's anomalies summed up per (source, bucket start), in one pass: a
     frame per bucket costs about a millisecond, which a flood of source ids
     multiplies (#127).
-    :return: {(source, start): (count, repeated, beyond_limits, min_score, ids)},
+    :return: {(source, start): (count, repeated, beyond_limits, min_score, ids,
+        outside_range)},
         ids being the bucket's record ids in the frame's order, or None.
     """
     grouped = anomalies.groupby(keys)
@@ -118,6 +119,7 @@ def _bucket_stats(anomalies, keys):
         return np.add.reduceat(values[order], starts[:-1])
 
     repeated, beyond = summed("repeated"), summed("beyond_limits")
+    ranged = summed("outside_range")
     ids = anomalies["id"].to_numpy()[order] if "id" in anomalies else None
     # The lowest score of each bucket, missing scores aside.
     lowest = np.fmin.reduceat(scores, starts[:-1])
@@ -128,6 +130,7 @@ def _bucket_stats(anomalies, keys):
             int(beyond[i]) if beyond is not None else 0,
             float(lowest[i]),
             ids[starts[i] : starts[i + 1]] if ids is not None else None,
+            int(ranged[i]) if ranged is not None else 0,
         )
         for i, (source, start) in enumerate(index)
     }
@@ -138,6 +141,7 @@ def _layer_window(parts, total, calibration, alpha, tails):
     count = sum(part[0] for part in parts)
     repeated = sum(part[1] for part in parts)
     beyond = sum(part[2] for part in parts)
+    ranged = sum(part[5] for part in parts)
     min_score = float(np.fmin.reduce([part[3] for part in parts]))
     total = max(int(total), count)
     if calibration is None:
@@ -153,9 +157,12 @@ def _layer_window(parts, total, calibration, alpha, tails):
         p_value = tails.get(key)
         if p_value is None:
             p_value = tails[key] = float(binom.sf(count - 1, total, fp_rate))
-        # A replayed reading (see protego_cps.detection.repeats), or one beyond
-        # its field's physical limits, counts as strong.
-        strong = min_score <= calibration["strong_threshold"] or repeated > 0 or beyond > 0
+        # A replayed reading (see protego_cps.detection.repeats), one beyond its
+        # field's physical limits, or one outside the training range of a field
+        # with a range alert, counts as strong.
+        strong = (
+            min_score <= calibration["strong_threshold"] or repeated > 0 or beyond > 0 or ranged > 0
+        )
         # Small tolerance: with one record the tail probability equals fp_rate exactly.
         significant = strong or p_value <= level * (1 + 1e-9)
     ids: list[int] = []
@@ -171,6 +178,7 @@ def _layer_window(parts, total, calibration, alpha, tails):
         "strong": bool(strong),
         "repeated": repeated,
         "beyond_limits": beyond,
+        "outside_range": ranged,
         "record_ids": ids,
     }
 

@@ -42,6 +42,15 @@ false.
   anomalies. Limits are facts about the plant rather than part of the model,
   so the detection service applies the ones configured now; the pipeline's
   feature definition (as_dict) leaves them out.
+- "range_alert": {"fields": [...], "margin": 0.1} flags, as a strong anomaly,
+  a record with a reading of one of these fields outside the field's training
+  minimum and maximum, widened on each side by "margin" times their distance
+  (issue #121). "fields" may be left out for every field of the layer, or
+  "except": [...] given instead to name the fields left out; "margin" is 0 to
+  10 and 0.1 when omitted. Only for fields whose training covers their normal
+  operation: any other raises alerts whenever the plant runs as it did not in
+  training. Like limits, the definition in force now applies, to the minimum
+  and maximum saved with the model.
 
 Layers not in the file keep their defaults. Field names are lowercase letters,
 digits and "_", starting with a letter, at most 63 characters.
@@ -81,6 +90,10 @@ MAX_FILE_BYTES = 256 * 1024
 RELATIONS = ("linear",)
 # (field, low or None, high or None)
 Limit = tuple[str, float | None, float | None]
+DEFAULT_RANGE_MARGIN = 0.1
+MAX_RANGE_MARGIN = 10.0
+# (fields, margin)
+RangeAlert = tuple[tuple[str, ...], float]
 
 
 @dataclass(frozen=True)
@@ -97,6 +110,8 @@ class LayerFeatures:
     relation_envelope: bool = True
     # Physical limits of some fields, in field order; not part of as_dict.
     limits: tuple[Limit, ...] = ()
+    # Fields alerted on outside their training range, and the margin; not part of as_dict.
+    range_alert: RangeAlert | None = None
 
     def history_names(self) -> tuple[str, ...]:
         names: list[str] = []
@@ -176,7 +191,14 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
     """Validate one layer's definition. :raises ValueError: Saying why it is invalid."""
     if not isinstance(data, dict):
         raise ValueError(f'{layer} must be an object with "fields", "history" or "relations"')
-    unknown = set(data) - {"fields", "history", "relations", "relation_envelope", "limits"}
+    unknown = set(data) - {
+        "fields",
+        "history",
+        "relations",
+        "relation_envelope",
+        "limits",
+        "range_alert",
+    }
     if unknown:
         raise ValueError(f"{layer} has unknown keys: {', '.join(sorted(unknown))}")
 
@@ -245,6 +267,7 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
         relations=relations,
         relation_envelope=envelope,
         limits=parse_limits(f"{layer}.limits", data.get("limits", {}), fields),
+        range_alert=parse_range_alert(f"{layer}.range_alert", data.get("range_alert"), fields),
     )
     names = features.feature_names(layer)
     if len(set(names)) != len(names):
@@ -287,6 +310,51 @@ def parse_limits(name: str, data: Any, fields: tuple[str, ...]) -> tuple[Limit, 
             raise ValueError(f"{name}.{field}: low must be below high")
         found[field] = (low, high)
     return tuple((field, *found[field]) for field in fields if field in found)
+
+
+def _field_list(name: str, value: Any, fields: tuple[str, ...]) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(field, str) for field in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ValueError(f"{name} must be a non-empty list of field names, each once")
+    unknown = [field for field in value if field not in fields]
+    if unknown:
+        raise ValueError(f"{name}: {unknown[0][:70]!r} is not one of the layer's fields")
+    return value
+
+
+def parse_range_alert(name: str, data: Any, fields: tuple[str, ...]) -> RangeAlert | None:
+    """
+    Validate a range alert, {"fields": [...] or "except": [...], "margin": number}.
+    :param fields: The layer's fields.
+    :return: (the fields alerted on, in field order; the margin), or None when not set.
+    :raises ValueError: Saying why it is invalid.
+    """
+    if data is None:
+        return None
+    if not isinstance(data, dict) or set(data) - {"fields", "except", "margin"}:
+        raise ValueError(f'{name} must be an object with "fields" or "except", and "margin"')
+    if "fields" in data and "except" in data:
+        raise ValueError(f'{name} takes "fields" or "except", not both')
+    if "fields" in data:
+        chosen = set(_field_list(f"{name}.fields", data["fields"], fields))
+    elif "except" in data:
+        chosen = set(fields) - set(_field_list(f"{name}.except", data["except"], fields))
+        if not chosen:
+            raise ValueError(f"{name}.except leaves no field")
+    else:
+        chosen = set(fields)
+    margin = data.get("margin", DEFAULT_RANGE_MARGIN)
+    if (
+        isinstance(margin, bool)
+        or not isinstance(margin, int | float)
+        or not 0 <= margin <= MAX_RANGE_MARGIN
+    ):
+        raise ValueError(f"{name}.margin must be a number from 0 to {MAX_RANGE_MARGIN:g}")
+    return tuple(field for field in fields if field in chosen), float(margin)
 
 
 def limits_as_dict(limits: tuple[Limit, ...]) -> dict[str, dict[str, float]]:

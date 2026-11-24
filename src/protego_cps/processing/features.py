@@ -323,6 +323,53 @@ def outside_training(records: pd.DataFrame, trained: dict[str, Any]) -> np.ndarr
     return outside_envelope(values, bounds(trained["low"]), bounds(trained["high"]))
 
 
+def training_extent(
+    layer: str, records: pd.DataFrame, features: LayerFeatures | None = None
+) -> dict[str, Any]:
+    """
+    The smallest and largest reading of each measurement field in a model's
+    training records, which a range alert compares readings with (see
+    protego_cps.feature_config).
+    :return: {"fields": names, "low": minima, "high": maxima}, with None for a
+        field that had no finite value in training.
+    """
+    fields = list(_definition(layer, features).fields)
+    low: list[float | None] = []
+    high: list[float | None] = []
+    for field in fields:
+        values = pd.to_numeric(records[field], errors="coerce").to_numpy(dtype=float)
+        values = values[np.isfinite(values)]
+        low.append(float(values.min()) if len(values) else None)
+        high.append(float(values.max()) if len(values) else None)
+    return {"fields": fields, "low": low, "high": high}
+
+
+def outside_extent(
+    records: pd.DataFrame, extent: dict[str, Any], fields: tuple[str, ...], margin: float
+) -> np.ndarray:
+    """
+    Per record and field of `fields`, whether the reading lies outside the
+    field's training minimum and maximum (see training_extent), widened on
+    each side by `margin` times their distance. A missing reading, and a
+    field without readings in training or not in `extent`, is never outside.
+    :return: Boolean array of shape (records, fields).
+    """
+    position = {field: i for i, field in enumerate(extent["fields"])}
+    result = np.zeros((len(records), len(fields)), dtype=bool)
+    for j, field in enumerate(fields):
+        i = position.get(field)
+        if i is None or field not in records:
+            continue
+        low, high = extent["low"][i], extent["high"][i]
+        if low is None or high is None:
+            continue
+        pad = margin * (high - low)
+        values = pd.to_numeric(records[field], errors="coerce").to_numpy(dtype=float)
+        with np.errstate(invalid="ignore"):
+            result[:, j] = (values < low - pad) | (values > high + pad)
+    return result
+
+
 # Probability floor for the per-record false positive rate used by correlation,
 # so a model that flagged nothing still yields a usable test.
 MIN_FP_RATE = 1e-4

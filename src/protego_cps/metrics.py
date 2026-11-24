@@ -218,6 +218,11 @@ RECORDS_BEYOND_LIMITS = counter(
     "Records with a reading beyond its field's configured physical limits.",
     ["layer"],
 )
+RECORDS_OUTSIDE_RANGE = counter(
+    "protego_records_outside_range_total",
+    "Records with a reading outside the training range of a field with a range alert.",
+    ["layer"],
+)
 SOURCES_SILENT = gauge(
     "protego_sources_silent",
     "Sources sending nothing in the layer while records keep arriving from elsewhere.",
