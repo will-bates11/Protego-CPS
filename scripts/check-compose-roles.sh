@@ -10,7 +10,8 @@
 #   trainer      may read records; may not write findings or records
 #   pruner       may delete; may not add records
 #
-# It also reports who owns the schema and how many records each layer holds,
+# It also checks the hardening of the running application containers, and
+# reports who owns the schema and how many records each layer holds,
 # which shows that an upgrade from a stack that used the owner everywhere kept
 # its data. Run it from the repository root against a stack started with
 # `docker compose up -d`; extra compose arguments go in COMPOSE_ARGS, for
@@ -184,6 +185,24 @@ echo "== ownership and data"
   SELECT '\''records: sensor '\'' || (SELECT count(*) FROM cps_data.sensor_data)
     || '\'', network '\'' || (SELECT count(*) FROM cps_data.network_data)
     || '\'', application '\'' || (SELECT count(*) FROM cps_data.application_data);"'
+
+# Container hardening (see "Container hardening" in DEPLOYMENT.md): every
+# running application container has a read-only root filesystem, no
+# capabilities and no-new-privileges.
+echo "== container hardening"
+for service in ingest protego-cps trainer pruner view test-data-generator; do
+  for container in $("${COMPOSE[@]}" ps -q "$service" 2>/dev/null); do
+    state=$(docker inspect "$container" --format \
+      '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}')
+    name=$(docker inspect "$container" --format '{{.Name}}')
+    if [[ $state == "true [ALL] [no-new-privileges:true]" ]]; then
+      echo "ok   ${name#/}: read-only root, no capabilities, no-new-privileges"
+    else
+      echo "FAIL ${name#/}: read-only root, capabilities dropped, security options: $state"
+      failures=$((failures + 1))
+    fi
+  done
+done
 
 if ((failures)); then
   echo "$failures service(s) failed their checks" >&2
