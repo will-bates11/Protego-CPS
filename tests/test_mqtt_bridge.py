@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import os
+import socket
 import threading
 import time
 from datetime import UTC, datetime
@@ -391,6 +392,64 @@ def test_a_reconnection_says_how_long_and_whether_the_session_was_kept(tmp_path,
     assert len(lost) == 1 and lost[0].levelno == logging.WARNING
 
 
+def test_connection_failures_are_named():
+    import ssl
+
+    from protego_cps.bridge.mqtt import connect_failure
+
+    mismatch = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    mismatch.verify_message = "Hostname mismatch, certificate is not valid for 'broker'."
+    assert connect_failure(mismatch) == (
+        "certificate",
+        "the broker's certificate was not accepted: Hostname mismatch, certificate is not "
+        "valid for 'broker'.",
+    )
+    assert connect_failure(ssl.SSLError(1, "boom"))[0] == "tls"
+    assert connect_failure(socket.gaierror(-2, "Name or service not known")) == (
+        "name_resolution",
+        "the host name does not resolve: Name or service not known",
+    )
+    assert connect_failure(ConnectionRefusedError(111, "Connection refused"))[0] == "refused"
+    assert connect_failure(TimeoutError())[0] == "timeout"
+    assert connect_failure(OSError(113, "No route to host")) == ("network", "No route to host")
+    assert connect_failure(None)[0] == "unknown"
+
+
+def test_a_lasting_connection_failure_is_logged_at_a_low_rate(tmp_path, caplog, monkeypatch):
+    from protego_cps.bridge import mqtt as module
+
+    bridge, client = _bridge(tmp_path, [], FakeProducer())
+    now = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+
+    def fail(error):
+        try:
+            raise error
+        except OSError:
+            bridge._on_connect_fail(client, None)
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(5):
+            fail(ConnectionRefusedError(111, "Connection refused"))
+            now[0] += 10
+        assert caplog.text.count("Cannot connect") == 1
+        fail(socket.gaierror(-2, "Name or service not known"))
+        assert caplog.text.count("Cannot connect") == 2
+        now[0] += module.FAILURE_LOG_SECONDS
+        fail(socket.gaierror(-2, "Name or service not known"))
+        assert caplog.text.count("Cannot connect") == 3
+    assert metrics.BRIDGE_CONNECT_FAILURES.value(bridge="mqtt", reason="refused") == 5
+    assert metrics.BRIDGE_CONNECT_FAILURES.value(bridge="mqtt", reason="name_resolution") == 2
+
+
+def test_a_requested_stop_is_not_reported_as_a_lost_connection(tmp_path, caplog):
+    bridge, client = _bridge(tmp_path, [], FakeProducer())
+    with caplog.at_level(logging.INFO):
+        bridge._stopping.set()
+        bridge._on_disconnect(client, None, None, "Normal disconnection")
+    assert "reconnecting" not in caplog.text and "(stopping)" in caplog.text
+
+
 def test_bridge_status():
     class Bridge:
         connected = threading.Event()
@@ -414,7 +473,7 @@ def _real_mapping(tmp_path, port_variable, protocol="5", client_id=None, **broke
     directory = _broker_dir()
     data = {
         "broker": {
-            "host": os.environ["TEST_MQTT_HOST"],
+            "host": os.environ.get("TEST_MQTT_HOST_OVERRIDE") or os.environ["TEST_MQTT_HOST"],
             "port": int(os.environ[port_variable]),
             "protocol": protocol,
             "client_id": client_id or f"bridge-{os.getpid()}-{time.monotonic_ns()}",
@@ -521,7 +580,7 @@ def test_bridging_with_a_client_certificate(tmp_path):
 
 
 @pytest.mark.integration
-def test_a_broker_certificate_from_another_ca_is_refused(tmp_path):
+def test_a_broker_certificate_from_another_ca_is_refused(tmp_path, caplog):
     mapping = _real_mapping(
         tmp_path,
         "TEST_MQTT_TLS_PORT",
@@ -529,8 +588,68 @@ def test_a_broker_certificate_from_another_ca_is_refused(tmp_path):
         username="bridge",
         password_file="set below",
     )
-    connected, producer, _ = asyncio.run(_bridge_messages(mapping, [], 0, timeout=4.0))
+    with caplog.at_level(logging.INFO):
+        connected, producer, _ = asyncio.run(_bridge_messages(mapping, [], 0, timeout=4.0))
     assert not connected and producer.sent == []
+    # Issue #132: said once, with the cause, however often it is retried.
+    failures = [r.getMessage() for r in caplog.records if "Cannot connect" in r.getMessage()]
+    assert len(failures) == 1
+    assert "the broker's certificate was not accepted" in failures[0]
+    assert metrics.BRIDGE_CONNECT_FAILURES.value(bridge="mqtt", reason="certificate") >= 1
+    # Stopping is not reported as a lost connection.
+    assert "reconnecting" not in caplog.text
+
+
+@pytest.mark.integration
+def test_a_broker_certificate_for_another_host_name_is_refused(tmp_path, caplog, monkeypatch):
+    real = socket.getaddrinfo
+
+    def resolve(host, *args, **kwargs):
+        # A name the broker's certificate does not carry, at the broker's address.
+        return real(
+            os.environ["TEST_MQTT_HOST"] if host == "broker.test" else host, *args, **kwargs
+        )
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setenv("TEST_MQTT_HOST_OVERRIDE", "broker.test")
+    mapping = _real_mapping(
+        tmp_path,
+        "TEST_MQTT_TLS_PORT",
+        tls={"ca_file": "test-ca.pem"},
+        username="bridge",
+        password_file="set below",
+    )
+    with caplog.at_level(logging.WARNING):
+        connected, _, _ = asyncio.run(_bridge_messages(mapping, [], 0, timeout=4.0))
+    assert not connected
+    failures = [r.getMessage() for r in caplog.records if "Cannot connect" in r.getMessage()]
+    assert len(failures) == 1 and "broker.test" in failures[0]
+    assert "certificate was not accepted" in failures[0] and "ostname" in failures[0]
+    assert metrics.BRIDGE_CONNECT_FAILURES.value(bridge="mqtt", reason="certificate") >= 1
+
+
+@pytest.mark.integration
+def test_nothing_listening_is_said_once_and_counted(tmp_path, caplog):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    os.environ["TEST_MQTT_CLOSED_PORT"] = str(port)
+    try:
+        mapping = _real_mapping(
+            tmp_path,
+            "TEST_MQTT_CLOSED_PORT",
+            insecure_plaintext=True,
+            username="bridge",
+            password_file="set below",
+        )
+    finally:
+        del os.environ["TEST_MQTT_CLOSED_PORT"]
+    with caplog.at_level(logging.WARNING):
+        connected, _, _ = asyncio.run(_bridge_messages(mapping, [], 0, timeout=4.0))
+    assert not connected
+    failures = [r.getMessage() for r in caplog.records if "Cannot connect" in r.getMessage()]
+    assert len(failures) == 1 and "connection refused" in failures[0]
+    assert metrics.BRIDGE_CONNECT_FAILURES.value(bridge="mqtt", reason="refused") >= 2
 
 
 @pytest.mark.integration

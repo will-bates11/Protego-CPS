@@ -838,7 +838,19 @@ Known so far:
 
 When the bridge reconnects without restarting, it logs how long it was away, and a warning if the broker did not keep its session, in which case the messages published meanwhile were not delivered. A bridge that restarts cannot know how long it was down; compare with the silence of its sources (see "Sources that go silent") and with `protego_bridge_last_produced_timestamp_seconds`.
 
-Status endpoints (`STATUS_PORT`): `/readyz` is ready while the bridge is connected to the broker (`mqtt_connected`) and its Kafka producer is started (`kafka_producer`). Metrics: `protego_bridge_messages_total{bridge, outcome}` (`produced`, or the reason a message was dropped), `protego_bridge_connected{bridge}` and `protego_bridge_last_produced_timestamp_seconds{bridge}`; alert when the last one gets old.
+Status endpoints (`STATUS_PORT`): `/readyz` is ready while the bridge is connected to the broker (`mqtt_connected`) and its Kafka producer is started (`kafka_producer`). Metrics: `protego_bridge_messages_total{bridge, outcome}` (`produced`, or the reason a message was dropped), `protego_bridge_connected{bridge}`, `protego_bridge_connect_failures_total{bridge, reason}` and `protego_bridge_last_produced_timestamp_seconds{bridge}`; alert when the last one gets old.
+
+When the bridge is not connected, its log says why:
+
+| Message | Meaning |
+|---|---|
+| `Cannot connect to MQTT broker host:port: the broker's certificate was not accepted: <OpenSSL's reason>; retrying` | TLS verification failed (reason `certificate`): for example `Hostname mismatch, certificate is not valid for 'host'.` when `broker.host` is not a name in the certificate, `self-signed certificate in certificate chain` or `unable to get local issuer certificate` when `tls.ca_file` is not the CA that issued it, `certificate has expired` |
+| `... TLS handshake failed: <reason>; retrying` | Another TLS failure (`tls`): no common protocol version, a client certificate the broker refused, a port that does not speak TLS |
+| `... connection refused; retrying`, `... the host name does not resolve: ...`, `... connection timed out` | Nothing listens there, a wrong name, or no route (`refused`, `name_resolution`, `timeout`; other socket errors are `network`) |
+| `MQTT broker refused the connection: Not authorized` (ERROR) | The broker answered and refused the user name, password or client id |
+| `Disconnected from MQTT broker (<reason>); reconnecting` | An established connection was lost |
+
+A failed attempt is retried with a growing delay, up to a minute. It is logged on the first failure, when the reason changes, and every five minutes while it lasts, and counted every time. A bridge that is stopping logs `Disconnected from MQTT broker (stopping)` at INFO.
 
 On the broker, give the bridge's user subscribe rights to its topic filters only (no publish rights), and on Kafka, write rights to its topics only (see "Binding sources to producers").
 

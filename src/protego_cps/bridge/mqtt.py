@@ -27,7 +27,9 @@ import asyncio
 import concurrent.futures
 import json
 import logging
+import socket
 import ssl
+import sys
 import threading
 import time
 from collections import Counter
@@ -46,6 +48,8 @@ BRIDGE = "mqtt"
 QUEUE_SIZE = 1000
 # Records produced to Kafka together, then acknowledged in order.
 BATCH_SIZE = 200
+# While connecting keeps failing for the same reason, it is logged this often.
+FAILURE_LOG_SECONDS = 300.0
 
 
 def tls_context(mapping: MqttMapping) -> ssl.SSLContext:
@@ -96,6 +100,30 @@ def create_client(mapping: MqttMapping, on_connect, on_disconnect, on_message):
     return client
 
 
+def connect_failure(error: BaseException | None) -> tuple[str, str]:
+    """
+    Why a connection attempt failed, for the log and the metric.
+    :return: (reason label, description). The description comes from the
+        operating system or OpenSSL and holds no credentials.
+    """
+    if isinstance(error, ssl.SSLCertVerificationError):
+        detail = getattr(error, "verify_message", None) or "verification failed"
+        return "certificate", f"the broker's certificate was not accepted: {detail}"
+    if isinstance(error, ssl.SSLError):
+        # Not every SSLError carries OpenSSL's reason.
+        reason = getattr(error, "reason", None) or type(error).__name__
+        return "tls", f"TLS handshake failed: {reason}"
+    if isinstance(error, socket.gaierror):
+        return "name_resolution", f"the host name does not resolve: {error.strerror}"
+    if isinstance(error, ConnectionRefusedError):
+        return "refused", "connection refused"
+    if isinstance(error, TimeoutError):
+        return "timeout", "connection timed out"
+    if isinstance(error, OSError):
+        return "network", error.strerror or type(error).__name__
+    return "unknown", "no reason given"
+
+
 class MqttBridge:
     """
     :param producer: A started aiokafka producer (or one with its send and
@@ -129,6 +157,8 @@ class MqttBridge:
         # has been connected before (see _on_connect).
         self._disconnected_at: float | None = None
         self._connected_before = False
+        # The last connection failure logged, and when (see _on_connect_fail).
+        self._failure_logged: tuple[str, float] | None = None
 
     # MQTT network thread
 
@@ -137,6 +167,7 @@ class MqttBridge:
             logger.error("MQTT broker refused the connection: %s", reason_code)
             return
         self.connected.set()
+        self._failure_logged = None
         metrics.BRIDGE_CONNECTED.set(1, bridge=BRIDGE)
         logger.info(
             "Connected to MQTT broker %s:%d (session %s)",
@@ -164,7 +195,34 @@ class MqttBridge:
         self.connected.clear()
         self._disconnected_at = time.monotonic()
         metrics.BRIDGE_CONNECTED.set(0, bridge=BRIDGE)
-        logger.warning("Disconnected from MQTT broker (%s); reconnecting", reason_code)
+        if self._stopping.is_set():
+            logger.info("Disconnected from MQTT broker (stopping)")
+        else:
+            logger.warning("Disconnected from MQTT broker (%s); reconnecting", reason_code)
+
+    def _on_connect_fail(self, client, userdata):
+        """
+        A connection attempt failed before the broker answered: its certificate
+        was not accepted, nothing listens there, the name does not resolve.
+        paho retries with backoff and says nothing, so say why here: on the
+        first failure, when the reason changes, and every FAILURE_LOG_SECONDS
+        while it lasts.
+        """
+        # paho calls this while handling the socket's exception.
+        reason, description = connect_failure(sys.exception())
+        metrics.BRIDGE_CONNECT_FAILURES.inc(bridge=BRIDGE, reason=reason)
+        now = time.monotonic()
+        logged = self._failure_logged
+        if logged is not None and logged[0] == description:
+            if now - logged[1] < FAILURE_LOG_SECONDS:
+                return
+        self._failure_logged = (description, now)
+        logger.warning(
+            "Cannot connect to MQTT broker %s:%d: %s; retrying",
+            self.mapping.broker.host,
+            self.mapping.broker.port,
+            description,
+        )
 
     def _on_message(self, client, userdata, message):
         loop, queue = self._loop, self._queue
@@ -262,6 +320,7 @@ class MqttBridge:
             self.mapping, self._on_connect, self._on_disconnect, self._on_message
         )
         self._client = client
+        client.on_connect_fail = self._on_connect_fail
         client.loop_start()
         try:
             while True:
