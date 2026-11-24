@@ -878,6 +878,36 @@ A failed attempt is retried with a growing delay, up to a minute. It is logged o
 
 On the broker, give the bridge's user subscribe rights to its topic filters only (no publish rights), and on Kafka, write rights to its topics only (see "Binding sources to producers").
 
+#### In the compose stack
+
+`docker-compose.bridge.yml` adds the bridge to the compose stack as the service `mqtt-bridge`. It is opt-in, like the monitoring override; without the file the stack is unchanged.
+
+```bash
+# A directory with mapping.json and what it names (the broker's CA, a password
+# file, a client certificate), readable by uid 10001. Start from the example:
+mkdir bridge && cp examples/mqtt-bridge/mapping.json bridge/
+# Edit bridge/mapping.json; paths in it are inside the container, under /app/bridge
+echo 'MQTT_BRIDGE_CONFIG_DIR=./bridge' >> .env
+
+docker compose -f docker-compose.yml -f docker-compose.bridge.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.bridge.yml logs -f mqtt-bridge
+```
+
+- `MQTT_BRIDGE_CONFIG_DIR` is an absolute path, or one starting with `./`; it is mounted read-only at `/app/bridge`, and the bridge reads `/app/bridge/mapping.json`.
+- The service is built from the same Dockerfile with `REQUIREMENTS=requirements-mqtt.txt`, runs with the hardening of the other application services (see "Container hardening"), has a memory limit of 512 MB, the image's health check (`protego-cps-health --service`, healthy while it is connected to the broker and to Kafka) and `restart: unless-stopped`, which is what brings it back after it exits because Kafka failed. It has no database credentials.
+- It produces to the layers' topics of the stack (`KAFKA_TOPIC_*`). To bind its sources to a topic of its own (see "Binding sources to producers"), give the subscriptions a `kafka_topic` and list that topic in the `SOURCE_TOPICS_FILE` of the ingestion service; a bridge is exactly the kind of producer that is for.
+- With `docker-compose.tls.yml`, add `docker-compose.bridge.tls.yml` after the two: it gives the bridge the Kafka client settings of the other services.
+- With `docker-compose.monitoring.yml`, add `docker-compose.bridge.monitoring.yml`: the bridge's status endpoint moves to the monitoring network, and Prometheus scrapes it as the job `protego-bridge` (`protego_bridge_*`).
+
+All together, with `COMPOSE_FILE` in `.env` so that every compose command uses the same files:
+
+```bash
+COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml:docker-compose.monitoring.yml:docker-compose.bridge.yml:docker-compose.bridge.tls.yml:docker-compose.bridge.monitoring.yml
+COMPOSE_ENV_FILES=.env,certs/tls.env
+```
+
+Checked on a running stack against an Eclipse Mosquitto broker with TLS and a password: without the other overrides, five published messages were stored as records of five sources and the bridge was healthy; with the TLS and monitoring overrides together, the records were stored over SASL_SSL and Prometheus scraped the bridge.
+
 Not supported yet: one reading per message (a topic per tag, which needs combining several messages into one record) and Sparkplug B payloads (#117).
 
 ## Detection models

@@ -1,0 +1,8 @@
+# Scrapes the MQTT bridge (docker-compose.bridge.monitoring.yml).
+scrape_configs:
+  - job_name: protego-bridge
+    dns_sd_configs:
+      - names: ["mqtt-bridge-status"]
+        type: A
+        port: 8000
+        refresh_interval: 30s
