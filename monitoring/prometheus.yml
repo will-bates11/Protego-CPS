@@ -4,6 +4,10 @@ global:
   scrape_interval: 30s
   scrape_timeout: 10s
 
+# Further jobs, mounted by other override files (the MQTT bridge's).
+scrape_config_files:
+  - /etc/prometheus/scrape/*.yml
+
 scrape_configs:
   # Every container behind each alias is a target of its own, so replicas
   # started with --scale are all scraped; "instance" is its address.

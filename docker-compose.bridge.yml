@@ -1,0 +1,59 @@
+# The MQTT bridge for the compose stack (issue #133). Optional:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.bridge.yml up -d
+#
+# (or add it to COMPOSE_FILE in .env). It builds the image variant with the
+# MQTT client (requirements-mqtt.txt) and runs `protego-cps-bridge mqtt` with
+# the mapping file in MQTT_BRIDGE_CONFIG_DIR, which also holds whatever the
+# mapping names: the broker's CA, a password file, a client certificate. The
+# directory (an absolute path, or one starting with ./) is mounted read-only
+# and must be readable by uid 10001. See
+# "Bridges from OT sources" in DEPLOYMENT.md, and examples/mqtt-bridge.
+#
+# The bridge has no database credentials and joins no network but the
+# stack's. With docker-compose.tls.yml add docker-compose.bridge.tls.yml, and
+# with docker-compose.monitoring.yml add docker-compose.bridge.monitoring.yml.
+services:
+  mqtt-bridge:
+    build:
+      context: .
+      args:
+        REQUIREMENTS: requirements-mqtt.txt
+    image: protego-cps-bridge:local
+    command: ["protego-cps-bridge", "mqtt", "--mapping", "/app/bridge/mapping.json"]
+    # As the application services of docker-compose.yml (see "Container
+    # hardening" in DEPLOYMENT.md).
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      # The bridge never connects to the database.
+      DB_MOCK: "true"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC_SENSOR: ${KAFKA_TOPIC_SENSOR:-sensor_data}
+      KAFKA_TOPIC_NETWORK: ${KAFKA_TOPIC_NETWORK:-network_data}
+      KAFKA_TOPIC_APP: ${KAFKA_TOPIC_APP:-app_data}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FILE: ""
+      STATUS_BIND: 127.0.0.1
+      STATUS_PORT: 8000
+    volumes:
+      - ${MQTT_BRIDGE_CONFIG_DIR:?Set MQTT_BRIDGE_CONFIG_DIR to the directory with mapping.json}:/app/bridge:ro
+    healthcheck:
+      test: ["CMD", "protego-cps-health", "--service"]
+      interval: 30s
+      timeout: 15s
+      start_period: 30s
+      retries: 3
+    # The bridge exits with status 1 when producing to Kafka fails.
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          pids: 256

@@ -1,0 +1,20 @@
+# The MQTT bridge with the TLS stack: the Kafka client settings the other
+# services get from docker-compose.tls.yml. Use it after that file and
+# docker-compose.bridge.yml:
+#
+#   docker compose --env-file .env --env-file certs/tls.env \
+#     -f docker-compose.yml -f docker-compose.tls.yml \
+#     -f docker-compose.bridge.yml -f docker-compose.bridge.tls.yml up -d
+services:
+  mqtt-bridge:
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_SECURITY_PROTOCOL: SASL_SSL
+      KAFKA_SSL_CAFILE: /etc/protego/certs/ca.pem
+      KAFKA_SASL_MECHANISM: SCRAM-SHA-512
+      KAFKA_SASL_USERNAME: protego
+      KAFKA_SASL_PASSWORD: ${KAFKA_SASL_PASSWORD:?Run scripts/gen-dev-certs.sh and pass --env-file certs/tls.env}
+    volumes:
+      - ./certs/ca.pem:/etc/protego/certs/ca.pem:ro

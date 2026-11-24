@@ -1,0 +1,15 @@
+# The MQTT bridge with the monitoring stack: its status endpoint on the
+# monitoring network, and a scrape job for it. Use it after
+# docker-compose.monitoring.yml and docker-compose.bridge.yml.
+services:
+  mqtt-bridge:
+    environment:
+      STATUS_BIND: facing:mqtt-bridge-status
+    networks:
+      default:
+      monitoring:
+        aliases: [mqtt-bridge-status]
+
+  prometheus:
+    volumes:
+      - ./monitoring/scrape/bridge.yml:/etc/prometheus/scrape/bridge.yml:ro

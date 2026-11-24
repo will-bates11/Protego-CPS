@@ -1,0 +1,20 @@
+{
+  "broker": {
+    "host": "mqtt.plant.example",
+    "port": 8883,
+    "protocol": "5",
+    "client_id": "protego-bridge",
+    "tls": {"ca_file": "/app/bridge/broker-ca.pem"},
+    "username": "protego-bridge",
+    "password_file": "/app/bridge/password"
+  },
+  "subscriptions": [
+    {
+      "topic": "plant/+/process",
+      "layer": "sensor",
+      "source_id": {"topic_level": 1},
+      "fields": {"sensor_1": "temperature", "sensor_2": "pressure", "sensor_3": "flow"},
+      "timestamp": {"path": "ts", "format": "epoch_ms"}
+    }
+  ]
+}
