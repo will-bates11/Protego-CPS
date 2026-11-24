@@ -45,6 +45,7 @@ from protego_cps.detection.model_set import ModelSet
 from protego_cps.detection.service import CHECKPOINT_SCOPE
 from protego_cps.detection.shards import LEAD_SHARD, SHARDS
 from protego_cps.layers import LAYERS
+from protego_cps.logging_setup import shard_context
 from protego_cps.storage import LeaseLost
 
 logger = logging.getLogger(__name__)
@@ -292,23 +293,58 @@ class ShardedDetection:
             if held.get(shard) != self.services[shard].fencing:
                 # Lost, or claimed again after expiring: its state may be stale.
                 del self.services[shard]
+        started = []
         for shard, fencing in sorted(held.items()):
             if shard not in self.services:
                 self.services[shard] = self.make_service(self.models, shard, fencing, self.activity)
+                started.append(shard)
         findings: list[dict[str, Any]] = []
         more = False
         for shard in sorted(self.services):
             service = self.services[shard]
             try:
-                batch, waiting = service.run_cycle()
+                # Every line the shard's detection logs names the shard.
+                with shard_context(shard):
+                    batch, waiting = service.run_cycle()
             except LeaseLost:
                 self._drop(shard, service.fencing)
                 continue
             findings.extend(batch)
             more = more or waiting
+        self._report_started(started)
         self._release_excess()
         self._report_gauges()
         return findings, more
+
+    def _report_started(self, started: list[int]) -> None:
+        """
+        One line for the shards this instance began to detect in this cycle,
+        naming only those that had something to resume; each shard's own lines
+        about resuming are at DEBUG.
+        """
+        if not started:
+            return
+        resumed = {
+            shard: self.services[shard].resumed
+            for shard in started
+            if shard in self.services and self.services[shard].resumed
+        }
+        notable = []
+        for shard, found in sorted(resumed.items()):
+            parts = []
+            if found.get("silent"):
+                parts.append(f"{found['silent']} source layer(s) silent")
+            if found.get("rescored"):
+                parts.append(f"{found['rescored']} records of open windows scored again")
+            if parts:
+                notable.append(f"shard {shard} ({', '.join(parts)})")
+        logger.info(
+            "Detecting %d more shard(s): %s; %d resumed from a checkpoint%s",
+            len(started),
+            ", ".join(str(s) for s in started),
+            len(resumed),
+            ": " + "; ".join(notable) if notable else "",
+        )
 
     def _drop(self, shard: int, fencing: int) -> None:
         del self.services[shard]

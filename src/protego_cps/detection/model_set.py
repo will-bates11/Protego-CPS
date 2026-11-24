@@ -112,6 +112,9 @@ class ModelSet:
         # Unreadable models already logged and counted: {key: (manifest mtime, reason)}.
         self._reported_unreadable: dict[tuple[str, str | None], tuple[int | None, str]] = {}
         self._waiting_logged = False
+        # (layer, model generation) whose first readings outside the training
+        # range were noted in the log: once per instance, not once per shard.
+        self.outside_noted: set[tuple[str, int]] = set()
         # How often the files of the models in use are hashed again (seconds;
         # 0: only when their size or modification time changes).
         self.verify_interval = verify_interval

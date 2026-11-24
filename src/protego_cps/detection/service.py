@@ -281,6 +281,9 @@ class DetectionService:
         self._monotonic = monotonic
         self._saved_checkpoint: dict[str, Any] | None = None
         self._from_findings: dict[str, Any] | None = None
+        # What a start from a checkpoint found, for the instance's one summary
+        # line when this is one of its shards (see ShardedDetection).
+        self.resumed: dict[str, int] = {}
         # Records that could not be scored since the last cycle's findings, per layer.
         self._scoring_failures: dict[str, dict[str, Any]] = {}
         # Findings recovered from a checkpoint saved with other window settings.
@@ -294,9 +297,6 @@ class DetectionService:
         self._busy_warned = False
         # Layers already warned about coarsely reported readings (see _report_rounding).
         self._rounding_warned: set[str] = set()
-        # Layers already told about readings outside the training range, since
-        # their models were last loaded.
-        self._outside_warned: set[str] = set()
         # Per layer, which sources keep running outside the training range.
         self._outside_share = {
             layer: OutsideShare(training_range_warn_minutes * 60.0, training_range_warn_share)
@@ -342,8 +342,8 @@ class DetectionService:
             # Never score records the model was trained on.
             self._trained_until[layer] = self.models.trained_until[layer]
             self.watermarks[layer] = max(self.watermarks[layer], self._trained_until[layer])
-            # A new model may cover what the previous one did not: start afresh.
-            self._outside_warned.discard(layer)
+            # A new model may cover what the previous one did not: start afresh
+            # (the note in the log is per model generation, see _report_outside).
             self._outside_share[layer].reset()
             self._gauge(metrics.SOURCES_OUTSIDE_TRAINING, 0, layer=layer)
         return ready
@@ -836,7 +836,9 @@ class DetectionService:
         outside = int(flagged.sum())
         if outside:
             metrics.OUTSIDE_TRAINING.inc(outside, layer=layer)
-        if outside and layer not in self._outside_warned:
+        # Once per layer and loaded model, for the whole instance.
+        noted = (layer, self.models.generations.get((layer, None), 0))
+        if outside and noted not in self.models.outside_noted:
             logger.info(
                 "%d of %d %s records had readings outside the range the model was trained on; "
                 "a source is warned about when this lasts (TRAINING_RANGE_WARN_SHARE, "
@@ -845,7 +847,7 @@ class DetectionService:
                 len(scored),
                 layer,
             )
-            self._outside_warned.add(layer)
+            self.models.outside_noted.add(noted)
         sources = (
             scored["source_id"].fillna(DEFAULT_SOURCE_ID)
             if "source_id" in scored
@@ -987,6 +989,14 @@ class DetectionService:
                 return self._started_from_findings(start)
         return None
 
+    def _note(self, message, *args):
+        """
+        A line about resuming: INFO for a single service. A shard's is DEBUG,
+        since an instance resumes up to 16 of them at once, most with nothing
+        to say, and logs one summary for all (see ShardedDetection).
+        """
+        logger.log(logging.INFO if self.shard is None else logging.DEBUG, message, *args)
+
     def _restore(self):
         """
         Resume from the saved checkpoint, once the models are loaded.
@@ -1082,7 +1092,8 @@ class DetectionService:
                     if records.empty:
                         continue
                 self._absorb(layer, records, count=False)
-        logger.info(
+        self.resumed["rescored"] = rebuilt
+        self._note(
             "Resumed from checkpoint: watermarks %s, last evaluated window %s, "
             "%d records of open windows scored again",
             self.watermarks,
@@ -1117,7 +1128,7 @@ class DetectionService:
                 shard=self.shard,
             )
             gate.seed(self._sources(latest))
-        logger.info(
+        self._note(
             "No saved known sources: took the %d sources of the records stored so far as "
             "known, in %.2fs",
             len(gate),
@@ -1129,13 +1140,14 @@ class DetectionService:
         if self._silence is None:
             return
         if "silence" not in state:
-            logger.info("No saved silence tracking; every source is learned again")
+            self._note("No saved silence tracking; every source is learned again")
             return
         if self._silence.restore(state["silence"]):
             silent = {layer: self._silence.silent(layer) for layer in LAYERS}
             for layer, count in silent.items():
                 self._gauge(metrics.SOURCES_SILENT, count, layer=layer)
-            logger.info("Resumed silence tracking: sources silent now %s", silent)
+            self.resumed["silent"] = sum(silent.values())
+            self._note("Resumed silence tracking: sources silent now %s", silent)
 
     def _rebuild_repeats(self, before):
         """
@@ -1178,7 +1190,7 @@ class DetectionService:
                 self._follow_repeats(layer, records)
             restored.append(f"{layer}: {count} records")
         if restored:
-            logger.info(
+            self._note(
                 "Restored replay check memory (%s) in %.2fs",
                 "; ".join(restored),
                 time.monotonic() - started,
@@ -1266,7 +1278,7 @@ class DetectionService:
                     f"{name}: {tail['source_id'].nunique()} sources, {len(tail)} records"
                 )
         if restored:
-            logger.info(
+            self._note(
                 "Restored history features (%s) in %.2fs",
                 "; ".join(restored),
                 time.monotonic() - started,
