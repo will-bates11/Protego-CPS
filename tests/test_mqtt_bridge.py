@@ -460,6 +460,46 @@ def test_bridge_status():
     assert status.ready() and status.feed_lost() == [] and status.shards() is None
 
 
+def test_the_bridge_serves_its_status_endpoints_over_http():
+    """
+    The status server asks its status object for everything a readiness
+    report holds; a bridge has no models, feeds or shards, and must still
+    answer. (/readyz raised here after #129 added models_altered.)
+    """
+    import json
+    import urllib.error
+    import urllib.request
+
+    from protego_cps.status_server import start_status_server
+
+    class Bridge:
+        connected = threading.Event()
+
+    def get(path):
+        try:
+            with urllib.request.urlopen(f"{base}{path}", timeout=5) as response:
+                return response.status, response.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    server = start_status_server(BridgeStatus(Bridge(), lambda: True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert get("/healthz")[0] == 200
+        code, body = get("/readyz")
+        assert code == 503 and json.loads(body)["checks"]["mqtt_connected"] is False
+        Bridge.connected.set()
+        code, body = get("/readyz")
+        report = json.loads(body)
+        assert code == 200 and report["status"] == "ready"
+        assert report["feed_lost"] == [] and "models_altered" not in report
+        assert "shards" not in report
+        assert get("/metrics")[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # A real broker
 
 
