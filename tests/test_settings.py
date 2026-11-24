@@ -536,3 +536,12 @@ def test_invalid_replay_tolerance_rejected(value):
 def test_invalid_replay_long_hours_rejected(value):
     with pytest.raises(ConfigError, match="REPLAY_LONG_HOURS"):
         load(DB_MOCK="true", REPLAY_LONG_HOURS=value)
+
+
+def test_model_verify_interval_setting():
+    assert load(DB_MOCK="true").service["model_verify_interval_seconds"] == 300
+    zero = load(DB_MOCK="true", MODEL_VERIFY_INTERVAL_SECONDS="0")
+    assert zero.service["model_verify_interval_seconds"] == 0
+    for value in ("-1", "86401", "soon"):
+        with pytest.raises(ValueError, match="MODEL_VERIFY_INTERVAL_SECONDS"):
+            load(DB_MOCK="true", MODEL_VERIFY_INTERVAL_SECONDS=value)

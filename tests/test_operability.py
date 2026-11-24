@@ -131,6 +131,18 @@ def test_status_endpoints(status_server):
     assert _get(status_server + "/nope")[0] == 404
 
 
+def test_readiness_is_degraded_while_a_model_file_is_altered(status_server):
+    _all_ready(ingest=False)
+    metrics.MODEL_FILE_ALTERED.set(1, layer="network")
+    code, _, body = _get(status_server + "/readyz")
+    report = json.loads(body)
+    assert code == 200 and report["status"] == "degraded"
+    assert report["models_altered"] == ["network"]
+    metrics.MODEL_FILE_ALTERED.set(0, layer="network")
+    report = json.loads(_get(status_server + "/readyz")[2])
+    assert report["status"] == "ready" and "models_altered" not in report
+
+
 def test_status_server_rejects_other_methods(status_server):
     request = urllib.request.Request(status_server + "/healthz", data=b"x", method="POST")
     with pytest.raises(urllib.error.HTTPError) as info:

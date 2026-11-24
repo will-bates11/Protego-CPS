@@ -86,6 +86,12 @@ class ServiceStatus:
             return []
         return [layer for layer in LAYERS if 1 in metrics.FEED_LOST.matching(layer=layer)]
 
+    def models_altered(self):
+        """Layers with a model file changed on disk after it was verified (detection only)."""
+        if not self.detect:
+            return []
+        return [layer for layer in LAYERS if metrics.MODEL_FILE_ALTERED.value(layer=layer)]
+
     def shards(self):
         """Shards detected here and shards nobody detects (sharded detection only)."""
         if not (self.detect and self.lease_seconds):
@@ -123,8 +129,11 @@ def _handler(status):
                 checks = status.checks()
                 ready = all(checks.values())
                 lost = status.feed_lost()
-                state = ("degraded" if lost else "ready") if ready else "not_ready"
+                altered = status.models_altered()
+                state = ("degraded" if lost or altered else "ready") if ready else "not_ready"
                 report = {"status": state, "checks": checks, "feed_lost": lost}
+                if altered:
+                    report["models_altered"] = altered
                 shards = status.shards()
                 if shards is not None:
                     report["shards"] = shards

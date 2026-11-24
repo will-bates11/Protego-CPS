@@ -7,8 +7,10 @@ is verified and loaded once, and a model replaced or revoked changes for all
 of them at once. A single service makes its own.
 """
 
+import hashlib
 import logging
 import os
+import time
 from typing import Any
 
 import pandas as pd
@@ -23,12 +25,47 @@ from protego_cps.detection.anomaly_detection import (
     load_layer_model,
     manifest_path,
     model_path,
+    read_manifest,
 )
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import DEFAULTS, model_features, separate_classes
 from protego_cps.layers import LAYERS
 
 logger = logging.getLogger(__name__)
+
+# Default for MODEL_VERIFY_INTERVAL_SECONDS.
+VERIFY_INTERVAL_SECONDS = 300.0
+# A changed model file is reported when its manifest has not followed after this long.
+ALTERED_GRACE_SECONDS = 5.0
+# While a model file stays altered, it is logged again this often.
+ALTERED_LOG_SECONDS = 600.0
+PENDING, ALTERED = "pending", "altered"
+
+
+def _name(key):
+    layer, device_class = key
+    return layer if device_class is None else f"{layer} ({device_class})"
+
+
+def _file_stat(path):
+    """(size, modification time) of a file, or None when it cannot be looked at."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _sha256(path):
+    """SHA-256 of a model file, or None when it cannot be read."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                digest.update(block)
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 class ModelSet:
@@ -42,7 +79,13 @@ class ModelSet:
     """
 
     def __init__(
-        self, model_dir, trusted_keys, classifier=None, features=None, class_features=None
+        self,
+        model_dir,
+        trusted_keys,
+        classifier=None,
+        features=None,
+        class_features=None,
+        verify_interval=VERIFY_INTERVAL_SECONDS,
     ):
         self.model_dir = model_dir
         # TrustedKeys: the public keys models must be signed with.
@@ -69,6 +112,12 @@ class ModelSet:
         # Unreadable models already logged and counted: {key: (manifest mtime, reason)}.
         self._reported_unreadable: dict[tuple[str, str | None], tuple[int | None, str]] = {}
         self._waiting_logged = False
+        # How often the files of the models in use are hashed again (seconds;
+        # 0: only when their size or modification time changes).
+        self.verify_interval = verify_interval
+        # The file each model in use was loaded from (see _check_files).
+        self._files: dict[tuple[str, str | None], dict[str, Any]] = {}
+        self._monotonic = time.monotonic
 
     def load(self) -> bool:
         """
@@ -98,6 +147,7 @@ class ModelSet:
         for layer in LAYERS:
             for device_class in self.classifier.classes:
                 self._load_class_model(layer, device_class)
+        self._check_files()
         missing = [layer for layer in LAYERS if not self.layer_ready(layer)]
         ready = not missing
         if not ready and not self._waiting_logged:
@@ -184,6 +234,16 @@ class ModelSet:
             metrics.MODEL_REJECTED.inc(layer=layer, reason=e.reason)
             return None
         self._reported_unreadable.pop(key, None)
+        self._files[key] = {
+            # The hash the signature covers, which the loaded bytes matched.
+            "sha": self._signed_hash(path),
+            "manifest_mtime": mtime,
+            "stat": _file_stat(path),
+            "checked": self._monotonic(),
+            "state": None,
+            "since": 0.0,
+            "logged": 0.0,
+        }
         # Never score records the model was trained on.
         trained_until = bundle.get("train_last_id") or 0
         self.trained_until[layer] = max(self.trained_until[layer], trained_until)
@@ -202,6 +262,87 @@ class ModelSet:
                 name,
             )
         return bundle
+
+    def _check_files(self):
+        """
+        Notice a model file changed in place after it was verified (issue #129).
+
+        A model is loaded again only when its manifest changes, so a model file
+        altered without touching the manifest would go unnoticed until the next
+        restart, which would then refuse it and leave the layer without a
+        model. The file of each model in use is hashed again when its size or
+        modification time changes, and every verify_interval, and compared with
+        what was verified at load. The verified model in memory stays in use
+        either way.
+        """
+        now = self._monotonic()
+        for key, known in list(self._files.items()):
+            layer, device_class = key
+            if device_class is None:
+                in_use = layer in self.bundles
+            else:
+                in_use = (layer, device_class) in self.class_bundles
+            if not in_use:
+                del self._files[key]
+                continue
+            if self._mtimes.get(key) != known["manifest_mtime"]:
+                # A replacement was seen and refused, and reported then.
+                continue
+            path = model_path(self.model_dir, layer, device_class)
+            stat = _file_stat(path)
+            due = bool(self.verify_interval) and now - known["checked"] >= self.verify_interval
+            pending = known["state"] == PENDING and now - known["since"] >= ALTERED_GRACE_SECONDS
+            if stat == known["stat"] and not due and not pending:
+                if known["state"] == ALTERED and now - known["logged"] >= ALTERED_LOG_SECONDS:
+                    self._report_altered(key, known, path, now, again=True)
+                continue
+            known["stat"], known["checked"] = stat, now
+            if _sha256(path) == known["sha"]:
+                if known["state"] == ALTERED:
+                    logger.info(
+                        "The %s model file %s matches its signed manifest again",
+                        _name(key),
+                        path,
+                    )
+                known["state"] = None
+            elif known["state"] is None:
+                # Training writes the model file just before its manifest: give
+                # the manifest a moment to follow before calling it tampering.
+                known["state"], known["since"] = PENDING, now
+            elif known["state"] == PENDING:
+                if now - known["since"] >= ALTERED_GRACE_SECONDS:
+                    known["state"] = ALTERED
+                    metrics.MODEL_REJECTED.inc(layer=layer, reason="model_hash")
+                    self._report_altered(key, known, path, now)
+            elif now - known["logged"] >= ALTERED_LOG_SECONDS:
+                self._report_altered(key, known, path, now, again=True)
+        for layer in LAYERS:
+            altered = sum(
+                1
+                for key, known in self._files.items()
+                if key[0] == layer and known["state"] == ALTERED
+            )
+            metrics.MODEL_FILE_ALTERED.set(altered, layer=layer)
+
+    @staticmethod
+    def _signed_hash(path):
+        try:
+            return str(read_manifest(path).get("model_sha256"))
+        except (ModelIntegrityError, AttributeError):
+            # The manifest changed under us; the next load looks at it again.
+            return _sha256(path)
+
+    def _report_altered(self, key, known, path, now, again=False):
+        known["logged"] = now
+        logger.error(
+            "The %s model file %s %s the signed manifest it was verified against: it was "
+            "changed, removed or made unreadable after loading. The verified model in memory "
+            "stays in use, but a restart would refuse the file and leave the layer without "
+            "a model; restore the file or retrain",
+            _name(key),
+            path,
+            "still does not match" if again else "no longer matches",
+        )
 
     def _unreadable(self, key, mtime, layer, message, reason="unreadable_manifest"):
         """
