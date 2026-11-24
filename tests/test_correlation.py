@@ -56,6 +56,7 @@ def test_all_three_layers_in_one_window_is_high_severity():
         "repeated": 0,
         "beyond_limits": 0,
         "outside_range": 0,
+        "stuck": 0,
         "record_ids": [21, 22],
     }
 

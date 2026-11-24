@@ -223,6 +223,11 @@ RECORDS_OUTSIDE_RANGE = counter(
     "Records with a reading outside the training range of a field with a range alert.",
     ["layer"],
 )
+RECORDS_STUCK = counter(
+    "protego_records_stuck_total",
+    "Records with a field that has held its value for longer than it ever did in training.",
+    ["layer"],
+)
 SOURCES_SILENT = gauge(
     "protego_sources_silent",
     "Sources sending nothing in the layer while records keep arriving from elsewhere.",

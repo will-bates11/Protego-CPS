@@ -14,7 +14,7 @@ from sklearn.ensemble import IsolationForest
 from sklearn.pipeline import Pipeline
 from sklearn.svm import OneClassSVM
 
-from protego_cps.detection import repeats
+from protego_cps.detection import repeats, stuck
 from protego_cps.device_classes import CLASS_NAME
 from protego_cps.feature_config import DEFAULTS, LayerFeatures
 from protego_cps.layers import LAYERS, check_layer
@@ -231,7 +231,8 @@ class ModelMismatchError(Exception):
 # saved before it was recorded have none, and their models report no readings
 # outside it. They may also carry "repeats", the sources whose replayed
 # readings are flagged (see protego_cps.detection.repeats); without it none are.
-# And "training_extent" (see training_extent), which range alerts need.
+# And "training_extent" (see training_extent), which range alerts need, and
+# "stuck", the stuck-value check (see protego_cps.detection.stuck).
 BUNDLE_FORMAT = 3
 MODEL_SUFFIX = ".skops"
 # Model files of earlier versions: pickles, converted by `protego-cps models convert`.
@@ -309,6 +310,7 @@ def train_layer(
     repeat_lookback: int = repeats.DEFAULT_LOOKBACK,
     repeat_long_hours: int = repeats.DEFAULT_LONG_HOURS,
     repeat_tolerance: float | None = repeats.DEFAULT_TOLERANCE,
+    stuck_check: bool = True,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline and save it as a signed bundle.
@@ -325,6 +327,7 @@ def train_layer(
         repeat_lookback=repeat_lookback,
         repeat_long_hours=repeat_long_hours,
         repeat_tolerance=repeat_tolerance,
+        stuck_check=stuck_check,
     )
     save_bundle(bundle, model_path, signer)
     return bundle
@@ -346,6 +349,7 @@ def fit_bundle(
     repeat_lookback: int = repeats.DEFAULT_LOOKBACK,
     repeat_long_hours: int = repeats.DEFAULT_LONG_HOURS,
     repeat_tolerance: float | None = repeats.DEFAULT_TOLERANCE,
+    stuck_check: bool = True,
 ) -> dict[str, Any]:
     """
     Fit a layer's preprocessing and detector pipeline, without saving it.
@@ -359,6 +363,8 @@ def fit_bundle(
         also compared with; 0 compares the last repeat_lookback records only.
     :param repeat_tolerance: Resolution steps within which runs of records match
         an earlier run (see protego_cps.detection.repeats); None leaves runs out.
+    :param stuck_check: Whether to learn the stuck-value check (see
+        protego_cps.detection.stuck).
     :param records: Stored records for the layer (id, timestamp and fields).
     :param detection: DETECTION settings dict.
     :param device_class: The device class the records belong to, or None for
@@ -396,6 +402,8 @@ def fit_bundle(
         bundle["repeats"] = repeats.learn(
             records, list(features.fields), repeat_lookback, repeat_long_hours, repeat_tolerance
         )
+    if stuck_check:
+        bundle["stuck"] = stuck.learn(records, list(features.fields))
     if provenance is not None:
         bundle["provenance"] = provenance
     return bundle
@@ -428,6 +436,8 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
         raise ModelMismatchError(f"{path} has a malformed training extent; retrain", reason)
     if "repeats" in found and not repeats.valid(found["repeats"]):
         raise ModelMismatchError(f"{path} has a malformed repeat check; retrain", reason)
+    if "stuck" in found and not _valid_stuck(found):
+        raise ModelMismatchError(f"{path} has a malformed stuck-value check; retrain", reason)
     trained = found.get("feature_names")
     if trained != expected:
         raise ModelMismatchError(
@@ -435,6 +445,12 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
             f"definition has {_summary(expected)}; retrain with `protego-cps train`",
             reason,
         )
+
+
+def _valid_stuck(metadata):
+    spec = metadata.get("features")
+    fields = spec.get("fields") if isinstance(spec, dict) else None
+    return isinstance(fields, list) and stuck.valid(metadata["stuck"], len(fields))
 
 
 def _valid_range(trained, metadata):

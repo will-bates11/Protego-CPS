@@ -57,6 +57,8 @@ from protego_cps.detection.correlation import correlate
 from protego_cps.detection.dataset_configurations import CONFIGURATIONS
 from protego_cps.detection.etapr import THETA_P, THETA_R, etapr
 from protego_cps.detection.outside_share import BUCKETS, OutsideShare
+from protego_cps.detection.stuck import StuckTracker
+from protego_cps.detection.stuck import learn as learn_stuck
 from protego_cps.device_classes import DeviceClassifier, parse_device_class_file
 from protego_cps.feature_config import DEFAULTS, LayerFeatures, model_features, parse_features
 from protego_cps.processing.features import (
@@ -525,6 +527,57 @@ def evaluate_range_alert(
     return report
 
 
+# The factors the stuck-value check is reported at (see protego_cps.detection.stuck).
+STUCK_FACTORS = (2.0, 3.0)
+
+
+def evaluate_stuck_values(
+    dataset: Dataset, window_seconds: int, factors: tuple[float, ...] = STUCK_FACTORS
+) -> dict[str, Any]:
+    """
+    What the stuck-value check alone would raise, without a model (issue
+    #122): a finding for each window in which a tag has held its value for
+    longer than `factor` times its longest run in training.
+    :return: {"tags": count, "factors": {factor: event metrics, with
+        "normal_stuck", the share of normal readings with a stuck tag}}.
+    """
+    staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
+    features = _definition(varying(dataset.train, staged), None)
+    fields = list(features.fields)
+    learned = learn_stuck(_records(dataset.train, "plant", features), fields)
+    test = dataset.test.reset_index(drop=True)
+    # The test files are later periods of the plant, not the training files of
+    # the same number: under another name they are judged by the largest
+    # ceilings, as one source trained on every training file would be.
+    records = _records(test, "plant-test", features)
+    normal = ~test["attack"].to_numpy(dtype=bool)
+    events = attack_events(test)
+    days = _test_days(test, dataset.interval_seconds)
+    scored = records[["id", "timestamp", "source_id"]].assign(score=0.0)
+    # Only the check makes a window significant: no score is strong.
+    calibration = {"fp_rate": MIN_FP_RATE, "strong_threshold": -np.inf}
+    report: dict[str, Any] = {"tags": len(fields), "factors": {}}
+    for factor in factors:
+        held = np.asarray(
+            StuckTracker().check(LAYER, records, fields, learned, factor).any(axis=1), dtype=bool
+        )
+        scored["is_anomaly"] = held
+        scored["stuck"] = held
+        findings = correlate(
+            {LAYER: scored},
+            window_seconds,
+            1,
+            calibration={LAYER: calibration},
+            alpha=0.0,
+            hop_seconds=window_seconds,
+        )
+        report["factors"][str(factor)] = {
+            "normal_stuck": _share(held[normal]),
+            **event_metrics(findings, events, window_seconds, days),
+        }
+    return report
+
+
 def evaluate_dataset(
     dataset: Dataset,
     detection: dict[str, Any],
@@ -591,4 +644,5 @@ def evaluate_dataset(
             warn_share,
         )
     report["range_alert"] = evaluate_range_alert(dataset, window)
+    report["stuck_values"] = evaluate_stuck_values(dataset, window)
     return report

@@ -305,6 +305,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `REPLAY_LOOKBACK_RECORDS` | How many of a source's previous records `protego-cps train` learns from, and the detection service compares a record with, to flag replayed readings (0-10000; 0 turns it off for models trained with it); see "Replayed readings" | 600 |
 | `REPLAY_LONG_HOURS` | Hours of each source's records, one in 16 kept, that a record is also compared with to flag older replays (0-168; 0 compares the last `REPLAY_LOOKBACK_RECORDS` only); learned by `protego-cps train` with the model. See "Replayed readings" | 24 |
 | `REPLAY_TOLERANCE_STEPS` | Resolution steps within which a run of records matching an earlier run of its source counts as a replayed copy (0-1000; 0 matches exactly only); learned by `protego-cps train` with the model. See "Replayed readings" | 4 |
+| `STUCK_VALUE_FACTOR` | How many times its longest unchanged run in training a field's reading must hold for the detection service to flag it as stuck (1-1000), or 0 to leave the check off. `protego-cps train` learns the runs with every model, so turning it on needs no retraining. See "Stuck values" | 0 |
 | `SILENCE_WINDOWS` | Correlation windows a source must send nothing in a layer, while records keep arriving from other sources or its other layers, to be reported silent (0-1000; 0 turns it off); see "Sources that go silent" | 2 |
 | `FEED_LOSS_WINDOWS` | Correlation windows without any new record of a layer, after it has had some, before the feed of the whole layer is reported lost (0-10000; 0 turns it off); see "Whole layers that stop" | 3 |
 | `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service); 0 keeps everything | 0 |
@@ -475,6 +476,7 @@ Metrics (all prefixed `protego_`):
 | `records_repeated_total` | layer | Records repeating earlier records of their source, singly or as a run (see "Replayed readings"): investigate the sources the warning names |
 | `records_beyond_limits_total` | layer | Records with a reading beyond its field's configured physical limits (see "Physical limits"): a fault or an attack at the sources the warning names |
 | `records_outside_range_total` | layer | Records with a reading outside the training range of a field with a range alert (see "Range alerts"): an attack or a fault at the sources the warning names, or operation the training did not cover |
+| `records_stuck_total` | layer | Records with a field that has held its value for longer than it ever did in training (see "Stuck values"; only with `STUCK_VALUE_FACTOR` set): a frozen sensor or signal at the sources the warning names, or a field that holds still for longer than training showed |
 | `records_late_total` | layer | Records kept with an event time more than one correlation window before ingestion |
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
@@ -542,7 +544,7 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "silent_layers": [],
   "linked_layers": [],
   "linked_findings": [],
-  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "beyond_limits": 0, "outside_range": 0, "record_ids": [1042]}},
+  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "beyond_limits": 0, "outside_range": 0, "stuck": 0, "record_ids": [1042]}},
   "model_versions": {"sensor": "2026-01-01T00:00:05"},
   "model_runs": {"sensor": "3f6c1e..."},
   "incident_id": "9a40d2...",
@@ -1086,6 +1088,34 @@ Changing the definition changes the models' inputs, so retrain afterwards (limit
 
 Choose history features sparingly. `protego-cps evaluate --history` compares per-record features with the mean and standard deviation of the last 20 readings on a sensor, over slow drifts (the process value creeps up by 1.7 standard deviations, so every reading stays plausible) and frozen sensors (one normal reading repeated). Over five seeds with the default (deviation) detector, the per-record model detected none of the 92 drifts and 96 freezes, and the history model detected all of them, with 0.25% of normal readings flagged. Using 10 readings instead of 20 detected fewer (92% of drifts, 71% of freezes). With `DETECTOR=isolation_forest` the history model detected 77% of drifts and 71% of freezes, and adding more history features detected fewer, because every extra feature dilutes Isolation Forest.
 
+### Stuck values
+
+A reading frozen at a normal value (a failed sensor, a held or spoofed signal) stays inside everything a model has seen: values cannot show it, and relations show it only when the other fields move enough meanwhile. Of #119's injected freezes (one tag held for five minutes), no configuration found more than 23% (#122). What does show a freeze is that the field has not changed for longer than it ever did in training. The check is off by default; `STUCK_VALUE_FACTOR=2` (or more) turns it on in the detection service:
+
+- **Training** records, per source and field, the longest run of consecutive records with the same reading, in records and in seconds, and saves them with the model (`stuck`, signed like the other fitted values, and compared by `train --reproduce` as `stuck_identical`). It does so for every model, so turning the check on needs no retraining; a model trained before it carries none and flags nothing. A field that never changes in a source's training records is not judged, and neither is a source with fewer than 100 training records by its own runs. Sources that training did not see are judged by the longest runs over all the sources it did see, and not at all on a field that never changed in one of them. The runs of the 1,000 sources seen most recently are kept.
+- **Detection** flags a record when a field's current run is longer than `STUCK_VALUE_FACTOR` times its longest training run, in records and in seconds, and more than 10 records longer. Both counts must be passed, so a source that reports faster or slower than in training does not trip the check, and the 10 records keep a field that changed with every training record from being stuck after two equal readings. Every further record of the run is flagged, so a freeze is reported for as long as it lasts. Such a record is anomalous whatever the model scores, and a strong anomaly, so it makes its layer significant in its window; the finding's per-layer `stuck` counts such records. `protego_records_stuck_total{layer}` counts them, and each cycle with any logs one warning naming the fields and sources.
+- A missing reading ends a run and is never stuck. A record whose event time is not after its source's latest (delivered twice, or late) neither extends nor ends a run. A record dated ahead therefore holds its source's check off until the clock catches up, which ingestion bounds at five minutes (see `event_times_replaced_total`).
+- After a restart every run starts afresh, so a freeze in progress is reported later than it would have been, never sooner. The service keeps the current run of each field for up to 10,000 sources per layer (24 bytes a field).
+- Cost, when on: following a cycle's records took about 60 microseconds per source in it plus 3 per record (10,000 records of one source with 50 fields: 30 ms; of 10,000 sources with 3 fields: 0.6 s). Off, it costs nothing.
+- Fields that hold their value for longer in normal operation than they did in training can be left out, in `FEATURES_FILE` or a device class's own features: `{"sensor": {"stuck_check": {"except": ["valve_position"]}}}`. Like limits, the definition in force when the service starts applies.
+
+Whether it can be turned on depends on how much training the models had. Measured on the public datasets with the check alone and no model (`protego-cps evaluate --dataset` reports this as `stuck_values`), attacks with a finding and false alarm episodes in the attack-free test data:
+
+| Dataset (training) | factor 2 | factor 3 |
+|---|---|---|
+| HAI 20.07 (6.4 days) | 21 of 38, 0 episodes | 21, 0 |
+| HAI 21.03 (10.7 days) | 17 of 50, 0 | 14, 0 |
+| HAI 22.04 | 6 of 58, 0 | 5, 0 |
+| HAI 23.05 | 2 of 52, 0 | 2, 0 |
+| Tennessee Eastman | 3 of 21, 0 | 3, 0 |
+| SKAB | 1 of 34, 2 | 0, 0 |
+| BATADAL | 7 of 7, 36 | 7, 36 |
+
+- With the whole of HAI's training data, the check raised no false alarm in 17 days of test data and found attacks that hold a signal still. Of the 20 injected freezes per version it found 9 on HAI 21.03 (with one false alarm episode in 3.2 days) and 11 on HAI 23.05 (none); the others froze a tag that holds still for longer than five minutes in normal operation. It finds nothing else: none of the 60 shifted, ramped or replayed tags per version.
+- On top of the whole-plant model (`plant_dynamics` at `DETECTOR_CONTAMINATION=0.00003`), at factor 2: 31 of HAI 20.07's 38 attacks where the model alone finds 25, and 42 of HAI 21.03's 50 against 40, with the model's false alarm episodes unchanged (none and 9); HAI 22.04 and 23.05 were unchanged (23 of 58 and 27 of 52).
+- With less training it alarms in normal operation. Learned from HAI 20.07's first training file alone (3.6 days), it raised 236 false alarm episodes in the 5.2 days of test data: one valve signal never held for more than 3 records there, and for up to 625 in the second file. From the second file alone (2.8 days) it raised 9 at factor 2 and none at 3; from the last 24 hours of training, 10 and none; from the last 6 hours, 43 and 37. On HAI 21.03: from one training file alone 0, 1 and 4 episodes (0, 0 and 1 at factor 3), from the last 24 hours 6 (2), from the last 6 hours 37 (14). `TRAIN_WINDOW_HOURS` is 24 by default, which is why the check is off by default: turn it on when training spans several days of every way the plant is run, start at 3, and except the fields the warning names in normal operation.
+- BATADAL's false alarms all come from one pressure tag that never repeats a value in the training file and holds it for up to 47 hours in the test file (the same tag that leaves its training range, see "Range alerts"); with it excepted the check finds 2 of 7 attacks with no false alarm. SKAB's two come from one flow tag, in under half a day of data.
+
 ### Relations between tags
 
 The deviation detector looks at each feature on its own, so it misses an attack that keeps every value within its normal range: a tank level reading held at a normal value while the inflow rises, or a flow reported unchanged while its valve opens. With `"relations": "linear"`, each field is predicted linearly from the layer's other fields at the same time, fitted on the training records, and replaced by the prediction error in its own units:
@@ -1324,6 +1354,7 @@ Records that arrive after every window containing them has been reported are cor
 - **records**: precision, recall and false positive rate per reading; with several models, a reading is flagged when any model flagged it. `normal_outside_training` is the share of normal readings outside the training range of the model scoring them (see "Outside the training range"). `etapr` is the enhanced time-series aware precision and recall that HAI's benchmark reports (Hwang et al., ACM SAC 2022), over the flagged readings in test order, with θp 0.5, θr 0.1 and δ 0, the reference implementation's defaults; `attacks_detected` there is the share of attacks with at least θr of their readings flagged (see "eTaPR").
 - **events**: the share of attacks with a finding while the attack ran or within one window after it; the time from an attack's start to the end of that first window, when the finding can be stored; and findings outside any attack per day of test data. `detection_rate_by_chance` is the share of attacks the same false alarms would hit at random times, so a detection rate is only meaningful well above it.
 - **range_alert** (once per report, not per configuration): what a range alert on every tag would raise without any model, at margins 0.1, 0.25 and 0.5 (see "Range alerts"): the same event figures, and `normal_outside_range`, the share of normal readings outside the widened range.
+- **stuck_values** (likewise): what the stuck-value check would raise without any model, at factors 2 and 3 (see "Stuck values"): the same event figures, and `normal_stuck`, the share of normal readings with a stuck tag.
 
 Eight configurations are compared, all with every tag that varies during training (constant tags carry nothing):
 

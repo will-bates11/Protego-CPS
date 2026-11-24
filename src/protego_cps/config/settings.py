@@ -126,6 +126,13 @@ def _float(env, name, default, minimum, maximum):
     return value
 
 
+def _stuck_factor(env):
+    value = _float(env, "STUCK_VALUE_FACTOR", 0.0, 0.0, 1000.0)
+    if 0 < value < 1:
+        raise ConfigError("STUCK_VALUE_FACTOR must be 0 (off) or between 1 and 1000")
+    return value
+
+
 def _required(env, name, default=None):
     value = _get(env, name, default)
     if not value:
@@ -374,6 +381,10 @@ def _service(env):
         # Resolution steps within which a run of records matching an earlier run
         # of its source counts as a replay; 0 matches exactly only.
         "replay_tolerance_steps": _float(env, "REPLAY_TOLERANCE_STEPS", 4.0, 0.0, 1000.0),
+        # How many times its longest unchanged run in training a field's reading
+        # must hold to be flagged as stuck; 0, the default, leaves the check off
+        # (see protego_cps.detection.stuck).
+        "stuck_value_factor": _stuck_factor(env),
     }
 
 

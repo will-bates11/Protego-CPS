@@ -627,6 +627,7 @@ def _service(storage, trusted_keys, model_dir=None, **shared):
         silence_windows=SERVICE["silence_windows"],
         feed_loss_windows=SERVICE["feed_loss_windows"],
         max_new_sources=SERVICE["detect_max_new_sources"],
+        stuck_factor=SERVICE["stuck_value_factor"],
         **shared,
     )
 

@@ -51,6 +51,10 @@ false.
   operation: any other raises alerts whenever the plant runs as it did not in
   training. Like limits, the definition in force now applies, to the minimum
   and maximum saved with the model.
+- "stuck_check": {"except": [...]} names fields left out of the stuck-value
+  check (issue #122; see protego_cps.detection.stuck): fields that hold
+  their value for longer in normal operation than they did in training.
+  Like limits, the definition in force now applies.
 
 Layers not in the file keep their defaults. Field names are lowercase letters,
 digits and "_", starting with a letter, at most 63 characters.
@@ -112,6 +116,8 @@ class LayerFeatures:
     limits: tuple[Limit, ...] = ()
     # Fields alerted on outside their training range, and the margin; not part of as_dict.
     range_alert: RangeAlert | None = None
+    # Fields left out of the stuck-value check, in field order; not part of as_dict.
+    stuck_except: tuple[str, ...] = ()
 
     def history_names(self) -> tuple[str, ...]:
         names: list[str] = []
@@ -198,6 +204,7 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
         "relation_envelope",
         "limits",
         "range_alert",
+        "stuck_check",
     }
     if unknown:
         raise ValueError(f"{layer} has unknown keys: {', '.join(sorted(unknown))}")
@@ -268,6 +275,7 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
         relation_envelope=envelope,
         limits=parse_limits(f"{layer}.limits", data.get("limits", {}), fields),
         range_alert=parse_range_alert(f"{layer}.range_alert", data.get("range_alert"), fields),
+        stuck_except=parse_stuck_check(f"{layer}.stuck_check", data.get("stuck_check"), fields),
     )
     names = features.feature_names(layer)
     if len(set(names)) != len(names):
@@ -355,6 +363,21 @@ def parse_range_alert(name: str, data: Any, fields: tuple[str, ...]) -> RangeAle
     ):
         raise ValueError(f"{name}.margin must be a number from 0 to {MAX_RANGE_MARGIN:g}")
     return tuple(field for field in fields if field in chosen), float(margin)
+
+
+def parse_stuck_check(name: str, data: Any, fields: tuple[str, ...]) -> tuple[str, ...]:
+    """
+    Validate a stuck-value check definition, {"except": [...]}.
+    :param fields: The layer's fields.
+    :return: The fields left out of the check, in field order.
+    :raises ValueError: Saying why it is invalid.
+    """
+    if data is None:
+        return ()
+    if not isinstance(data, dict) or set(data) != {"except"}:
+        raise ValueError(f'{name} must be an object with "except"')
+    excepted = set(_field_list(f"{name}.except", data["except"], fields))
+    return tuple(field for field in fields if field in excepted)
 
 
 def limits_as_dict(limits: tuple[Limit, ...]) -> dict[str, dict[str, float]]:

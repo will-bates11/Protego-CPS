@@ -66,6 +66,7 @@ from protego_cps.detection.shards import (
     split_checkpoint,
 )
 from protego_cps.detection.silence import SilenceTracker
+from protego_cps.detection.stuck import DEFAULT_FACTOR, StuckTracker
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import beyond_limits, model_features
 from protego_cps.findings import (
@@ -203,6 +204,7 @@ class DetectionService:
         silence_windows=2,
         feed_loss_windows=0,
         max_new_sources=0,
+        stuck_factor=DEFAULT_FACTOR,
         models=None,
         shard=None,
         fencing=None,
@@ -311,6 +313,8 @@ class DetectionService:
         }
         # Each judged source's recent records, to flag replayed readings.
         self._repeats = RepeatTracker()
+        self._stuck = StuckTracker()
+        self.stuck_factor = stuck_factor
         # Sources that stop sending in a layer; None when SILENCE_WINDOWS is 0.
         self._silence = (
             SilenceTracker(
@@ -463,6 +467,7 @@ class DetectionService:
                 self._mark_repeated(layer, part, subset, bundle)
                 self._mark_beyond_limits(layer, part, subset, device_class)
                 self._mark_outside_range(layer, part, subset, bundle, device_class)
+                self._mark_stuck(layer, part, subset, bundle, device_class)
                 parts.append(part)
         except Exception as e:
             raise ScoringError(e, retry=False) from e
@@ -473,6 +478,7 @@ class DetectionService:
             empty["repeated"] = pd.Series(dtype=bool)
             self._mark_beyond_limits(layer, empty, records.iloc[:0], None)
             self._mark_outside_range(layer, empty, records.iloc[:0], {}, None)
+            self._mark_stuck(layer, empty, records.iloc[:0], {}, None)
             return empty
         return pd.concat(parts).sort_index()
 
@@ -689,11 +695,18 @@ class DetectionService:
             self._report_repeated(layer, scored)
             self._report_beyond_limits(layer, scored)
             self._report_outside_range(layer, scored)
+            self._report_stuck(layer, scored)
             self._report_rounding(layer, scored)
             self._report_outside(layer, scored)
         # Only counted; correlation and the checkpoint never see them.
         scored = scored.drop(
-            columns=["outside_training", "outside_fields", "beyond_fields", "range_fields"],
+            columns=[
+                "outside_training",
+                "outside_fields",
+                "beyond_fields",
+                "range_fields",
+                "stuck_fields",
+            ],
             errors="ignore",
         )
         # Correlation needs every window's record count, not only its anomalies.
@@ -828,6 +841,56 @@ class DetectionService:
         scored["outside_range"] = flagged
         scored["range_fields"] = fields
         scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | flagged
+
+    def _mark_stuck(self, layer, scored, records, bundle, device_class):
+        """
+        Add "stuck" (a field that has held its value for longer than it ever
+        did in the model's training records; see protego_cps.detection.stuck)
+        and "stuck_fields" (those fields) to scored records. Such a record is
+        anomalous whatever its score, and a strong anomaly in correlation.
+        Follows the records, so each is to be passed once.
+        """
+        fields: list[tuple[str, ...]] = [()] * len(scored)
+        scored["stuck"] = False
+        scored["stuck_fields"] = fields
+        if scored.empty or not self.stuck_factor:
+            return
+        names = self._model_fields(layer, bundle)
+        excepted = model_features(
+            self.features, self.class_features, layer, device_class
+        ).stuck_except
+        held = self._stuck.check(
+            layer, records, names, bundle.get("stuck"), self.stuck_factor, excepted
+        )
+        flagged = held.any(axis=1)
+        labels = np.array(names, dtype=object)
+        for i in np.flatnonzero(flagged):
+            fields[i] = tuple(labels[held[i]])
+        scored["stuck"] = flagged
+        scored["stuck_fields"] = fields
+        scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | flagged
+
+    def _report_stuck(self, layer, scored):
+        if "stuck" not in scored:
+            return
+        held = scored[scored["stuck"].eq(True)]
+        if held.empty:
+            return
+        metrics.RECORDS_STUCK.inc(len(held), layer=layer)
+        fields = sorted({field for names in held["stuck_fields"] for field in names})
+        sources = (
+            sorted(set(held["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)))
+            if "source_id" in held
+            else []
+        )
+        logger.warning(
+            "%d %s records have fields that have not changed for longer than they ever did "
+            "in training (stuck values?) (fields: %s)%s",
+            len(held),
+            layer,
+            ", ".join(fields[:10]),
+            f"; sources: {', '.join(sources[:10])}" if sources else "",
+        )
 
     def _report_outside_range(self, layer, scored):
         if "outside_range" not in scored:
