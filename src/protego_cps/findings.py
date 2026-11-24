@@ -54,8 +54,13 @@ FEED_KINDS = (FEED_LOST, FEED_RESTORED)
 # protego_cps.detection.new_sources): stored once per flood, outside incidents,
 # and revised in place while the flood goes on.
 SOURCE_FLOOD = "source_flood"
+# Stored records the detection service could not score, because scoring them
+# raised (see DetectionService._score_isolating): skipped, and reported once
+# per layer and cycle, outside incidents, so that a defect in scoring neither
+# stops detection for every source nor hides the records that triggered it.
+SCORING_FAILED = "scoring_failed"
 # Findings that are not about one source.
-SERVICE_KINDS = (*FEED_KINDS, SOURCE_FLOOD)
+SERVICE_KINDS = (*FEED_KINDS, SOURCE_FLOOD, SCORING_FAILED)
 
 
 def is_feed_event(finding: Any) -> bool:
@@ -64,6 +69,10 @@ def is_feed_event(finding: Any) -> bool:
 
 def is_source_flood(finding: Any) -> bool:
     return isinstance(finding, dict) and finding.get("kind") == SOURCE_FLOOD
+
+
+def is_scoring_failure(finding: Any) -> bool:
+    return isinstance(finding, dict) and finding.get("kind") == SCORING_FAILED
 
 
 def is_service_event(finding: Any) -> bool:

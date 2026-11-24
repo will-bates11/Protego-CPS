@@ -595,7 +595,8 @@ class PostgresStorage:
         (`protego-cps findings`; protego_view may run it).
         :param since: Only findings whose window ends at or after this (naive UTC).
         :param severities: Only these severities.
-        :param kind: Only this kind ("anomaly", "feed_lost", "feed_restored", "source_flood");
+        :param kind: Only this kind ("anomaly", "feed_lost", "feed_restored", "source_flood",
+            "scoring_failed");
             findings stored before kinds existed are anomalies.
         :return: Each finding's stored details: the fields of the alert format.
         """

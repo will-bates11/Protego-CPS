@@ -493,6 +493,7 @@ Metrics (all prefixed `protego_`):
 | `source_flood` | | 1 while records of new source ids beyond `DETECT_MAX_NEW_SOURCES` are not judged (see "Floods of new source ids"): alert on it |
 | `source_floods_total` | | Times more new source ids appeared within a window than `DETECT_MAX_NEW_SOURCES` allows |
 | `source_flood_records_total` | layer | Records not judged because their source id was new and the window's allowance was used up |
+| `records_scoring_failed_total` | layer | Stored records skipped because scoring them raised an error (see "Records that cannot be scored"): alert on any increase |
 | `finding_revisions_total` | escalated | Findings revised by later evidence; `escalated="true"` when severity rose |
 | `incidents_total` | event | New findings that `opened` an incident or `joined` one (see "Incidents"); the ratio shows how much grouping saves |
 | `detection_cycles_total`, `last_detection_cycle_timestamp_seconds` | | Detection loop progress |
@@ -550,6 +551,8 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
 
 `kind` is `source_flood` when more source ids never seen before appeared within a window than `DETECT_MAX_NEW_SOURCES` allows (see "Floods of new source ids"). Such a finding is `high`, has `source_id`, `device_class`, `incident_id` and `feed_id` null, the layers with records that were not judged in `layers`, the time from the first such record to the latest as its window, empty `per_layer`, `alert_reason` `source_flood`, and `flood`: `records` and `records_by_layer` (not judged so far), `sources` (their distinct source ids; a lower bound when `sources_exact` is false), `sample_sources` (up to 10 of them) and `max_new_sources`. It is alerted on once, outside incidents, when the flood is noticed, with the counts so far; the stored finding keeps counting, as later revisions that are not alerted on, until the flood ends. `flood` is null for the other kinds. It is keyed `flood` on the alert topic.
 
+`kind` is `scoring_failed` when stored records could not be scored because scoring them raised an error (see "Records that cannot be scored"). Such a finding is `high`, has `source_id`, `device_class`, `incident_id` and `feed_id` null, the layer in `layers`, the event times of the first and last such record as its window, empty `per_layer`, `alert_reason` `scoring_failed`, and `unscored`: `records` (how many were skipped), `sources` (how many sources sent them), `sample_sources` and `record_ids` (up to 10 of each) and `errors` (the types of the errors, never their text). There is one per layer and detection cycle with such records, alerted on once, outside incidents. `unscored` is null for the other kinds. It is keyed `scoring:<layer>` on the alert topic.
+
 `incident_id` is the finding's incident, and `alert_reason` is `opened` when the finding opened it or `escalated` when it raised the incident's severity or made it correlated; both are null with `ALERT_INCIDENT_GAP_WINDOWS=off` and for findings stored before incidents existed. `silent_layers` lists the layers the source sent nothing in during the window while records kept arriving from other sources or its other layers (see "Sources that go silent"); it is empty otherwise, and missing in findings stored before it existed. `linked_layers` lists the layers significant in the source's findings in nearby windows that count towards this one's correlation and severity, and `linked_findings` their `finding_id`s (see "Across windows"); both are empty otherwise. `device_class` is the source's class from `DEVICE_CLASSES_FILE`, or null when the source has none. `model_versions` gives, per layer, when the model that scored the source's records was trained: its class model if one was in use, otherwise the shared model. `model_runs` gives, per layer, that model's training run (see "Model provenance"), or null for a model trained before runs were recorded.
 
 Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY` and those not alerted on, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; incidents are in `cps_data.incidents`.
@@ -569,7 +572,7 @@ docker compose --profile view run --rm view incidents --limit 50
 
 - `--limit N`: at most N, newest first (1 to 1000, default 20).
 - `--since AGE_OR_TIME`: only those whose window (for incidents, the last window) ends after an age such as `30m`, `24h` or `7d`, or after an ISO 8601 time (UTC unless it has an offset).
-- `--min-severity low|medium|high`, `--source SOURCE_ID`, and for findings `--kind anomaly|feed_lost|feed_restored|source_flood`. Filters combine.
+- `--min-severity low|medium|high`, `--source SOURCE_ID`, and for findings `--kind anomaly|feed_lost|feed_restored|source_flood|scoring_failed`. Filters combine.
 - `--json`: one JSON object per line. A finding is printed in the alert format (`protego-cps.alert.v1`, see "Alerts"), whatever was alerted; an incident with `incident_id`, `source_id`, `severity`, `correlated`, `findings` (its number of findings), `first_window_start` and `last_window_end`. Without it, a table; control characters in stored text are shown as `?`, so a crafted source id cannot drive the terminal.
 
 The queries run in read-only transactions, so the commands cannot write even as a role that could. Outside compose, give them a login in `protego_view` (see "Database roles"). They exit 0, also when nothing matches, 2 on invalid arguments or configuration, and 4 when the database cannot be reached.
@@ -632,13 +635,13 @@ CEF is the contract with SIEM content:
 
 | CEF | Value |
 |-----|-------|
-| signatureId | `protego-cps:` and the finding's layers in fixed order joined with `+`, for example `protego-cps:sensor+network`; for feed events `protego-cps:feed_lost` or `protego-cps:feed_restored`; for a source flood `protego-cps:source_flood`. The 10 possible values are stable, so rules can key on them |
-| name | `Correlated CPS anomaly (sensor, network)` or `CPS anomaly (sensor)`; for feed events `CPS data feed lost (sensor)` or `CPS data feed restored (sensor)`; for a source flood `CPS source flood (sensor, network)`, with the layers whose records were not judged |
+| signatureId | `protego-cps:` and the finding's layers in fixed order joined with `+`, for example `protego-cps:sensor+network`; for feed events `protego-cps:feed_lost` or `protego-cps:feed_restored`; for a source flood `protego-cps:source_flood`; for records that could not be scored `protego-cps:scoring_failed`. The 11 possible values are stable, so rules can key on them |
+| name | `Correlated CPS anomaly (sensor, network)` or `CPS anomaly (sensor)`; for feed events `CPS data feed lost (sensor)` or `CPS data feed restored (sensor)`; for a source flood `CPS source flood (sensor, network)`, with the layers whose records were not judged; for records that could not be scored `CPS records not scored (sensor)` |
 | severity | low 3, medium 6, high 9 |
 | rt | when this revision was detected (a later revision's own time), ms since the epoch |
 | start, end | the window (for feed events, the time without records), ms since the epoch |
 | externalId | `finding_id` |
-| cat | `correlated`, `single-layer`, or `feed` for feed events |
+| cat | `correlated`, `single-layer`, `feed` for feed events, `flood` for a source flood, or `scoring` for records that could not be scored |
 | cn1 / cn1Label | revision / `revision` |
 | cs1 / cs1Label | `source_id` (empty for feed events) / `sourceId` |
 | cs2 / cs2Label | layers, comma-separated / `layers` |
@@ -658,6 +661,8 @@ Most SIEMs parse CEF over syslog without configuration: point a TLS syslog input
 With `ALERT_TAXII_URL` or `ALERT_STIX_DIR` set, incidents are exported as STIX 2.1 for threat-intelligence platforms such as OpenCTI and MISP. One Protego incident is one STIX `incident` object. Each alertable finding of the incident publishes it again: the same id, a later `modified`, and the findings so far, which is how STIX versions an object. A platform that keeps the latest version sees the whole episode; findings that join an incident without escalating it are not exported. A finding stored without an incident (before incidents existed, or with `ALERT_INCIDENT_GAP_WINDOWS=off`) is exported as an incident of its own, keyed by its `finding_id`.
 
 A loss of a layer's feed (see "Whole layers that stop") is a STIX `incident` of its own, published when the loss is noticed and again, as a later version with the same id, when records come back. Its property extension is a second one, [docs/stix/feed-extension-v1.json](docs/stix/feed-extension-v1.json), with its own `extension-definition` in the bundle: `feed_id`, `layer`, `state` (`lost` or `restored`), `since` (the last records before the loss), `lost_detected_at` and, once restored, `restored_at`.
+
+Records that could not be scored (see "Records that cannot be scored") are an `incident` of their own too, one per layer and detection cycle, published once. Its property extension is a fourth one, [docs/stix/scoring-failure-extension-v1.json](docs/stix/scoring-failure-extension-v1.json): `failure_id` (the `finding_id`), `layers`, `first_record`, `last_record`, `records`, `sources`, `sample_sources`, `record_ids` and `errors`.
 
 A flood of new source ids (see "Floods of new source ids") is likewise an `incident` of its own, published once, when the flood is noticed. Its property extension is a third one, [docs/stix/source-flood-extension-v1.json](docs/stix/source-flood-extension-v1.json): `flood_id` (the `finding_id`), `layers`, `since`, `until`, `max_new_sources`, and the `records` and `sources` not judged so far, with `sources_exact` and `sample_sources`.
 
@@ -1200,6 +1205,19 @@ Limits:
 - An attacker who sends fewer new ids per window than the setting is not stopped by it; each admitted id still has to be anomalous in a layer to become a finding. Lower the setting where the fleet changes rarely.
 - A fleet with more than 20,000 sources in one shard exceeds what is remembered: sources beyond it return as new and use up the allowance. For such a fleet set `DETECT_MAX_NEW_SOURCES=0` and rely on `SOURCE_TOPICS_FILE`.
 
+### Records that cannot be scored
+
+Scoring a stored record must never raise: ingestion validates every message, and readings are bounded before features are derived. Should it happen all the same (a defect in a feature, a detector or a check, met by some record's content), the detection service does not fail the cycle, which would stop detection for every source and repeat at every restart for as long as the record is stored. Instead:
+
+- It tries the layer's batch again in halves of its sources until the sources whose records raise are alone, scores every other source's records in the same cycle, and skips the failing sources' records of that batch. After 64 failed attempts within one batch it skips what is left of it, so a batch that fails throughout costs a bounded amount of work.
+- It logs one error per group of skipped records, `Could not score 1 sensor record(s) of 1 source(s) in shard 4: ValueError. Skipped and reported as a scoring_failed finding; sources plc-x, record ids 4711`, with the layer, the shard, up to ten sources and record ids, and the type of the error. The error's own text is neither logged nor stored, since it may quote readings.
+- It counts them in `protego_records_scoring_failed_total{layer}`.
+- It stores one `scoring_failed` finding (high) per layer and cycle with such records, in the same transaction that moves the checkpoint past them, and every exporter delivers it (see "Alerts"). So a sender cannot use a scoring defect to have its records dropped unseen.
+
+The skipped records stay stored and are not scored later. Look at them by their ids (`SELECT * FROM cps_data.sensor_data WHERE id IN (...)`), report the defect with the error type and the shape of the record, and treat the sources as suspect until it is understood: a record that makes scoring fail is either a defect met by chance or an attempt to exploit one.
+
+If the error is raised after the replay check has remembered a batch's records (the last step of scoring), the batch cannot be tried again in parts without entering them twice, so that whole batch of the layer is skipped and reported. Training does not do any of this: it runs attended and fails with the error.
+
 ### Tumbling and sliding windows
 
 With `CORRELATION_MODE=tumbling` (the default) windows are fixed, so related anomalies on either side of a window boundary fall into different windows. A network anomaly at 12:00:59 and an application error at 12:01:01 become two low-severity findings instead of one correlated finding.
@@ -1598,6 +1616,7 @@ The message names the variable that is missing or invalid (exit status 2). Secre
 
 - `model_<layer>`: no verified model yet. Run `protego-cps train` (compose: `docker compose --profile train run --rm trainer`). If a model exists but is rejected, the log and `protego_model_rejected_total{reason}` say why: for example `untrusted_key` when the trainer signs with a key missing from `MODEL_TRUSTED_KEYS_FILE`, `pickle` for models of earlier versions (see "Upgrading to skops models and Ed25519 signing"), or `metadata_mismatch` when the models were trained with another feature definition.
   A model or manifest file the service cannot read (owned by another user, a directory in its place) is reported the same way, once: `Not using sensor model: Unreadable model file models/sensor_model.skops: Permission denied`, counted with the reason `unreadable_model` or `unreadable_manifest`. The service stays up, keeps a model it had verified before, and tries the file again every cycle, so correcting the permissions is enough; no restart is needed. The detection service runs as uid 10001 in the image.
+- `Could not score N <layer> record(s) ...` in the log, with a `scoring_failed` finding: the records named were skipped because scoring them raised an error; every other record was scored (see "Records that cannot be scored").
 - `consumer_<layer>`: the Kafka consumer is not running; check broker connectivity and credentials with `protego-cps-health`.
 - `detection_loop`: no detection cycle completed recently; check the service logs.
 

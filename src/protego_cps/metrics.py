@@ -238,6 +238,11 @@ FEED_LOSSES = counter(
     "Times the records of a layer stopped arriving altogether.",
     ["layer"],
 )
+RECORDS_SCORING_FAILED = counter(
+    "protego_records_scoring_failed_total",
+    "Stored records skipped because scoring them raised an error.",
+    ["layer"],
+)
 SOURCE_FLOOD = gauge(
     "protego_source_flood",
     "1 while records of new source ids beyond DETECT_MAX_NEW_SOURCES are not judged.",

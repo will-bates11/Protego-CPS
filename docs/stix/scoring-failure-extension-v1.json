@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/will-bates11/Protego-CPS/blob/main/docs/stix/scoring-failure-extension-v1.json",
+  "title": "Protego CPS scoring failure",
+  "description": "Property extension of a STIX 2.1 incident exported by Protego CPS (extension-definition--3cd14de4-e921-546a-8543-50cdc858bb0f) for stored records the detection service could not score, because scoring them raised an error: they were skipped, and every other record was scored. There is one incident per layer and detection cycle with such records, published once. Timestamps are STIX timestamps (UTC, millisecond precision).",
+  "type": "object",
+  "required": [
+    "extension_type",
+    "failure_id",
+    "layers",
+    "first_record",
+    "last_record",
+    "records",
+    "sources",
+    "sample_sources",
+    "record_ids",
+    "errors"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "extension_type": {
+      "const": "property-extension"
+    },
+    "failure_id": {
+      "type": "string",
+      "description": "The finding_id of the failure."
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": {
+        "enum": [
+          "sensor",
+          "network",
+          "application"
+        ]
+      },
+      "description": "The layer of the records."
+    },
+    "first_record": {
+      "$ref": "#/$defs/timestamp",
+      "description": "The event time of the earliest record that could not be scored."
+    },
+    "last_record": {
+      "$ref": "#/$defs/timestamp",
+      "description": "The event time of the latest one."
+    },
+    "records": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Records skipped."
+    },
+    "sources": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Sources that sent them."
+    },
+    "sample_sources": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "string"
+      },
+      "description": "Some of those sources."
+    },
+    "record_ids": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "integer"
+      },
+      "description": "The ids of some of the records, in the layer's table."
+    },
+    "errors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      },
+      "description": "The types of the errors raised, never their text."
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    }
+  }
+}
