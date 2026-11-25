@@ -243,7 +243,13 @@ def test_verify_model_refuses_a_model_that_fails_verification(trained, capsys):
     assert main.main(["verify-model", path]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "invalid" and "sha-256" in report["detail"].lower()
-    assert main.main(["verify-model", str(trained / "missing_model.skops")]) == 1
+    capsys.readouterr()
+    # A path with no file is named in the report (issue #146).
+    missing = str(trained / "missing_model.skops")
+    assert main.main(["verify-model", missing]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "invalid" and report["detail"].startswith("not found: ")
+    assert "None" not in report["detail"] and "missing_model" in report["detail"]
 
 
 @pytest.mark.usefixtures("restore_root_logging")

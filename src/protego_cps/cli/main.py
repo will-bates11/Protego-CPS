@@ -523,7 +523,12 @@ def _checked_bundle(path, trusted_keys):
     try:
         return load_signed_bundle(path, trusted_keys=trusted_keys), None
     except FileNotFoundError as e:
-        return None, {"model": path, "status": "invalid", "detail": f"not found: {e.filename}"}
+        # Raised without a file name when the model file itself is missing.
+        return None, {
+            "model": path,
+            "status": "invalid",
+            "detail": f"not found: {e.filename or path}",
+        }
     except (ModelIntegrityError, ModelMismatchError) as e:
         return None, {"model": path, "status": "invalid", "detail": str(e)}
 
