@@ -270,13 +270,22 @@ def score_records(pipeline: Pipeline, df: pd.DataFrame) -> pd.DataFrame:
         result["score"] = pd.Series(dtype=float)
         result["is_anomaly"] = pd.Series(dtype=bool)
         return result
-    result["score"] = pipeline.decision_function(df)
-    result["is_anomaly"] = pipeline.predict(df) == -1
-    if "relations" in pipeline.named_steps:
-        position = list(pipeline.named_steps).index("relations")
-        inputs = pipeline[:position].transform(df)
-        result["rounded"] = pipeline.named_steps["relations"].rounded_records(inputs)
-        result["outside"] = pipeline.named_steps["relations"].outside_records(inputs)
+    # The steps before the detector run once, and their output serves the
+    # score, the flag and the relation marks: for a small batch nearly all of
+    # the time is these steps' fixed cost, which sharded detection pays for
+    # every shard and layer in every cycle (issue #111).
+    values: Any = df
+    relation_inputs = None
+    for name, step in pipeline.steps[:-1]:
+        if name == "relations":
+            relation_inputs = values
+        values = step.transform(values)
+    detector = pipeline.steps[-1][1]
+    result["score"] = detector.decision_function(values)
+    result["is_anomaly"] = detector.predict(values) == -1
+    if relation_inputs is not None:
+        result["rounded"] = pipeline.named_steps["relations"].rounded_records(relation_inputs)
+        result["outside"] = pipeline.named_steps["relations"].outside_records(relation_inputs)
     return result
 
 

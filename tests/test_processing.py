@@ -100,6 +100,19 @@ def test_pipeline_scores_obvious_outlier_as_anomalous(detection):
     assert scored["score"][1] < scored["score"][0]
 
 
+@pytest.mark.parametrize("detection", [IFOREST, OCSVM], ids=["iforest", "ocsvm"])
+def test_scores_equal_the_pipelines_own(detection):
+    # score_records runs the steps before the detector once (issue #111); the
+    # result must be what the pipeline's own methods give.
+    pipeline = build_pipeline("sensor", detection).fit(sensor_frame())
+    probe = sensor_frame(50, seed=3)
+    probe.loc[0, "sensor_1"] = 500.0
+    probe.loc[1, "sensor_2"] = np.nan
+    scored = score_records(pipeline, probe)
+    assert scored["score"].tolist() == pipeline.decision_function(probe).tolist()
+    assert scored["is_anomaly"].tolist() == (pipeline.predict(probe) == -1).tolist()
+
+
 def test_constant_column_is_finite_and_trainable():
     train = sensor_frame()
     train["sensor_2"] = 7.0

@@ -326,7 +326,15 @@ def test_scores_say_which_records_were_rounded():
     pipeline, _ = fit_layer("sensor", DETECTION, train, TIGHT)
     probe = _tight(10, seed=5)
     probe.loc[5:, list(TIGHT.fields)] = probe.loc[5:, list(TIGHT.fields)].round(2)
-    assert score_records(pipeline, probe)["rounded"].tolist() == [False] * 5 + [True] * 5
+    scored = score_records(pipeline, probe)
+    assert scored["rounded"].tolist() == [False] * 5 + [True] * 5
+    # One pass through the steps gives what the pipeline's own methods give.
+    assert scored["score"].tolist() == pipeline.decision_function(probe).tolist()
+    assert scored["is_anomaly"].tolist() == (pipeline.predict(probe) == -1).tolist()
+    inputs = pipeline[: list(pipeline.named_steps).index("relations")].transform(probe)
+    assert scored["outside"].tolist() == list(
+        pipeline.named_steps["relations"].outside_records(inputs)
+    )
     values, _ = fit_layer("sensor", DETECTION, train, replace(TIGHT, relations=None))
     assert "rounded" not in score_records(values, probe)
 
