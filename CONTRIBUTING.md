@@ -2,7 +2,7 @@
 
 ## Setup
 
-Python 3.11 to 3.14 is supported. Docker is needed for the tests (they start a throwaway PostgreSQL container), the image checks and the dependency lock.
+Python 3.11 to 3.15 is supported. Docker is needed for the tests (they start a throwaway PostgreSQL container), the image checks and the dependency lock.
 
 ```bash
 python -m venv .venv
@@ -30,7 +30,7 @@ Run `make ci` before pushing. Do not skip, disable or weaken a test or a securit
 
 ## Dependencies
 
-Runtime and development dependencies are declared in `pyproject.toml`. The container image installs from `requirements.txt`, a hash-pinned lock generated inside the Python 3.14 image:
+Runtime and development dependencies are declared in `pyproject.toml`. The container image installs from `requirements.txt`, a hash-pinned lock generated inside the Python 3.15 image:
 
 - After changing dependencies in `pyproject.toml`, run `make lock` and commit `requirements.txt`.
 - `make lock-upgrade` moves every pin to the newest allowed version; run `make ci` afterwards.
