@@ -14,6 +14,7 @@ from protego_cps.findings import (
     MAX_RECORD_IDS,
     escalated,
     finding_id,
+    finding_severity,
     merge_findings,
     severity,
 )
@@ -80,6 +81,28 @@ def test_new_layer_is_added_and_severity_recomputed():
     # The stored finding's model versions win; new layers add theirs.
     assert merged["model_versions"] == {"sensor": "t1", "network": "t2"}
     assert "model_runs" not in merged
+
+
+def test_a_reading_beyond_a_limit_makes_a_finding_at_least_medium():
+    def finding(layers, beyond):
+        per_layer = {layer: {**_stats(), "beyond_limits": beyond} for layer in layers}
+        return {"layers": list(layers), "per_layer": per_layer}
+
+    assert finding_severity(finding(["sensor"], 0)) == "low"
+    assert finding_severity(finding(["sensor"], 2)) == "medium"
+    # It is a floor: the layers involved still decide above it.
+    assert finding_severity(finding(["sensor", "network"], 2)) == "medium"
+    assert finding_severity(finding(LAYERS, 2)) == "high"
+    assert finding_severity({"layers": [], "silent_layers": ["sensor"]}) == "low"
+    # A later revision that adds the limit violation raises the finding.
+    stored = _finding({"sensor": {**_stats(), "beyond_limits": 0}})
+    new = _finding({"sensor": {**_stats(count=2, p=0.001, ids=(1, 2)), "beyond_limits": 1}})
+    merged = merge_findings(stored, new, 2, NOW)
+    assert merged["severity"] == "medium" and escalated(stored, merged)
+    # And stronger evidence of another kind does not drop it again.
+    stronger = _finding({"sensor": {**_stats(count=5, p=1e-9, strong=True), "beyond_limits": 0}})
+    again = merge_findings(merged, stronger, 2, NOW)
+    assert again["per_layer"]["sensor"]["beyond_limits"] == 1 and again["severity"] == "medium"
 
 
 def test_model_runs_merge_like_model_versions():
