@@ -1385,6 +1385,23 @@ Sliding windows cost more false alarms in busy windows because unrelated anomali
 
 Records that arrive after every window containing them has been reported are correlated on their own, as with tumbling windows.
 
+### Correlation between sources
+
+Correlation is per source: layers of one source corroborate each other, sources do not. Letting sources corroborate each other along a graph of dependencies was measured and not adopted (#46). It was tried offline on the public datasets, with each process stage as a source (per-stage `dynamics` and `per_stage` models, detector thresholds 0.00003 and 0.0003): a source's window counted when it passed the usual test, or when it passed a looser one and another source did so within 0, 1 or 2 windows. The other source was any source, one of the most strongly coupled half or quarter of source pairs (coupling being the largest correlation between a tag of one and a tag of the other in training, at lags up to five minutes), or one that the lagged correlations place earlier. Every setting of both levels was run, and so were tumbling and sliding windows at every level, and the most attacks each found within a given number of false alarm episodes were compared.
+
+| Per-stage `dynamics` at 0.00003, attacks found within 10 (20) false alarm episodes | Tumbling | Sliding | Graph, any source | The same, the other sources moved 500 windows |
+|---|---|---|---|---|
+| BATADAL (7 attacks) | 7 (7) | 7 (7) | 7 (7) | 7 (7) |
+| HAI 20.07 (38) | 28 (29) | 28 (29) | 28 (29) | 28 (29) |
+| HAI 21.03 (50) | 40 (44) | 41 (44) | 40 (44) | 40 (44) |
+| HAI 22.04 (58) | 28 (28) | 28 (28) | 28 (28) | 28 (28) |
+| HAI 23.05 (52) | 15 (19) | 16 (19) | 15 (20) | 15 (19) |
+| HAIEnd 23.05 (52) | 36 (39) | 34 (37) | 36 (37) | 36 (38) |
+
+No variant found more than one attack more than tumbling windows at the same number of false alarm episodes in any of the 24 runs, and restricting the graph or ordering its edges changed nothing. Moving the other sources' windows 500 windows away, so that what corroborates is unrelated, did as well, which says the few gains were chance. The reason is in the data: at 0.00003 an attack leaves flagged records in two or more stages in 5 of 7, 13 of 38, 10 of 50, 5 of 58, 6 of 52 and 17 of 52 cases (in the table's order), so for most attacks a second source has nothing to add. What a second stage knows about a first is better used in the model: one model over every stage's tags (`plant_dynamics`) found more than one model per stage (see "Evaluation on public datasets").
+
+The order of anomalies across a source's layers (network, then application, then process) could not be measured: every public dataset here holds process readings only, and in the synthetic plant the order would be whatever the generator was given. Layers that fall in different windows are linked in either order (see "Across windows"). Both questions are open again once recorded data with several layers, or several devices with their own network and application records, is available.
+
 ## Evaluation on public datasets
 
 `protego-cps evaluate --dataset NAME` replays a public CPS dataset through the same functions as the service: a feature definition validated like `FEATURES_FILE`, the layer pipeline, calibration, scoring and the window test. It trains on the dataset's attack-free split, evaluates on its labelled split, and prints a JSON report:
