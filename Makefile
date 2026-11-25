@@ -85,10 +85,10 @@ audit:
 	$(PYTHON) -m pip_audit --strict --disable-pip --require-hashes -r requirements-mqtt.txt
 
 # requirements.txt pins every runtime and build dependency with hashes for the
-# image (Linux, Python 3.14). It is generated inside that image so the pins
+# image (Linux, Python 3.15). It is generated inside that image so the pins
 # match it on any development platform. DOCKER_LOCK_ARGS passes extra
 # `docker run` options, for example a proxy.
-LOCK_IMAGE ?= python:3.14.10-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+LOCK_IMAGE ?= python:3.15.2-slim@sha256:63bb298d2b7b88f176f51b5189f54ce6535c997682ea70885d2132f5d473a8a5
 PIP_TOOLS_VERSION ?= 7.6.1
 DOCKER_LOCK_ARGS ?=
 # $(1): extra pip-compile options; $(2): the lock file. The MQTT bridge's lock

@@ -207,7 +207,7 @@ The application is configured through environment variables. With docker compose
 
 ## Status and Known Limitations
 
-Implemented: everything described above and in [DEPLOYMENT.md](DEPLOYMENT.md), covered by the test suite (on Python 3.11 to 3.14, including the tests against PostgreSQL 18).
+Implemented: everything described above and in [DEPLOYMENT.md](DEPLOYMENT.md), covered by the test suite (on Python 3.11 to 3.15, including the tests against PostgreSQL 18).
 
 Experimental:
 
