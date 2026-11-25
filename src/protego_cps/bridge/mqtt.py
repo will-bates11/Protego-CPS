@@ -149,6 +149,9 @@ class MqttBridge:
         self.client_factory = client_factory
         self.clock = clock
         self.connected = threading.Event()
+        # Set while the broker has accepted every subscription of this
+        # connection: only from then on does it deliver to the bridge.
+        self.subscribed = threading.Event()
         self._stopping = threading.Event()
         self._queue: asyncio.Queue | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -167,6 +170,7 @@ class MqttBridge:
             logger.error("MQTT broker refused the connection: %s", reason_code)
             return
         self.connected.set()
+        self.subscribed.clear()
         self._failure_logged = None
         metrics.BRIDGE_CONNECTED.set(1, bridge=BRIDGE)
         logger.info(
@@ -191,8 +195,33 @@ class MqttBridge:
         self._connected_before = True
         client.subscribe([(s.topic, s.qos) for s in self.mapping.subscriptions])
 
+    def _on_subscribe(self, client, userdata, mid, reason_codes, properties=None):
+        """
+        The broker's answer to the subscriptions, one reason code per topic
+        filter in the order asked. A refused filter (no permission, a filter
+        the broker does not accept) delivers nothing and the broker does not
+        say so again, so it is reported here and keeps the bridge not ready.
+        """
+        filters = [s.topic for s in self.mapping.subscriptions]
+        refused = [
+            f"{topic[:200]} ({code})"
+            for topic, code in zip(filters, reason_codes, strict=False)
+            if code.is_failure
+        ]
+        if refused:
+            logger.error(
+                "The MQTT broker refused %d of %d subscription(s): %s. Nothing is delivered "
+                "for them; check what this user may subscribe to on the broker",
+                len(refused),
+                len(filters),
+                ", ".join(refused),
+            )
+            return
+        self.subscribed.set()
+
     def _on_disconnect(self, client, userdata, flags, reason_code, properties=None):
         self.connected.clear()
+        self.subscribed.clear()
         self._disconnected_at = time.monotonic()
         metrics.BRIDGE_CONNECTED.set(0, bridge=BRIDGE)
         if self._stopping.is_set():
@@ -321,6 +350,7 @@ class MqttBridge:
         )
         self._client = client
         client.on_connect_fail = self._on_connect_fail
+        client.on_subscribe = self._on_subscribe
         client.loop_start()
         try:
             while True:
@@ -334,6 +364,7 @@ class MqttBridge:
             # In a thread: the network thread may be handing a message to this loop.
             await asyncio.to_thread(client.loop_stop)
             self.connected.clear()
+            self.subscribed.clear()
             metrics.BRIDGE_CONNECTED.set(0, bridge=BRIDGE)
 
 
@@ -350,6 +381,7 @@ class BridgeStatus:
     def checks(self):
         return {
             "mqtt_connected": self.bridge.connected.is_set(),
+            "mqtt_subscribed": self.bridge.subscribed.is_set(),
             "kafka_producer": self.producer_started(),
         }
 
