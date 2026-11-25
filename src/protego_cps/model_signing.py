@@ -135,21 +135,18 @@ def verify_manifest(manifest: Any, trusted: dict[str, Ed25519PublicKey], name: s
     """
     Check a parsed manifest's version, key and signature.
     :param name: The model path, for messages.
-    :raises ModelIntegrityError: With the reason v1_manifest, unsupported_manifest,
-        untrusted_key or bad_signature.
+    :raises ModelIntegrityError: With the reason unsupported_manifest, untrusted_key
+        or bad_signature.
     """
     if not isinstance(manifest, dict):
         raise ModelIntegrityError(f"Unsupported manifest for {name}", "unsupported_manifest")
-    version = manifest.get("version")
-    if version == 1:
+    if manifest.get("version") != MANIFEST_VERSION or manifest.get("algorithm") != ALGORITHM:
+        # Among them the manifests of versions before 0.1.0 (version 1, HMAC).
         raise ModelIntegrityError(
-            f"{name} has a version 1 (HMAC) manifest, which is no longer accepted; run "
-            "`protego-cps models convert` where models are trained, or retrain (see "
-            "DEPLOYMENT.md, Upgrading)",
-            "v1_manifest",
+            f"Unsupported manifest for {name}: it was not written by this version's "
+            "`protego-cps train`; retrain",
+            "unsupported_manifest",
         )
-    if version != MANIFEST_VERSION or manifest.get("algorithm") != ALGORITHM:
-        raise ModelIntegrityError(f"Unsupported manifest for {name}", "unsupported_manifest")
     signer = manifest.get("key_id")
     if not isinstance(signer, str) or signer not in trusted:
         raise ModelIntegrityError(
@@ -223,9 +220,9 @@ def load_signer(path: str, passphrase_path: str | None = None) -> Signer:
             raise ConfigError("MODEL_SIGNING_KEY_PASSPHRASE_FILE is empty")
     if b"-----BEGIN" not in data:
         raise ConfigError(
-            "MODEL_SIGNING_KEY_FILE does not hold a PEM private key. It now names an Ed25519 "
-            "private key (create one with `protego-cps keygen`); an HMAC secret is only used "
-            "by `protego-cps models convert` (see DEPLOYMENT.md, Upgrading)"
+            "MODEL_SIGNING_KEY_FILE does not hold a PEM private key. It names an Ed25519 "
+            "private key (create one with `protego-cps keygen`); the shared secret of "
+            "versions before 0.1.0 is no longer used"
         )
     try:
         key = serialization.load_pem_private_key(data, password=passphrase)

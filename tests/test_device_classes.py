@@ -16,7 +16,6 @@ from protego_cps.detection import alerts
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
     class_model_files,
-    legacy_model_files,
     load_layer_model,
     model_path,
     remove_model,
@@ -166,13 +165,6 @@ def test_class_model_paths_and_discovery(tmp_path):
     assert not (tmp_path / "sensor__pump_model.skops").exists()
     assert not (tmp_path / "sensor__pump_model.skops.manifest.json").exists()
     remove_model(str(tmp_path / "sensor__pump_model.skops"))  # already gone
-    # Pickle models of earlier versions are found for conversion and clean-up only.
-    for name in ("sensor_model.pkl", "network__boiler-2_model.pkl", "notes.pkl", "x_model.pkl"):
-        (tmp_path / name).write_text("")
-    assert legacy_model_files(str(tmp_path)) == [
-        str(tmp_path / "network__boiler-2_model.pkl"),
-        str(tmp_path / "sensor_model.pkl"),
-    ]
 
 
 def test_bundle_device_class_is_checked_on_load(tmp_path):

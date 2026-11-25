@@ -35,13 +35,12 @@ from protego_cps.config.settings import (
     DEVICE_CLASSES,
     FEATURES,
     INGESTION,
-    LEGACY_HMAC_KEY,
     LOGGING,
     MODEL_DIR,
     MODEL_KEYS,
+    OBSOLETE_SIGNING_KEY,
     SERVICE,
     STATUS,
-    legacy_hmac_key,
 )
 from protego_cps.detection import first_training, injected, screening
 from protego_cps.detection.adversarial import evaluate_adversarial
@@ -51,7 +50,6 @@ from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
     class_model_files,
     fit_bundle,
-    legacy_model_files,
     load_signed_bundle,
     manifest_path,
     model_path,
@@ -142,7 +140,7 @@ class NeverFlagsError(TrainingDataError):
 
 def trainer_signer():
     """
-    Load the private key that train and models convert sign with.
+    Load the private key that train signs with.
     :raises ConfigError: If MODEL_SIGNING_KEY_FILE is unset, unreadable, too
         permissive or not an Ed25519 private key.
     """
@@ -162,12 +160,19 @@ def detector_trusted_keys():
         misconfiguration cannot put signing power back in the detection service,
         or if MODEL_TRUSTED_KEYS_FILE is unset or invalid.
     """
+    if OBSOLETE_SIGNING_KEY:
+        # Kept for one release after the shared secret's last use (#52), so a
+        # deployment that still distributes it to the detection service notices.
+        raise ConfigError(
+            "MODEL_SIGNING_KEY is set, but it is obsolete: models are signed with an Ed25519 "
+            "key and the detection service holds public keys only "
+            "(MODEL_TRUSTED_KEYS_FILE); remove it"
+        )
     present = [
         name
         for name, value in (
             ("MODEL_SIGNING_KEY_FILE", MODEL_KEYS["signing_key_file"]),
             ("MODEL_SIGNING_KEY_PASSPHRASE_FILE", MODEL_KEYS["signing_key_passphrase_file"]),
-            ("MODEL_SIGNING_KEY", LEGACY_HMAC_KEY),
         )
         if value
     ]
@@ -471,10 +476,6 @@ def train_models(
         if key not in selected_records and not kept:
             remove_model(path)
             logger.info("Removed %s model for device class %s", *key)
-    # Pickle models of earlier versions are never loaded; the new models replace them.
-    for path in legacy_model_files(model_dir):
-        remove_model(path)
-        logger.info("Removed %s, a pickle model replaced by the new skops models", path)
     return bundles
 
 
@@ -588,10 +589,10 @@ def cmd_train(args):
                 "--export-training-data must be outside MODEL_DIR, which the detection "
                 "service can read"
             )
-    if LEGACY_HMAC_KEY:
+    if OBSOLETE_SIGNING_KEY:
         logger.warning(
-            "MODEL_SIGNING_KEY is set but no longer used to sign models; remove it once "
-            "`protego-cps models convert` has run"
+            "MODEL_SIGNING_KEY is set but obsolete: models are signed with "
+            "MODEL_SIGNING_KEY_FILE; remove it"
         )
     logger.info("Signing models with key %s", args.signer.key_id)
     try:
@@ -1366,33 +1367,6 @@ def cmd_evaluate(args):
     return EXIT_OK
 
 
-# models
-
-
-def cmd_models_convert(args):
-    from protego_cps.detection.legacy_models import convert_models
-
-    if args.hmac_key_file:
-        try:
-            with open(args.hmac_key_file, "rb") as f:
-                secret = legacy_hmac_key(f.read(64 * 1024).rstrip(b"\r\n"))
-        except OSError as e:
-            raise ConfigError(f"Cannot read --hmac-key-file: {e.strerror}") from None
-    else:
-        secret = legacy_hmac_key(LEGACY_HMAC_KEY)
-    trusted = TrustedKeys(args.trusted_keys) if args.trusted_keys else None
-    results = convert_models(MODEL_DIR, args.signer, secret, trusted)
-    for result in results:
-        detail = f": {result.detail}" if result.detail else ""
-        print(f"{result.status} {result.path}{detail}")
-    counts = Counter(result.status for result in results)
-    print(
-        f"{counts['converted']} converted to skops and signed with key {args.signer.key_id}, "
-        f"{counts['failed']} not converted"
-    )
-    return EXIT_FAILURE if counts["failed"] else EXIT_OK
-
-
 # entry point
 
 COMMANDS = {
@@ -1408,7 +1382,6 @@ COMMANDS = {
     "demo": cmd_demo,
     "evaluate": cmd_evaluate,
     "keygen": cmd_keygen,
-    "models": cmd_models_convert,
 }
 
 
@@ -1421,7 +1394,7 @@ def main(argv=None):
         return EXIT_CONFIG
     try:
         # Key roles are checked before anything else runs, and fail closed.
-        if args.command in ("train", "models"):
+        if args.command == "train":
             args.signer = trainer_signer()
         elif args.command == "detect":
             args.trusted_keys = detector_trusted_keys()

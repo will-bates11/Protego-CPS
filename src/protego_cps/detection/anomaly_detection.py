@@ -236,8 +236,6 @@ class ModelMismatchError(Exception):
 # "pairs", the paired-field check (see protego_cps.detection.pairs).
 BUNDLE_FORMAT = 3
 MODEL_SUFFIX = ".skops"
-# Model files of earlier versions: pickles, converted by `protego-cps models convert`.
-LEGACY_SUFFIX = ".pkl"
 
 
 def bundle_metadata(bundle: dict[str, Any]) -> dict[str, Any]:
@@ -254,18 +252,6 @@ def model_path(model_dir: str, layer: str, device_class: str | None = None) -> s
 
 _LAYER = "|".join(LAYERS)
 _CLASS_MODEL_FILE = re.compile(rf"({_LAYER})__({CLASS_NAME.pattern})_model\.skops")
-_LEGACY_MODEL_FILE = re.compile(rf"({_LAYER})(__{CLASS_NAME.pattern})?_model\.pkl")
-
-
-def legacy_model_files(model_dir: str) -> list[str]:
-    """Pickle model files left by earlier versions, which are never loaded."""
-    try:
-        names = os.listdir(model_dir)
-    except FileNotFoundError:
-        return []
-    return sorted(
-        os.path.join(model_dir, name) for name in names if _LEGACY_MODEL_FILE.fullmatch(name)
-    )
 
 
 def class_model_files(model_dir: str) -> dict[tuple[str, str], str]:

@@ -405,25 +405,7 @@ def parse_main(argv=None):
         action="store_true",
         help="do nothing, successfully, when the key pair already exists",
     )
-    models = commands.add_parser("models", help="manage model files")
-    model_commands = models.add_subparsers(dest="models_command", required=True, metavar="ACTION")
-    convert = model_commands.add_parser(
-        "convert",
-        help="convert the pickle models in MODEL_DIR to skops models signed with "
-        "MODEL_SIGNING_KEY_FILE, after verifying them",
-    )
-    convert.add_argument(
-        "--hmac-key-file",
-        help="file holding the old MODEL_SIGNING_KEY, for version 1 (HMAC) manifests "
-        "(default: the variable)",
-    )
-    convert.add_argument(
-        "--trusted-keys",
-        metavar="FILE",
-        help="public keys version 2 manifests may be signed with, besides the signing key's own",
-    )
     _describe(commands)
-    _describe(model_commands)
     return parser.parse_args(argv)
 
 

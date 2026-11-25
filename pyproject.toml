@@ -17,7 +17,6 @@ dependencies = [
     "scipy>=1.11",
     "aiokafka>=0.11",
     "psycopg2-binary>=2.9.9",
-    "joblib>=1.3",
     "cryptography>=46",
     "skops>=0.16",
 ]
@@ -100,5 +99,5 @@ strict_equality = true
 
 [[tool.mypy.overrides]]
 # These libraries ship no type information.
-module = ["sklearn.*", "joblib.*", "scipy.*", "aiokafka.*", "skops.*"]
+module = ["sklearn.*", "scipy.*", "aiokafka.*", "skops.*"]
 ignore_missing_imports = true

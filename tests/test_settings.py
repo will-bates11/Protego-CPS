@@ -1,7 +1,7 @@
 import pytest
 
 from protego_cps.config.errors import ConfigError
-from protego_cps.config.settings import legacy_hmac_key, load_settings
+from protego_cps.config.settings import load_settings
 
 REAL_DB = {"DB_PASSWORD": "a-real-database-password"}
 
@@ -30,7 +30,7 @@ def test_mock_mode_defaults():
     assert s.kafka["max_message_bytes"] == 65536
     assert s.logging == {"log_file": "logs/cps_detection.log", "log_level": "INFO"}
     assert s.model_dir == "models"
-    assert s.legacy_hmac_key is None
+    assert s.obsolete_signing_key is False
     assert s.model_keys == {
         "signing_key_file": None,
         "signing_key_passphrase_file": None,
@@ -241,22 +241,13 @@ def test_model_key_paths():
     }
 
 
-def test_legacy_hmac_key_is_bytes():
-    key = "k" * 40
-    assert load(DB_MOCK="true", MODEL_SIGNING_KEY=key).legacy_hmac_key == key.encode()
-
-
-def test_short_legacy_hmac_key_is_only_rejected_where_used():
-    # Every command loads settings; only `models convert` uses the old secret.
-    assert load(DB_MOCK="true", MODEL_SIGNING_KEY="short").legacy_hmac_key == b"short"
-    with pytest.raises(ConfigError, match="at least 32"):
-        legacy_hmac_key(b"short")
-
-
-def test_legacy_hmac_key_not_in_repr():
+def test_the_obsolete_signing_secret_is_noted_but_not_kept():
+    # MODEL_SIGNING_KEY signed models before 0.1.0 (#52): only that it is set is recorded.
     key = "k" * 40
     s = load(DB_MOCK="true", MODEL_SIGNING_KEY=key)
+    assert s.obsolete_signing_key is True
     assert key not in repr(s)
+    assert load(DB_MOCK="true", MODEL_SIGNING_KEY="").obsolete_signing_key is False
 
 
 # Ingestion and detection
