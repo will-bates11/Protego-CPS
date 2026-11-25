@@ -93,14 +93,30 @@ def finding_severity(finding: dict[str, Any]) -> str:
     """
     Severity of a finding by the layers involved: significant, silent (see
     protego_cps.detection.silence) and linked from nearby windows (see
-    protego_cps.detection.correlation.FindingLinker).
+    protego_cps.detection.correlation.FindingLinker). One layer is low, two
+    medium, all three high; a reading beyond a physical limit makes it at
+    least medium (see beyond_limits).
     """
     involved = (
         set(finding.get("layers") or ())
         | set(finding.get("silent_layers") or ())
         | set(finding.get("linked_layers") or ())
     )
-    return severity(len(involved))
+    by_layers = severity(len(involved))
+    if by_layers == "low" and beyond_limits(finding):
+        return "medium"
+    return by_layers
+
+
+def beyond_limits(finding: dict[str, Any]) -> bool:
+    """
+    Whether a record of the finding has a reading beyond a configured physical
+    limit (see "Physical limits" in DEPLOYMENT.md). The site declared such a
+    reading impossible, so it is a fault or a manipulation whatever the other
+    layers show, and the finding is at least medium (issue #148).
+    """
+    per_layer = finding.get("per_layer") or {}
+    return any((stats or {}).get("beyond_limits") for stats in per_layer.values())
 
 
 def finding_id(source_id: str | None, window_start: str, window_end: str, mode: str) -> str:
@@ -129,6 +145,10 @@ def _merge_layer(existing: dict[str, Any] | None, new: dict[str, Any] | None) ->
             if record_id not in ids:
                 ids.append(record_id)
     best["record_ids"] = ids[:MAX_RECORD_IDS]
+    # Severity depends on it (see beyond_limits): a revision with stronger
+    # evidence of another kind must not drop the limit violation.
+    if any("beyond_limits" in stats for stats in candidates):
+        best["beyond_limits"] = max(int(stats.get("beyond_limits") or 0) for stats in candidates)
     return best
 
 

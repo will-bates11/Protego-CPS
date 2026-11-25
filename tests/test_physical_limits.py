@@ -229,6 +229,10 @@ def test_readings_beyond_the_limits_in_force_are_strong_anomalies(storage, limit
     (finding,) = [f for f in findings if f["source_id"] == "plc-1"]
     stats = finding["per_layer"]["sensor"]
     assert stats["beyond_limits"] == 3 and stats["strong"]
+    # One layer alone is a low finding; a reading the site declared impossible
+    # makes it medium, so it is alerted on at the defaults (issue #148).
+    assert finding["layers"] == ["sensor"]
+    assert finding["severity"] == "medium"
 
 
 def test_without_limits_nothing_is_flagged_beyond_them(storage, limited):

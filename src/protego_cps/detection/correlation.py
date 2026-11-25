@@ -36,7 +36,8 @@ windows are reduced to their best windows so that one attack is reported
 once (see FindingMerger).
 
 Single-layer findings are kept at low severity, since a spoofed sensor or a
-quiet network intrusion may only show in one layer.
+quiet network intrusion may only show in one layer; one with a reading beyond
+a configured physical limit is medium (see protego_cps.findings.beyond_limits).
 
 An attack whose layers fall in different windows, spread over time or
 stamped into different windows, would never correlate. With
@@ -60,7 +61,6 @@ import pandas as pd
 from scipy.stats import binom
 
 from protego_cps.findings import MAX_RECORD_IDS, finding_id, finding_severity
-from protego_cps.findings import severity as _severity
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 
 logger = logging.getLogger(__name__)
@@ -276,18 +276,17 @@ def window_findings(
     for start, source in sorted(windows):
         per_layer = windows[(start, source)]
         layers = [layer for layer in LAYERS if layer in per_layer]
-        findings.append(
-            {
-                "source_id": source,
-                "window_start": start.isoformat(),
-                "window_end": (start + window).isoformat(),
-                "layers": layers,
-                "layer_count": len(layers),
-                "correlated": len(layers) >= min_layers,
-                "severity": _severity(len(layers)),
-                "per_layer": {layer: per_layer[layer] for layer in layers},
-            }
-        )
+        finding = {
+            "source_id": source,
+            "window_start": start.isoformat(),
+            "window_end": (start + window).isoformat(),
+            "layers": layers,
+            "layer_count": len(layers),
+            "correlated": len(layers) >= min_layers,
+            "per_layer": {layer: per_layer[layer] for layer in layers},
+        }
+        finding["severity"] = finding_severity(finding)
+        findings.append(finding)
     return findings
 
 
