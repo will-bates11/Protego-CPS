@@ -1,6 +1,7 @@
 """At-least-once alert delivery from stored findings (issue #49)."""
 
 import asyncio
+import logging
 from datetime import datetime, timedelta
 
 import pytest
@@ -69,6 +70,30 @@ def _publisher(producer, min_severity="medium", **options):
 
 def _deliver(publisher, storage):
     return asyncio.run(publisher.deliver(storage))
+
+
+def test_the_first_missing_alert_topic_line_is_not_an_error(caplog):
+    # What the Kafka client logs when the first alert asks for a topic the
+    # broker has yet to create (issue #147).
+    client = logging.getLogger("aiokafka.cluster")
+    publisher = _publisher(Producer())
+
+    def missing(topic):
+        client.error("Topic %s not found in cluster metadata", topic)
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(publisher.start())
+        missing("cps_alerts")
+        missing("cps_alerts")
+        missing("another_topic")
+        asyncio.run(publisher.stop())
+        missing("cps_alerts")
+    records = [r for r in caplog.records if r.name == "aiokafka.cluster"]
+    assert [r.levelname for r in records] == ["INFO", "ERROR", "ERROR", "ERROR"]
+    assert "does not exist yet" in records[0].getMessage()
+    assert "cps_alerts" in records[0].getMessage()
+    assert records[1].getMessage() == "Topic cps_alerts not found in cluster metadata"
+    assert not client.filters
 
 
 def test_severities_at_least():
