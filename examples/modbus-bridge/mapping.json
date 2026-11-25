@@ -1,0 +1,19 @@
+{
+  "mode": "passive",
+  "zeek_log": "/zeek/logs/current/protego_modbus.log",
+  "devices": [
+    {
+      "server": "10.20.0.11",
+      "port": 502,
+      "unit": 1,
+      "source_id": "pump-1",
+      "layer": "sensor",
+      "table": "holding",
+      "fields": {
+        "sensor_1": {"address": 100, "type": "float32"},
+        "sensor_2": {"address": 102, "type": "uint16", "scale": 0.1},
+        "sensor_3": {"address": 103, "type": "int16", "scale": 0.01, "offset": -5}
+      }
+    }
+  ]
+}

@@ -804,9 +804,9 @@ Limits: a producer can still write records for every source allowed on its own t
 
 ## Bridges from OT sources
 
-Records enter only through the layers' Kafka topics. A bridge reads an OT source and produces its readings there, as the JSON messages ingestion validates: `protego-cps-bridge <kind> --mapping FILE`. Each bridge is its own process, so OT protocol libraries and OT network access stay out of the detection and ingestion services, and a bridge can run close to the OT network (for example in a DMZ) with only Kafka access onwards. The MQTT bridge exists (#112); OPC UA (#113) and Modbus (#114) are planned.
+Records enter only through the layers' Kafka topics. A bridge reads an OT source and produces its readings there, as the JSON messages ingestion validates: `protego-cps-bridge <kind> --mapping FILE`. Each bridge is its own process, so OT protocol libraries and OT network access stay out of the detection and ingestion services, and a bridge can run close to the OT network (for example in a DMZ) with only Kafka access onwards. The MQTT bridge (#112) and the Modbus bridge (#114) exist; OPC UA (#113) is planned.
 
-A bridge needs the Kafka settings (`KAFKA_*`, the same TLS and SASL options as the other services), `FEATURES_FILE` and `DEVICE_CLASSES_FILE` when they are used (to know the layers' field names), `STATUS_BIND`/`STATUS_PORT` and `LOG_*`; it never connects to the database and needs none of its settings. Its dependencies are an optional extra, not in the detection image: `pip install 'protego-cps[mqtt]'`, or the bridge image built from the same Dockerfile with the MQTT lock, `docker build --build-arg REQUIREMENTS=requirements-mqtt.txt -t protego-cps-bridge .`. Run it with `DB_MOCK=true` in its environment so that `protego-cps-health --service` (the image's health check) needs no database settings either.
+A bridge needs the Kafka settings (`KAFKA_*`, the same TLS and SASL options as the other services), `FEATURES_FILE` and `DEVICE_CLASSES_FILE` when they are used (to know the layers' field names), `STATUS_BIND`/`STATUS_PORT` and `LOG_*`; it never connects to the database and needs none of its settings. The MQTT bridge's dependencies are an optional extra, not in the detection image (the Modbus bridge has none): `pip install 'protego-cps[mqtt]'`, or the bridge image built from the same Dockerfile with the MQTT lock, `docker build --build-arg REQUIREMENTS=requirements-mqtt.txt -t protego-cps-bridge .`. Run it with `DB_MOCK=true` in its environment so that `protego-cps-health --service` (the image's health check) needs no database settings either.
 
 Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka fails or the bridge cannot start (for its supervisor to restart it), 2 for a configuration error, reported in one line: the environment, the mapping file, or the extra not installed.
 
@@ -916,6 +916,106 @@ COMPOSE_ENV_FILES=.env,certs/tls.env
 Checked on a running stack against an Eclipse Mosquitto broker with TLS and a password: without the other overrides, five published messages were stored as records of five sources and the bridge was healthy; with the TLS and monitoring overrides together, the records were stored over SASL_SSL and Prometheus scraped the bridge.
 
 Not supported yet: one reading per message (a topic per tag, which needs combining several messages into one record) and Sparkplug B payloads (#117).
+
+### Modbus
+
+`protego-cps-bridge modbus --mapping modbus.json` turns Modbus/TCP register values into records. It has two modes, and the first is the one to use wherever a monitoring port exists:
+
+- **Passive** (`"mode": "passive"`): Zeek listens on a SPAN or TAP port and logs the values of the read responses that the plant's own masters already cause; the bridge follows that log. Nothing is sent to the control network, and the bridge needs no access to it: only the log file.
+- **Polling** (`"mode": "polling"`): the bridge reads the devices itself. For sites without a monitoring port; see "Polling" below for its limits.
+
+The bridge needs no extra and is in the default image. In a container, mount the mapping (and in passive mode Zeek's log directory) read-only:
+
+```bash
+docker run -d --name modbus-bridge --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -e DB_MOCK=true -e LOG_FILE= -e KAFKA_BOOTSTRAP_SERVERS=kafka.example:9092 -e STATUS_PORT=8080 \
+  -v /opt/protego/modbus.json:/app/bridge/mapping.json:ro \
+  -v /opt/zeek/logs:/zeek/logs:ro \
+  protego-cps protego-cps-bridge modbus --mapping /app/bridge/mapping.json
+```
+
+There is no compose override for it: where it runs depends on where Zeek runs, usually a monitoring host outside the compose stack.
+
+```json
+{
+  "mode": "passive",
+  "zeek_log": "/zeek/logs/current/protego_modbus.log",
+  "devices": [
+    {"server": "10.20.0.11", "port": 502, "unit": 1,
+     "source_id": "pump-1", "layer": "sensor", "table": "holding",
+     "fields": {
+       "sensor_1": {"address": 100, "type": "float32"},
+       "sensor_2": {"address": 102, "type": "uint16", "scale": 0.1},
+       "sensor_3": {"address": 103, "type": "int16", "scale": 0.01, "offset": -5}
+     }}
+  ]
+}
+```
+
+Each entry of `devices` makes the records of one source and layer from one table of one Modbus server (`server`, `port`, default 502) and unit (`unit`, default 1):
+
+| `table` | Function code read | Field types |
+|---|---|---|
+| `holding` | 3 | `int16`, `uint16`, `int32`, `uint32`, `float32`, `int64`, `uint64`, `float64` |
+| `input` | 4 | the same |
+| `coil` | 1 | `bit` (0 or 1) |
+| `discrete` | 2 | `bit` |
+
+- `unit` is the unit id the requests carry: 1 for most devices, often 255 or 0 for a device addressed directly over TCP, and the slave address behind a serial gateway. In passive mode it must be the one the plant's master uses.
+- `address` is the protocol's address, from 0: the holding register a vendor's documentation calls 40001 is address 0, and 40101 is address 100.
+- A value of two or four registers takes `word_order`: `"big"` (the default, most significant register first) or `"little"`. `byte_order` (`"big"` by default) is the order of the two bytes within each register. Devices differ; check a known value.
+- The value is multiplied by `scale` (default 1) and `offset` (default 0) is added. A register holding NaN or infinity, or a result that is not a finite number, drops the reading (`non_finite_value`).
+- `kafka_topic` sends the entry's records to that topic instead of the layer's (see "Binding sources to producers").
+- A source has one entry per layer. An entry's fields must be every field of the layer (ingestion rejects a record with a field missing) and must lie within 125 registers, or 2,000 coils, which is the most one Modbus read returns.
+
+**One record comes from one read.** The bridge never puts values read at different times into one record, and never repeats a register that was not read again: repeating the last value would hide a frozen or silenced device from the stuck-value, replay and silence checks. The cost is the limit above. In passive mode it also means the plant's master must read an entry's registers in one request: a read that holds only part of an entry's block makes no record (and is not an error, since most traffic on the wire is someone else's). If the master reads a device's values in several requests, map each request's block as its own source, or use polling. Combining reads into one record is the same question as one reading per MQTT message (#117) and is not built.
+
+A reading that cannot become a record is counted in `protego_bridge_messages_total{bridge="modbus", outcome}` and logged without its contents. Status endpoints: `/readyz` is ready while the bridge is reading its source (`zeek_log`: the log file is open; or `modbus_servers`: every polled server answered its last read) and its Kafka producer is started. `protego_bridge_connected{bridge="modbus"}`, `protego_bridge_connect_failures_total{bridge="modbus", reason}` and `protego_bridge_last_produced_timestamp_seconds{bridge="modbus"}` are as for the MQTT bridge; alert when the last one gets old, which in passive mode is also what shows that Zeek stopped or the master stopped reading.
+
+Modbus/TCP has no authentication and no encryption. Whoever can put packets on the monitored network, or answer in place of a device, decides what the bridge reads; the bridge validates the form of every value and trusts none of them, but it cannot tell a forged reading from a real one. That is the protocol's property, and the reason the readings go through detection.
+
+#### Passive: Zeek on a monitoring port
+
+`docs/zeek/protego-modbus.zeek` is a Zeek script that writes one JSON line per Modbus read response (function codes 1 to 4) to `protego_modbus.log`, with the start address taken from the request it answers, since a response does not repeat it. Writes and other function codes are not logged, nor is a response whose request Zeek did not see. Tested with Zeek 9.0.1.
+
+```bash
+# On the monitoring host, on the interface that receives the mirrored traffic:
+zeek -i eth1 docs/zeek/protego-modbus.zeek
+# or, in a managed installation, in local.zeek:
+#   @load /opt/protego/protego-modbus.zeek
+#   redef ProtegoModbus::extra_ports += { 1502/tcp };   # Modbus on other ports than 502
+```
+
+```json
+{"ts":1795630910.82502,"uid":"CO92aGNXSqFgJJrqj","server":"10.20.0.11","server_port":502,"unit":1,"func":3,"address":100,"quantity":4,"values":[16804,0,235,65535]}
+```
+
+- `zeek_log` is the absolute path of that file as the bridge sees it. With ZeekControl that is `<logdir>/current/protego_modbus.log`; mount the directory read-only into the bridge's container. `server` in the mapping is the device's IP address as it appears on the monitored network.
+- The bridge starts at the end of the file and follows it, through Zeek's log rotation (the file renamed and a new one started) and truncation; a file that appears after the bridge started is read from its beginning. Readings logged while the bridge was not running are not read: there is no replay after a restart.
+- Zeek writes its log with a short delay: with Zeek 9.0.1 on a live interface, a record was produced about 0.7 s after the response was on the wire.
+- The event time of a record is the time Zeek saw the response.
+- While the file cannot be opened the bridge is not ready, says why once (`Cannot open the Zeek log ...: No such file or directory; retrying`), and keeps trying. Zeek creates the file with the first read response it sees, so a bridge started before any Modbus traffic waits there.
+- The bridge opens no connection to any device in this mode; a test replaces the function that opens connections with one that fails and runs the mode on a log recorded by Zeek.
+
+#### Polling
+
+Polling sends requests to control devices, which a monitoring system should not do without the agreement of whoever answers for the plant. The bridge's limits:
+
+- **Reads only.** One function in the bridge builds requests, and it refuses every function code but 1 to 4 (read coils, discrete inputs, holding registers, input registers). There is no code path that writes a coil or register or runs a diagnostic function; the tests ask it for every other function code and check every request a test server receives.
+- **Approval on record.** The bridge refuses to start unless the mapping has `polling_approved_by`, naming who approved polling these devices. It logs that name at WARNING at every start.
+- **Rate.** Each entry is read once per `interval_seconds` (default 5, at least 1), and a server is sent one request at a time, on one connection: the next request goes out after the answer to the last. A server that does not answer, or cannot be reached, is not asked more often than one that does; attempts back off to a minute.
+- **Answers are checked.** An answer must be the answer to the request (transaction, unit, function, length); otherwise, or after `timeout_seconds` (default 3) without one, the connection is closed and opened again, so a late answer is never taken for the next one's. A Modbus exception (the device refuses the block) is counted as `modbus_exception_<code>` and the other entries are still read.
+
+```json
+{
+  "mode": "polling",
+  "polling_approved_by": "J. Smith, operations manager, change 2026-114",
+  "interval_seconds": 5,
+  "devices": [ ... as above; "server" may be a host name ... ]
+}
+```
+
+Poll a historian, a data concentrator or a gateway that mirrors the registers rather than the controllers themselves, where one exists: some older controllers serve few connections and slow their scan under extra requests. Entries for the same `server` and `port` share one connection; write a server the same way in every entry. Modbus over TLS (port 802) and serial lines are not supported.
 
 ## Detection models
 
