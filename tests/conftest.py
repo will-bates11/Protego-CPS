@@ -31,18 +31,29 @@ def storage():
     set_storage(None)
 
 
-@pytest.fixture
+LOGGERS = ("", "protego_cps")
+
+
+@pytest.fixture(autouse=True)
 def restore_root_logging():
-    """Restore the root logger after tests that reconfigure logging."""
-    root = logging.getLogger()
-    handlers = root.handlers[:]
-    level = root.level
+    """
+    Leave the root and protego_cps loggers as each test found them. A test
+    that runs a command configures logging on the stderr pytest captures for
+    that test; left in place, the handler writes to a closed stream in every
+    later test, and logging prints a traceback for each line (issue #149).
+    pytest's own capture handlers change with each phase of a test and are
+    left to pytest.
+    """
+    before = {name: logging.getLogger(name) for name in LOGGERS}
+    state = {name: (logger.handlers[:], logger.level) for name, logger in before.items()}
     yield
-    for handler in root.handlers[:]:
-        if handler not in handlers:
-            handler.close()
-    root.handlers[:] = handlers
-    root.setLevel(level)
+    for name, logger in before.items():
+        handlers, level = state[name]
+        for handler in logger.handlers[:]:
+            if handler not in handlers and not type(handler).__module__.startswith("_pytest"):
+                logger.removeHandler(handler)
+                handler.close()
+        logger.setLevel(level)
 
 
 @pytest.fixture

@@ -72,3 +72,29 @@ def test_reconfiguring_replaces_handlers(tmp_path):
     configure_logging("INFO", str(tmp_path / "a.log"))
     configure_logging("INFO", None)
     assert len(logging.getLogger().handlers) == 1
+
+
+def _own_handlers():
+    return [
+        handler
+        for name in ("", "protego_cps")
+        for handler in logging.getLogger(name).handlers
+        if not type(handler).__module__.startswith("_pytest")
+    ]
+
+
+def test_a_test_that_configures_logging():
+    """The first half of the test below: leaves handlers for the fixture to remove."""
+    configure_logging("DEBUG", None)
+    logging.getLogger("protego_cps").addHandler(logging.NullHandler())
+    assert len(_own_handlers()) == 2
+
+
+def test_the_next_test_finds_no_handler_left_by_it(capsys):
+    """
+    Issue #149: every test gets the loggers as they were before the previous
+    one, so no handler is left writing to a stream pytest has closed.
+    """
+    assert _own_handlers() == []
+    logging.getLogger("protego_cps.test").error("after a test that configured logging")
+    assert "Logging error" not in capsys.readouterr().err
