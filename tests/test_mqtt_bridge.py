@@ -259,20 +259,29 @@ class FakeProducer:
         return future
 
 
+class Code:
+    """A reason code, as paho gives one to its callbacks."""
+
+    def __init__(self, failure=False, text="Granted QoS 1"):
+        self.is_failure, self.text = failure, text
+
+    def __str__(self):
+        return self.text
+
+
 class FakeClient:
     def __init__(self, messages):
         self.messages = messages
         self.acks = []
         self.callbacks = None
+        self.granted = Code()
+        self.on_subscribe = None
 
     def loop_start(self):
         on_connect, on_message = self.callbacks
 
         class Flags:
             session_present = False
-
-        class Code:
-            is_failure = False
 
         def deliver():
             on_connect(self, None, Flags(), Code())
@@ -286,6 +295,8 @@ class FakeClient:
 
     def subscribe(self, filters):
         self.subscribed = filters
+        if self.on_subscribe is not None:
+            self.on_subscribe(self, None, 1, [self.granted] * len(filters))
 
     def disconnect(self):
         pass
@@ -450,13 +461,61 @@ def test_a_requested_stop_is_not_reported_as_a_lost_connection(tmp_path, caplog)
     assert "reconnecting" not in caplog.text and "(stopping)" in caplog.text
 
 
+def test_a_refused_subscription_is_reported_and_keeps_the_bridge_not_ready(tmp_path, caplog):
+    """
+    Issue #144: a broker that refuses a subscription (no permission for the
+    topic filter) answers the connection normally and then delivers nothing.
+    """
+
+    async def run(bridge):
+        task = asyncio.create_task(bridge.run())
+        deadline = time.monotonic() + 5
+        while not bridge.connected.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        state = bridge.connected.is_set(), bridge.subscribed.is_set()
+        ready = BridgeStatus(bridge, lambda: True).ready()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return state, ready
+
+    bridge, client = _bridge(tmp_path, [], FakeProducer())
+    assert asyncio.run(run(bridge)) == ((True, True), True)
+    assert not bridge.subscribed.is_set()  # cleared when the bridge stops
+
+    bridge, client = _bridge(tmp_path, [], FakeProducer())
+    client.granted = Code(failure=True, text="Not authorized")
+    with caplog.at_level(logging.ERROR):
+        assert asyncio.run(run(bridge)) == ((True, False), False)
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and "refused 1 of 1 subscription(s)" in errors[0]
+    assert "plant/+/process (Not authorized)" in errors[0]
+
+
+def test_a_lost_connection_is_not_subscribed_until_the_broker_answers_again(tmp_path):
+    bridge, client = _bridge(tmp_path, [], FakeProducer())
+    bridge.subscribed.set()
+    bridge._on_disconnect(client, None, None, "Keep alive timeout")
+    assert not bridge.subscribed.is_set()
+    bridge.subscribed.set()
+    # A new connection: not subscribed until this connection's SUBACK.
+    bridge._on_connect(client, None, type("Flags", (), {"session_present": True})(), Code())
+    assert bridge.connected.is_set() and not bridge.subscribed.is_set()
+    bridge._on_subscribe(client, None, 1, [Code()])
+    assert bridge.subscribed.is_set()
+
+
 def test_bridge_status():
     class Bridge:
         connected = threading.Event()
+        subscribed = threading.Event()
 
     status = BridgeStatus(Bridge(), lambda: True)
     assert not status.ready() and status.checks()["mqtt_connected"] is False
     Bridge.connected.set()
+    # Connected is not enough: the broker delivers once it accepted the subscriptions.
+    assert not status.ready() and status.checks()["mqtt_subscribed"] is False
+    Bridge.subscribed.set()
     assert status.ready() and status.feed_lost() == [] and status.shards() is None
 
 
@@ -474,6 +533,7 @@ def test_the_bridge_serves_its_status_endpoints_over_http():
 
     class Bridge:
         connected = threading.Event()
+        subscribed = threading.Event()
 
     def get(path):
         try:
@@ -489,6 +549,7 @@ def test_the_bridge_serves_its_status_endpoints_over_http():
         code, body = get("/readyz")
         assert code == 503 and json.loads(body)["checks"]["mqtt_connected"] is False
         Bridge.connected.set()
+        Bridge.subscribed.set()
         code, body = get("/readyz")
         report = json.loads(body)
         assert code == 200 and report["status"] == "ready"
@@ -569,20 +630,29 @@ def _reading(i, source="pump-1"):
 
 
 async def _bridge_messages(mapping, publish, count, producer=None, timeout=15.0):
+    """
+    Run a bridge against the test broker: wait until it is connected and the
+    broker has accepted its subscriptions (before that, what is published is
+    not delivered to a new session: issue #144), publish, then wait for
+    `count` records. Each wait has `timeout` seconds of its own, so a slow
+    connection does not shorten the wait for receipt.
+    :return: (subscribed, producer, the bridge's task)
+    """
     producer = producer or FakeProducer()
     bridge = MqttBridge(mapping, producer, TOPICS, 65536)
     task = asyncio.create_task(bridge.run())
     deadline = time.monotonic() + timeout
-    while not bridge.connected.is_set() and time.monotonic() < deadline and not task.done():
+    while not bridge.subscribed.is_set() and time.monotonic() < deadline and not task.done():
         await asyncio.sleep(0.05)
-    connected = bridge.connected.is_set()
-    if connected and publish:
+    subscribed = bridge.connected.is_set() and bridge.subscribed.is_set()
+    if subscribed and publish:
         await asyncio.to_thread(_publish, publish)
+    deadline = time.monotonic() + timeout
     while len(producer.sent) < count and time.monotonic() < deadline and not task.done():
         await asyncio.sleep(0.05)
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
-    return connected, producer, task
+    return subscribed, producer, task
 
 
 @pytest.mark.integration
