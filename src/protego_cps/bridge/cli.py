@@ -1,5 +1,5 @@
 """
-`protego-cps-bridge KIND --mapping FILE` (issue #45; MQTT in #112).
+`protego-cps-bridge KIND --mapping FILE` (issue #45; MQTT in #112, Modbus in #114).
 
 Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka
 fails or the bridge cannot start, 2 for a configuration error (the
@@ -11,6 +11,7 @@ import logging
 import signal
 import sys
 
+from protego_cps.bridge import modbus_mapping
 from protego_cps.bridge.mqtt_mapping import MappingError, load_mapping
 from protego_cps.cli.arguments import parse_bridge
 from protego_cps.config.settings import CLASS_FEATURES, FEATURES, KAFKA, LOGGING, STATUS
@@ -35,14 +36,17 @@ def fields_by_layer(features=None, class_features=None) -> dict[str, set[str]]:
     return fields
 
 
-async def _run_mqtt(mapping) -> int:
-    from protego_cps.bridge.mqtt import BridgeStatus, MqttBridge
+async def _run(name: str, make) -> int:
+    """
+    Run a bridge until it is stopped or fails.
+    :param make: Given the producer, returns (the bridge, its status class).
+    """
     from protego_cps.kafka_client import create_producer
 
     producer = create_producer()
-    bridge = MqttBridge(mapping, producer, KAFKA["topics"], KAFKA["max_message_bytes"])
+    bridge, status_class = make(producer)
     started = False
-    status = BridgeStatus(bridge, lambda: started)
+    status = status_class(bridge, lambda: started)
     server = start_status_server(status, STATUS["bind"], STATUS["port"]) if STATUS["port"] else None
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
@@ -58,10 +62,10 @@ async def _run_mqtt(mapping) -> int:
         started = True
         await bridge.run()
     except asyncio.CancelledError:
-        logger.info("MQTT bridge stopped")
+        logger.info("%s bridge stopped", name)
         return EXIT_OK
     except Exception as e:
-        logger.error("MQTT bridge failed: %s: %s", type(e).__name__, e)
+        logger.error("%s bridge failed: %s: %s", name, type(e).__name__, e)
         return EXIT_FAILURE
     finally:
         started = False
@@ -72,9 +76,49 @@ async def _run_mqtt(mapping) -> int:
     return EXIT_OK
 
 
+async def _run_mqtt(mapping) -> int:
+    from protego_cps.bridge.mqtt import BridgeStatus, MqttBridge
+
+    def make(producer):
+        bridge = MqttBridge(mapping, producer, KAFKA["topics"], KAFKA["max_message_bytes"])
+        return bridge, BridgeStatus
+
+    return await _run("MQTT", make)
+
+
+async def _run_modbus(mapping) -> int:
+    from protego_cps.bridge.modbus import ModbusBridge, ModbusStatus
+
+    def make(producer):
+        bridge = ModbusBridge(mapping, producer, KAFKA["topics"], KAFKA["max_message_bytes"])
+        return bridge, ModbusStatus
+
+    return await _run("Modbus", make)
+
+
+def _modbus(args) -> int:
+    try:
+        mapping = modbus_mapping.load_mapping(args.mapping, fields_by_layer())
+    except modbus_mapping.MappingError as e:
+        print(f"Configuration error: mapping file {args.mapping}: {e}", file=sys.stderr)
+        return EXIT_CONFIG
+    logger.info(
+        "Modbus bridge: %s mode, %d device entr%s",
+        mapping.mode,
+        len(mapping.devices),
+        "y" if len(mapping.devices) == 1 else "ies",
+    )
+    try:
+        return asyncio.run(_run_modbus(mapping))
+    except KeyboardInterrupt:
+        return EXIT_OK
+
+
 def main(argv=None) -> int:
     args = parse_bridge(argv)
     configure_logging(LOGGING["log_level"], LOGGING["log_file"])
+    if args.kind == "modbus":
+        return _modbus(args)
     try:
         import paho.mqtt.client  # noqa: F401
     except ImportError:

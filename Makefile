@@ -148,7 +148,9 @@ docker:
 		-f docker-compose.monitoring.yml -f docker-compose.bridge.yml \
 		-f docker-compose.bridge.tls.yml -f docker-compose.bridge.monitoring.yml config > /dev/null
 	# The detection image has no bridge dependencies; the bridge variant has them.
+	# The Modbus bridge needs none and runs from the detection image.
 	! docker run --rm protego-cps:ci python -c 'import paho'
+	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-bridge modbus --help > /dev/null
 	docker build --build-arg REQUIREMENTS=requirements-mqtt.txt -t protego-cps-bridge:ci .
 	test "$$(docker run --rm protego-cps-bridge:ci id -u)" != "0"
 	docker run --rm protego-cps-bridge:ci python -c 'import paho.mqtt.client'

@@ -496,5 +496,15 @@ def parse_bridge(argv=None):
         metavar="FILE",
         help="the broker and how its messages become records (JSON)",
     )
+    modbus = kinds.add_parser(
+        "modbus",
+        help="read Modbus/TCP values: from a Zeek log (passive), or by polling",
+    )
+    modbus.add_argument(
+        "--mapping",
+        required=True,
+        metavar="FILE",
+        help="the mode, the devices and how their registers become records (JSON)",
+    )
     _describe(kinds)
     return parser.parse_args(argv)
