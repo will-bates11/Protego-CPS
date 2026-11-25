@@ -327,11 +327,10 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `ALERT_TAXII_CAFILE` | CA certificates (PEM) the collection's certificate is verified against | the system CAs |
 | `ALERT_STIX_DIR` | Write each incident version as a STIX bundle file here instead, for transfer to air-gapped systems; not with `ALERT_TAXII_URL` | none |
 | `ALERT_STIX_IDENTITY` | Name of the STIX `identity` that creates the incidents | Protego CPS on the host name |
-| `MODEL_SIGNING_KEY_FILE` | Trainer only: PKCS#8 PEM Ed25519 private key that `train` and `models convert` sign models with (create it with `protego-cps keygen`). Must not be accessible to other users (POSIX). `detect` refuses to start when it is set. | none |
+| `MODEL_SIGNING_KEY_FILE` | Trainer only: PKCS#8 PEM Ed25519 private key that `train` signs models with (create it with `protego-cps keygen`). Must not be accessible to other users (POSIX). `detect` refuses to start when it is set. | none |
 | `MODEL_SIGNING_KEY_PASSPHRASE_FILE` | Trainer only: file holding the passphrase of an encrypted `MODEL_SIGNING_KEY_FILE` | none |
 | `MODEL_TRUSTED_KEYS_FILE` | Detection only: one or more PEM Ed25519 public keys that models must be signed with. Required by `detect`; re-read when it changes. | none |
 | `PROTEGO_BUILD_COMMIT` | The git commit the code was built from, recorded in the provenance of the models it trains (see "Model provenance"). The image sets it from the `PROTEGO_BUILD_COMMIT` build argument, which `make docker` passes; 7 to 40 hex digits | none |
-| `MODEL_SIGNING_KEY` | The version 1 HMAC secret, only read by `protego-cps models convert` when upgrading (see "Upgrading to skops models and Ed25519 signing"). `detect` refuses to start when it is set. | none |
 
 ## Running detection
 
@@ -485,7 +484,7 @@ Metrics (all prefixed `protego_`):
 | `model_loaded` | layer, key_id | Shared model in use, and the key that signed it |
 | `model_trained_timestamp_seconds` | layer | Shared model age |
 | `class_model_loaded` | layer, device_class, key_id | Device class models in use |
-| `model_rejected_total` | layer, reason | Model files (shared or class) failing verification, or whose key was removed: investigate immediately. Reasons: `untrusted_key`, `bad_signature` (also any changed manifest field), `model_hash` (changed model bytes), `renamed`, `v1_manifest`, `unsupported_manifest`, `missing_manifest`, `unreadable_manifest`, `size_limit`, `metadata_mismatch` (signed layer, class, format or features differ from the configuration), `untrusted_type` (the model file holds a type outside the allowed list), `unreadable_model`, `bundle_mismatch` (the pipeline differs from its signed metadata), `missing_model`, `revoked`, `pickle` (a pickle model of an earlier version, which is not loaded; see "Upgrading to skops models and Ed25519 signing") |
+| `model_rejected_total` | layer, reason | Model files (shared or class) failing verification, or whose key was removed: investigate immediately. Reasons: `untrusted_key`, `bad_signature` (also any changed manifest field), `model_hash` (changed model bytes), `renamed`, `unsupported_manifest` (also the manifests of versions before 0.1.0), `missing_manifest`, `unreadable_manifest`, `size_limit`, `metadata_mismatch` (signed layer, class, format or features differ from the configuration), `untrusted_type` (the model file holds a type outside the allowed list), `unreadable_model`, `bundle_mismatch` (the pipeline differs from its signed metadata), `missing_model`, `revoked` |
 | `model_file_altered` | layer | Model files in use that no longer match their signed manifest on disk (see "Model integrity"): alert on it; the next restart would leave the layer without a model |
 | `records_scored_total`, `record_anomalies_total` | layer | Per-record anomaly rate |
 | `sources_outside_training` | layer | Sources warned about for running outside their model's training range now (see "Outside the training range") |
@@ -1911,7 +1910,7 @@ The message names the variable that is missing or invalid (exit status 2). Secre
 
 `protego-cps-health --service` (or `/readyz`) lists the failing checks:
 
-- `model_<layer>`: no verified model yet. Run `protego-cps train` (compose: `docker compose --profile train run --rm trainer`). If a model exists but is rejected, the log and `protego_model_rejected_total{reason}` say why: for example `untrusted_key` when the trainer signs with a key missing from `MODEL_TRUSTED_KEYS_FILE`, `pickle` for models of earlier versions (see "Upgrading to skops models and Ed25519 signing"), or `metadata_mismatch` when the models were trained with another feature definition.
+- `model_<layer>`: no verified model yet. Run `protego-cps train` (compose: `docker compose --profile train run --rm trainer`). If a model exists but is rejected, the log and `protego_model_rejected_total{reason}` say why: for example `untrusted_key` when the trainer signs with a key missing from `MODEL_TRUSTED_KEYS_FILE`, or `metadata_mismatch` when the models were trained with another feature definition.
   A model or manifest file the service cannot read (owned by another user, a directory in its place) is reported the same way, once: `Not using sensor model: Unreadable model file models/sensor_model.skops: Permission denied`, counted with the reason `unreadable_model` or `unreadable_manifest`. The service stays up, keeps a model it had verified before, and tries the file again every cycle, so correcting the permissions is enough; no restart is needed. The detection service runs as uid 10001 in the image.
 - `Could not score N <layer> record(s) ...` in the log, with a `scoring_failed` finding: the records named were skipped because scoring them raised an error; every other record was scored (see "Records that cannot be scored").
 - `consumer_<layer>`: the Kafka consumer is not running; check broker connectivity and credentials with `protego-cps-health`.
@@ -1980,28 +1979,9 @@ docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USE
 docker compose up -d
 ```
 
-### Upgrading to skops models and Ed25519 signing
+### Upgrading from a version before 0.1.0
 
-Earlier versions stored models as pickles, with manifests signed by the shared `MODEL_SIGNING_KEY` (HMAC-SHA256, manifest version 1) or, briefly, by an Ed25519 key. The detection service now loads only skops models signed with Ed25519, never unpickles anything, and refuses to start while `MODEL_SIGNING_KEY` is set, so that the shared secret leaves it. Pickle models are not used: the service logs why (`protego_model_rejected_total{reason="pickle"}`) and waits for models.
-
-Either retrain after creating the key pair, or convert the existing models where the trainer runs, before starting the new detection service. `protego-cps models convert` verifies each pickle model (version 1 manifests with the old secret, version 2 with the trainer's own key or `--trusted-keys FILE`), and only then unpickles it and writes the same fitted pipeline as a skops model with a new signed manifest. It loads the new model back as the detection service would, then removes the pickle. Models that do not verify are reported and left alone; the converted models score records exactly as the pickles did.
-
-```bash
-# Compose: build, create the key pair, then convert with the old secret from .env
-docker compose build
-docker compose run --rm keygen
-docker compose --profile train run --rm -e MODEL_SIGNING_KEY="$(grep ^MODEL_SIGNING_KEY= .env | cut -d= -f2-)" \
-  trainer protego-cps models convert
-# Remove MODEL_SIGNING_KEY from .env, then start the stack
-docker compose up -d
-
-# Manual installation
-protego-cps keygen --out /etc/protego/signing --trust /etc/protego/trusted_keys.pem
-MODEL_SIGNING_KEY_FILE=/etc/protego/signing/model_signing_key.pem \
-  protego-cps models convert --hmac-key-file /path/to/old_model_signing_key
-```
-
-`models convert` prints one line per model (`converted` or `failed` with the reason) and exits with status 1 if any model was not converted; retrain those instead. Training also removes any pickle models it replaces. `MODEL_SIGNING_KEY_FILE` now names the Ed25519 private key; if it still points at the old secret, the trainer says so. `models convert` is the only code that unpickles a model and is never loaded by the detection service; it is in 0.1.0 only and will be removed in 0.2.0 (#52), so upgrade from a version before 0.1.0 through 0.1.0, or retrain.
+Versions before 0.1.0 stored models as pickles, with manifests signed by the shared `MODEL_SIGNING_KEY`. Since 0.2.0 nothing in the package reads them: a pickle model is not looked at, a manifest of that kind is rejected (`unsupported_manifest`), and the layer waits for a model. Create a key pair and retrain (see "Model integrity"), or upgrade through 0.1.0, which could convert such models (see that version's DEPLOYMENT.md), and then to this version. `MODEL_SIGNING_KEY` is obsolete: remove it. Until it is removed the detection service refuses to start, so that the shared secret leaves its environment, and training warns.
 
 ### Updates
 

@@ -124,7 +124,6 @@ Installing the package provides these commands:
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
 | `protego-cps evaluate` | Measure detection quality on synthetic labelled data, or on a public dataset, and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features, `--adversarial` runs scenarios in which an attacker targets the detector or the pipeline (`--scenario` selects them), `--dataset hai\|batadal\|skab\|tep\|swat\|wadi` evaluates on a public CPS dataset (`--config` runs only some of its configurations) |
 | `protego-cps keygen --out DIR` | Create an Ed25519 key pair for signing models; `--trust FILE` also adds the public key to a trusted keys file |
-| `protego-cps models convert` | Convert pickle models of earlier versions to signed skops models, after verifying them (upgrade only) |
 | `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
 | `protego-cps-validate` | Validate configuration, create runtime directories, check the model keys, and report whether `train` and `detect` would start |
 | `protego-cps-bridge mqtt --mapping FILE` | Subscribe to an MQTT broker and produce its readings as records to the Kafka topics; needs `pip install 'protego-cps[mqtt]'` (see "Bridges from OT sources" in DEPLOYMENT.md) |

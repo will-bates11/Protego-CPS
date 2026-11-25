@@ -17,8 +17,6 @@ import pandas as pd
 
 from protego_cps import metrics
 from protego_cps.detection.anomaly_detection import (
-    LEGACY_SUFFIX,
-    MODEL_SUFFIX,
     ModelIntegrityError,
     ModelMismatchError,
     ModelUnreadableError,
@@ -107,8 +105,6 @@ class ModelSet:
         self.generations: dict[tuple[str, str | None], int] = {}
         # Keyed by (layer, device class or None).
         self._mtimes: dict[tuple[str, str | None], int] = {}
-        # Pickle models of earlier versions already reported as not used.
-        self._legacy_hinted: set[str] = set()
         # Unreadable models already logged and counted: {key: (manifest mtime, reason)}.
         self._reported_unreadable: dict[tuple[str, str | None], tuple[int | None, str]] = {}
         self._waiting_logged = False
@@ -208,7 +204,6 @@ class ModelSet:
         try:
             mtime = os.stat(manifest_path(path)).st_mtime_ns
         except FileNotFoundError:
-            self._hint_legacy(path, layer)
             return None
         except OSError as e:
             self._unreadable(key, None, layer, f"cannot look at its manifest: {e.strerror}")
@@ -362,19 +357,6 @@ class ModelSet:
         name = layer if key[1] is None else f"{layer} ({key[1]})"
         logger.error("Not using %s model: %s", name, message)
         metrics.MODEL_REJECTED.inc(layer=layer, reason=reason)
-
-    def _hint_legacy(self, path, layer):
-        """Say once why a pickle model left by an earlier version is not used."""
-        legacy = path[: -len(MODEL_SUFFIX)] + LEGACY_SUFFIX
-        if legacy in self._legacy_hinted or not os.path.exists(manifest_path(legacy)):
-            return
-        self._legacy_hinted.add(legacy)
-        logger.error(
-            "Not using %s: pickle models are no longer loaded. Run `protego-cps models "
-            "convert` where models are trained, or retrain (see DEPLOYMENT.md, Upgrading)",
-            legacy,
-        )
-        metrics.MODEL_REJECTED.inc(layer=layer, reason="pickle")
 
     def _load_class_model(self, layer, device_class):
         key = (layer, device_class)

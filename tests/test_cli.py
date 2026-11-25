@@ -88,7 +88,6 @@ COMMANDS = (
     "demo",
     "evaluate",
     "keygen",
-    "models",
 )
 
 
@@ -97,7 +96,6 @@ COMMANDS = (
     [
         ("pipeline", ["--help"]),
         *(("pipeline", [command, "--help"]) for command in COMMANDS),
-        ("pipeline", ["models", "convert", "--help"]),
         ("health", ["--help"]),
         ("generate", ["--help"]),
         ("validate", ["--help"]),
@@ -152,7 +150,7 @@ def test_the_generator_refuses_rounds_that_send_nothing(rounds):
 
 @pytest.mark.parametrize(
     "argv",
-    [*([command] for command in COMMANDS), ["models", "convert"]],
+    [[command] for command in COMMANDS],
 )
 def test_the_help_of_every_subcommand_says_what_it_does(argv):
     result = _launch_in_subprocess("pipeline", [*argv, "--help"], _empty_environment())
@@ -534,7 +532,6 @@ def test_invalid_log_level_is_a_configuration_error(monkeypatch, capsys):
     "command, setting",
     [
         (["train"], "MODEL_SIGNING_KEY_FILE"),
-        (["models", "convert"], "MODEL_SIGNING_KEY_FILE"),
         (["detect"], "MODEL_TRUSTED_KEYS_FILE"),
     ],
 )

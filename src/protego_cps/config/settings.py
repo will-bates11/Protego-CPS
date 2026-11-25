@@ -29,7 +29,6 @@ _PLACEHOLDER_PASSWORDS = {"secure_password", "password", "changeme", "change-me"
 _SECURITY_PROTOCOLS = {"PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"}
 _SASL_MECHANISMS = {"PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"}
 
-MIN_SIGNING_KEY_LENGTH = 32
 # How many times further from normal a retrained deviation model's threshold may
 # lie than the model's in service before `protego-cps train` refuses it (#80).
 MAX_THRESHOLD_RISE = 10.0
@@ -59,10 +58,10 @@ class Settings:
     model_keys: dict = field(default_factory=dict)
     # The build the code came from (see _build()), recorded in model provenance.
     build: dict = field(default_factory=dict)
-    # The version 1 HMAC secret (MODEL_SIGNING_KEY), used only by `models convert`,
-    # which checks it with legacy_hmac_key(). Excluded from repr so it never
-    # appears in logs or tracebacks.
-    legacy_hmac_key: bytes | None = field(default=None, repr=False)
+    # Whether MODEL_SIGNING_KEY, the shared secret of versions before 0.1.0, is
+    # still set. Its value is not kept; the detection service refuses to start
+    # with it and training warns.
+    obsolete_signing_key: bool = False
 
 
 def _get(env, name, default=None):
@@ -590,18 +589,6 @@ def _build(env):
     return {"commit": commit}
 
 
-def legacy_hmac_key(value: bytes | None) -> bytes | None:
-    """
-    Check a version 1 HMAC secret, used only to re-sign models.
-    :return: The secret, or None when unset.
-    """
-    if not value:
-        return None
-    if len(value) < MIN_SIGNING_KEY_LENGTH:
-        raise ConfigError(f"MODEL_SIGNING_KEY must be at least {MIN_SIGNING_KEY_LENGTH} characters")
-    return value
-
-
 def load_settings(env=None):
     """
     Parse and validate configuration.
@@ -629,7 +616,7 @@ def load_settings(env=None):
         features=_features(env),
         model_keys=_model_keys(env),
         build=_build(env),
-        legacy_hmac_key=(env.get("MODEL_SIGNING_KEY") or "").encode("utf-8") or None,
+        obsolete_signing_key=bool(env.get("MODEL_SIGNING_KEY")),
     )
 
 
@@ -643,7 +630,7 @@ LOGGING = SETTINGS.logging
 # Relative paths resolve against the working directory.
 MODEL_DIR = SETTINGS.model_dir
 MODEL_KEYS = SETTINGS.model_keys
-LEGACY_HMAC_KEY = SETTINGS.legacy_hmac_key
+OBSOLETE_SIGNING_KEY = SETTINGS.obsolete_signing_key
 INGESTION = SETTINGS.ingestion
 DETECTION = SETTINGS.detection
 CORRELATION = SETTINGS.correlation

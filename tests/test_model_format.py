@@ -277,80 +277,31 @@ def test_malformed_tagged_floats_are_refused(value):
         decode_floats({"x": value})
 
 
-# nothing on the detection path unpickles
-
-
-def _module_file(name):
-    path = SRC.joinpath(*name.split(".")[1:])
-    return path.with_suffix(".py") if path.with_suffix(".py").exists() else path / "__init__.py"
-
-
-def _imports(tree, package_name):
-    """protego_cps modules imported at module level (not inside functions)."""
-    found = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            found |= {a.name for a in node.names if a.name.startswith("protego_cps")}
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            module = node.module
-            if node.level:
-                base = package_name.rsplit(".", node.level)[0]
-                module = f"{base}.{module}"
-            if module.startswith("protego_cps"):
-                found.add(module)
-                for alias in node.names:
-                    candidate = f"{module}.{alias.name}"
-                    if _module_file(candidate).exists():
-                        found.add(candidate)
-    return found
-
-
-def _detection_modules():
-    """Every protego_cps module the detection service and the CLI import at load time."""
-    seen = set()
-    todo = ["protego_cps.detection.service", "protego_cps.cli.main", "protego_cps.cli.launcher"]
-    while todo:
-        name = todo.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        path = _module_file(name)
-        package = name if path.name == "__init__.py" else name.rsplit(".", 1)[0]
-        todo.extend(_imports(ast.parse(path.read_text()), package) - seen)
-    return seen
-
+# nothing in the package unpickles (issues #48, #52)
 
 FORBIDDEN_MODULES = {"pickle", "joblib", "cloudpickle", "dill", "shelve", "marshal"}
 
 
-def test_detection_path_never_unpickles():
-    modules = _detection_modules()
-    assert "protego_cps.detection.service" in modules
-    assert "protego_cps.model_format" in modules
-    # The converter is the only code that unpickles, and is imported lazily.
-    assert "protego_cps.detection.legacy_models" not in modules
-    for name in sorted(modules):
-        tree = ast.parse(_module_file(name).read_text())
-        for node in ast.walk(tree):
+def test_nothing_in_the_package_unpickles_or_computes_an_hmac():
+    files = sorted(SRC.rglob("*.py"))
+    assert SRC / "detection" / "service.py" in files and SRC / "cli" / "main.py" in files
+    for path in files:
+        name = str(path.relative_to(SRC))
+        # Every node, so imports inside functions count too.
+        for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):
                 imported = {alias.name.split(".")[0] for alias in node.names}
                 assert not imported & FORBIDDEN_MODULES, (name, imported)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in FORBIDDEN_MODULES, (name, node.module)
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                # Only the constant-time comparison is used from hmac.
+                if node.module == "hmac":
+                    assert {alias.name for alias in node.names} <= {"compare_digest"}, name
+            elif isinstance(node, ast.Attribute):
+                if isinstance(node.value, ast.Name) and node.value.id == "hmac":
+                    assert node.attr == "compare_digest", name
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 assert node.func.attr not in {"read_pickle", "load_pickle"}, name
                 if node.func.attr == "load":
                     for keyword in node.keywords:
                         assert keyword.arg != "allow_pickle", name
-
-
-def test_converter_is_imported_only_inside_the_convert_command():
-    tree = ast.parse((SRC / "cli" / "main.py").read_text())
-    importers = [
-        function.name
-        for function in ast.walk(tree)
-        if isinstance(function, ast.FunctionDef)
-        for node in ast.walk(function)
-        if isinstance(node, ast.ImportFrom) and node.module == "protego_cps.detection.legacy_models"
-    ]
-    assert importers == ["cmd_models_convert"]
