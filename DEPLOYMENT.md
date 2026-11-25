@@ -477,6 +477,7 @@ Metrics (all prefixed `protego_`):
 | `records_beyond_limits_total` | layer | Records with a reading beyond its field's configured physical limits (see "Physical limits"): a fault or an attack at the sources the warning names |
 | `records_outside_range_total` | layer | Records with a reading outside the training range of a field with a range alert (see "Range alerts"): an attack or a fault at the sources the warning names, or operation the training did not cover |
 | `records_stuck_total` | layer | Records with a field that has held its value for longer than it ever did in training (see "Stuck values"; only with `STUCK_VALUE_FACTOR` set): a frozen sensor or signal at the sources the warning names, or a field that holds still for longer than training showed |
+| `records_disagreeing_total` | layer | Records in which two paired fields disagree by more than they ever did in training (see "Paired fields"; only with a `pair_check` in the feature definition): one of the two readings changed or misreported at the sources the warning names, or a pair that relates differently than training showed |
 | `records_late_total` | layer | Records kept with an event time more than one correlation window before ingestion |
 | `messages_rejected_total` | layer, reason | Malformed or hostile input |
 | `last_batch_stored_timestamp_seconds` | layer | Stalled ingestion: alert when old |
@@ -544,7 +545,7 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "silent_layers": [],
   "linked_layers": [],
   "linked_findings": [],
-  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "beyond_limits": 0, "outside_range": 0, "stuck": 0, "record_ids": [1042]}},
+  "per_layer": {"sensor": {"count": 1, "records": 5, "min_score": -0.08, "p_value": 0.01, "strong": false, "repeated": 0, "beyond_limits": 0, "outside_range": 0, "stuck": 0, "disagreeing": 0, "record_ids": [1042]}},
   "model_versions": {"sensor": "2026-01-01T00:00:05"},
   "model_runs": {"sensor": "3f6c1e..."},
   "incident_id": "9a40d2...",
@@ -1116,6 +1117,43 @@ Whether it can be turned on depends on how much training the models had. Measure
 - With less training it alarms in normal operation. Learned from HAI 20.07's first training file alone (3.6 days), it raised 236 false alarm episodes in the 5.2 days of test data: one valve signal never held for more than 3 records there, and for up to 625 in the second file. From the second file alone (2.8 days) it raised 9 at factor 2 and none at 3; from the last 24 hours of training, 10 and none; from the last 6 hours, 43 and 37. On HAI 21.03: from one training file alone 0, 1 and 4 episodes (0, 0 and 1 at factor 3), from the last 24 hours 6 (2), from the last 6 hours 37 (14). `TRAIN_WINDOW_HOURS` is 24 by default, which is why the check is off by default: turn it on when training spans several days of every way the plant is run, start at 3, and except the fields the warning names in normal operation.
 - BATADAL's false alarms all come from one pressure tag that never repeats a value in the training file and holds it for up to 47 hours in the test file (the same tag that leaves its training range, see "Range alerts"); with it excepted the check finds 2 of 7 attacks with no false alarm. SKAB's two come from one flow tag, in under half a day of data.
 
+### Paired fields
+
+Plants often report one quantity twice: a transmitter and the controller's copy of it, a valve's demand and its position, two transmitters on one line. Someone who changes one of the two, or what one of them reports, makes them disagree while each reading stays within everything a model has seen. A relation model sees both fields among all the others and does not single this out (#115). The paired-field check does (#142). It is off unless a layer's definition in `FEATURES_FILE`, or a device class's own features, has a `pair_check`:
+
+```json
+{"sensor": {"fields": ["flow", "flow_dcs", "valve_demand", "valve_position", "level"],
+            "pair_check": {"pairs": [["flow", "flow_dcs"], ["valve_demand", "valve_position"]], "margin": 0.5}}}
+```
+
+- `"pairs"` names the pairs (up to 256). `"correlation": 0.999` (0.9 to 1) also pairs every two fields whose readings correlate at least that strongly in the model's training records, the strongest first, up to 256 pairs in all; fields with fewer than three different readings (constants, on/off signals) are not paired this way. One of the two is required.
+- **Training** records, per pair, each field's mean and standard deviation over the records that carry both readings, whether the two move together or against each other, and the largest difference between the two standardised readings. It saves them with the model (`pairs`, signed like the other fitted values, and compared by `train --reproduce` as `pairs_identical`). A named pair with fewer than 100 such records, or with a field that does not vary, is left out with a warning. The pairs are the model's: changing them needs retraining, and a model trained without a `pair_check` flags nothing and logs one warning asking for retraining.
+- **Detection** flags a record when a pair's standardised readings differ by more than that largest training difference times 1 + `"margin"` (0.5 when omitted, 0 to 100; the margin in force when the service starts applies). Such a record is anomalous whatever the model scores, and a strong anomaly, so it makes its layer significant in its window; the finding's per-layer `disagreeing` counts such records. `protego_records_disagreeing_total{layer}` counts them, and each cycle with any logs one warning naming the pairs (`flow~flow_dcs`) and sources.
+- A record without a finite reading of both fields is not judged for that pair. Both readings far outside training but consistent with each other are not this check's business.
+- The statistics pool every source the model was trained on, so the check suits sources of one kind (a device class); a pair that relates differently from source to source gets a wide largest difference and finds little.
+- Cost: learning with `"correlation"` took 1.5 seconds for 50 fields and 8 seconds for 128 over 200,000 training records; judging 10,000 records against 25 pairs took 9 ms.
+
+Measured on the public datasets with the check alone and no model (`protego-cps evaluate --dataset` reports this as `pair_check`), pairs found by correlation: attacks with a finding and false alarm episodes in the attack-free test data, at margins 0.5 and 1:
+
+| Dataset | Pairs at 0.999 | margin 0.5 | margin 1 | Pairs at 0.99 | margin 0.5 | margin 1 |
+|---|---|---|---|---|---|---|
+| HAI 20.07 | 3 | 12 of 38, 0 episodes | 3, 0 | 8 | 35, 20 | 33, 36 |
+| HAI 21.03 | 5 | 9 of 50, 2 | 7, 2 | 12 | 17, 2 | 15, 2 |
+| HAI 22.04 | 4 | 0 of 58, 0 | 0, 0 | 17 | 15, 0 | 10, 0 |
+| HAI 23.05 | 4 | 0 of 52, 0 | 0, 0 | 9 | 7, 1 | 6, 1 |
+| HAIEnd 23.05 (the controller's tags) | 39 | 26 of 52, 3 | 20, 2 | 54 | 29, 3 | 22, 3 |
+| HAI 23.05 and HAIEnd 23.05 joined on time | 94 | 32 of 52, 4 | 25, 2 | | | |
+| the 51 of those pairs with one tag from each | | 28 of 52, 2 | 23, 0 | | | |
+| BATADAL | 3 | 4 of 7, 0 | 2, 0 | 7 | 7, 26 | 3, 0 |
+| Tennessee Eastman | 3 | 12 of 21, 0 | 11, 0 | 5 | 13, 0 | 11, 0 |
+
+- Where a quantity really is reported twice, the check finds attacks at few false alarms. HAIEnd's controller tags hold many copies of one another and of the field tags (see "A controller's internal tags"), and the pairs with one tag from each view found 28 of HAI 23.05's 52 attacks with 2 false alarm episodes in 3.3 days (23 with none at margin 1), where the whole-plant model on the field tags finds 27 with 4. The field tags alone hold few true copies: the check finds nothing on HAI 22.04 and 23.05 at 0.999.
+- Pairs found at 0.99 are mostly fields that moved together in training without being the same quantity. On HAI 20.07 and BATADAL they alarm through most of the normal test data (20 and 26 episodes, a third and a quarter of normal readings flagged at margin 0.5). Use `"correlation"` at 0.999 or above for a first look, read the pairs the model saved, and name the ones that are the same quantity.
+- A margin of 0 is not usable with short training: on Tennessee Eastman (500 training samples) a margin of 0.25 flagged normal readings often enough to hit 21% of the faults by chance; 0.5 flagged none.
+- On top of the whole-plant model (`plant_dynamics` at `DETECTOR_CONTAMINATION=0.00003`, pairs at 0.999, margin 0.5): 29 of HAI 20.07's 38 attacks where the model alone finds 25, with no false alarm episode either way; 41 of HAIEnd's 52 against 39, with 7 episodes against 5; HAI 21.03, 22.04 and 23.05, BATADAL and Tennessee Eastman unchanged in attacks found and false alarm episodes.
+- On manipulations injected into attack-free records (`protego-cps evaluate --injected`, see "Evaluation on a site's own records"; one tag frozen, shifted, ramped or replayed), with a model of values alone and pairs at 0.999: 19 of 80 on the HAI 21.03 slice where values alone found 1, and 3 of 16 on BATADAL against none, with no false alarm in either. A manipulated tag is found when it has a partner; most tags have none.
+- HAI's attacks are made by the testbed's own tooling, which does not keep the controller's view and the field's consistent. Someone who controls both readings of a pair can keep them consistent: the check narrows what can be changed unseen, it does not close it. One testbed and one run per setting.
+
 ### Relations between tags
 
 The deviation detector looks at each feature on its own, so it misses an attack that keeps every value within its normal range: a tank level reading held at a normal value while the inflow rises, or a flow reported unchanged while its valve opens. With `"relations": "linear"`, each field is predicted linearly from the layer's other fields at the same time, fitted on the training records, and replaced by the prediction error in its own units:
@@ -1355,6 +1393,7 @@ Records that arrive after every window containing them has been reported are cor
 - **events**: the share of attacks with a finding while the attack ran or within one window after it; the time from an attack's start to the end of that first window, when the finding can be stored; and findings outside any attack per day of test data. `detection_rate_by_chance` is the share of attacks the same false alarms would hit at random times, so a detection rate is only meaningful well above it.
 - **range_alert** (once per report, not per configuration): what a range alert on every tag would raise without any model, at margins 0.1, 0.25 and 0.5 (see "Range alerts"): the same event figures, and `normal_outside_range`, the share of normal readings outside the widened range.
 - **stuck_values** (likewise): what the stuck-value check would raise without any model, at factors 2 and 3 (see "Stuck values"): the same event figures, and `normal_stuck`, the share of normal readings with a stuck tag.
+- **pair_check** (likewise): what the paired-field check would raise without any model, with every two tags correlating at least 0.999 in training paired, at margins 0.5 and 1 (see "Paired fields"): the number of pairs, the same event figures, and `normal_disagreeing`, the share of normal readings with a disagreeing pair.
 
 Eight configurations are compared, all with every tag that varies during training (constant tags carry nothing):
 

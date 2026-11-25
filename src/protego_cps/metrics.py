@@ -228,6 +228,11 @@ RECORDS_STUCK = counter(
     "Records with a field that has held its value for longer than it ever did in training.",
     ["layer"],
 )
+RECORDS_DISAGREEING = counter(
+    "protego_records_disagreeing_total",
+    "Records in which two paired fields disagree by more than they ever did in training.",
+    ["layer"],
+)
 SOURCES_SILENT = gauge(
     "protego_sources_silent",
     "Sources sending nothing in the layer while records keep arriving from elsewhere.",

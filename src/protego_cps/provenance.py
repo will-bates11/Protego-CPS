@@ -574,7 +574,8 @@ def reproduce(
 
     The comparison scores the training records (a probe set fixed by the
     provenance) with both pipelines, and compares the calibration, training
-    range and extent, repeat check and stuck-value check. Identical results need the same
+    range and extent, and the repeat, stuck-value and paired-field checks. Identical results
+    need the same
     records, code and library versions; the report lists the versions that differ.
     :param bundle: The model, as load_signed_bundle returns it.
     :param training_data: A training data export to use instead of the database
@@ -582,7 +583,7 @@ def reproduce(
     :return: A report with "status": "identical", "different", or the data
         check's "changed" or "unavailable".
     """
-    from protego_cps.detection import repeats, stuck
+    from protego_cps.detection import pairs, repeats, stuck
     from protego_cps.feature_config import LayerFeatures
     from protego_cps.processing.features import fit_layer, training_extent, training_range
 
@@ -625,6 +626,13 @@ def reproduce(
     same_stuck = "stuck" not in bundle or (
         stuck.learn(records, list(features.fields)) == bundle["stuck"]
     )
+    saved_pairs = bundle.get("pairs")
+    same_pairs = saved_pairs is None or (
+        pairs.learn(
+            records, list(features.fields), saved_pairs["named"], saved_pairs["correlation"]
+        )
+        == saved_pairs
+    )
     report.update(
         {
             "records": int(len(records)),
@@ -634,8 +642,16 @@ def reproduce(
             "training_range_identical": same_range,
             "repeats_identical": same_repeats,
             "stuck_identical": same_stuck,
+            "pairs_identical": same_pairs,
         }
     )
-    identical = same_scores and same_calibration and same_range and same_repeats and same_stuck
+    identical = (
+        same_scores
+        and same_calibration
+        and same_range
+        and same_repeats
+        and same_stuck
+        and same_pairs
+    )
     report["status"] = "identical" if identical else "different"
     return report
