@@ -672,6 +672,36 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
     for factor, events in held["factors"].items():
         assert events["attacks"] == 3 and events["attacks_detected"] == 0, factor
         assert events["false_alarms"] == 0 and events["normal_stuck"] == 0.0, factor
+    # The paired-field check, without a model (#142): no two of these tags
+    # follow each other closely enough to be paired.
+    paired = report["pair_check"]
+    assert paired["tags"] == 3 and paired["pairs"] == 0 and paired["correlation"] == 0.999
+    assert list(paired["margins"]) == ["0.5", "1.0"]
+    for margin, events in paired["margins"].items():
+        assert events["attacks_detected"] == 0 and events["false_alarms"] == 0, margin
+        assert events["normal_disagreeing"] == 0.0, margin
+
+
+def test_the_pair_check_report_finds_a_copy_that_stops_following(hai_fixture):
+    import dataclasses
+
+    from protego_cps.detection.dataset_evaluation import evaluate_pair_check
+
+    dataset = hai.load(str(hai_fixture))
+    rng = np.random.default_rng(8)
+    train, test = dataset.train.copy(), dataset.test.copy()
+    # The controller's copy of the level, in other units. The attacks shift
+    # the level the field reports; the copy keeps what the process did.
+    train["p1_lit01_copy"] = 2 * train["p1_lit01"] + 3 + rng.normal(0, 0.01, len(train))
+    shift = np.where(test["attack"], 30.0, 0.0)
+    test["p1_lit01_copy"] = 2 * (test["p1_lit01"] - shift) + 3 + rng.normal(0, 0.01, len(test))
+    stages = {**dataset.stages, "p1": [*dataset.stages["p1"], "p1_lit01_copy"]}
+    joined = dataclasses.replace(dataset, train=train, test=test, stages=stages)
+    paired = evaluate_pair_check(joined, dataset.window_seconds)
+    assert paired["tags"] == 4 and paired["pairs"] == 1
+    for events in paired["margins"].values():
+        assert events["attacks"] == 3 and events["attacks_detected"] == 3
+        assert events["false_alarms"] == 0 and events["normal_disagreeing"] == 0.0
 
 
 def test_the_stuck_value_report_finds_a_tag_held_still(hai_fixture):

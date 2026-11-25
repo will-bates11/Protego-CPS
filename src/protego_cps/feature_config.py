@@ -55,6 +55,15 @@ false.
   check (issue #122; see protego_cps.detection.stuck): fields that hold
   their value for longer in normal operation than they did in training.
   Like limits, the definition in force now applies.
+- "pair_check": {"pairs": [["a", "b"], ...], "correlation": 0.999,
+  "margin": 0.5} checks fields that report the same quantity against each
+  other (issue #142; see protego_cps.detection.pairs): a record is flagged,
+  as a strong anomaly, when a pair's readings disagree by more than they
+  ever did in the model's training records, widened by "margin" (0 to 100,
+  0.5 when omitted). "pairs" names them; "correlation" (0.9 to 1) also pairs
+  every two fields correlating at least that strongly in training. One of
+  the two is required. The pairs are learned at training and saved with the
+  model, so changing them needs retraining; the margin in force now applies.
 
 Layers not in the file keep their defaults. Field names are lowercase letters,
 digits and "_", starting with a letter, at most 63 characters.
@@ -98,6 +107,14 @@ DEFAULT_RANGE_MARGIN = 0.1
 MAX_RANGE_MARGIN = 10.0
 # (fields, margin)
 RangeAlert = tuple[tuple[str, ...], float]
+DEFAULT_PAIR_MARGIN = 0.5
+MAX_PAIR_MARGIN = 100.0
+# The weakest correlation a pair check may pair fields by.
+MIN_PAIR_CORRELATION = 0.9
+# Pairs a definition may name, and pairs a model keeps.
+MAX_FIELD_PAIRS = 256
+# (named pairs, correlation or None, margin)
+PairCheck = tuple[tuple[tuple[str, str], ...], float | None, float]
 
 
 @dataclass(frozen=True)
@@ -118,6 +135,8 @@ class LayerFeatures:
     range_alert: RangeAlert | None = None
     # Fields left out of the stuck-value check, in field order; not part of as_dict.
     stuck_except: tuple[str, ...] = ()
+    # Fields checked against each other (see protego_cps.detection.pairs); not part of as_dict.
+    pair_check: PairCheck | None = None
 
     def history_names(self) -> tuple[str, ...]:
         names: list[str] = []
@@ -205,6 +224,7 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
         "limits",
         "range_alert",
         "stuck_check",
+        "pair_check",
     }
     if unknown:
         raise ValueError(f"{layer} has unknown keys: {', '.join(sorted(unknown))}")
@@ -276,6 +296,7 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
         limits=parse_limits(f"{layer}.limits", data.get("limits", {}), fields),
         range_alert=parse_range_alert(f"{layer}.range_alert", data.get("range_alert"), fields),
         stuck_except=parse_stuck_check(f"{layer}.stuck_check", data.get("stuck_check"), fields),
+        pair_check=parse_pair_check(f"{layer}.pair_check", data.get("pair_check"), fields),
     )
     names = features.feature_names(layer)
     if len(set(names)) != len(names):
@@ -378,6 +399,57 @@ def parse_stuck_check(name: str, data: Any, fields: tuple[str, ...]) -> tuple[st
         raise ValueError(f'{name} must be an object with "except"')
     excepted = set(_field_list(f"{name}.except", data["except"], fields))
     return tuple(field for field in fields if field in excepted)
+
+
+def parse_pair_check(name: str, data: Any, fields: tuple[str, ...]) -> PairCheck | None:
+    """
+    Validate a pair check, {"pairs": [[a, b], ...], "correlation": number, "margin": number}.
+    :param fields: The layer's fields.
+    :return: (the named pairs, the correlation or None, the margin), or None when not set.
+    :raises ValueError: Saying why it is invalid.
+    """
+    if data is None:
+        return None
+    if not isinstance(data, dict) or set(data) - {"pairs", "correlation", "margin"}:
+        raise ValueError(f'{name} must be an object with "pairs", "correlation" and "margin"')
+    if "pairs" not in data and "correlation" not in data:
+        raise ValueError(f'{name} needs "pairs", "correlation" or both')
+    named: list[tuple[str, str]] = []
+    if "pairs" in data:
+        pairs = data["pairs"]
+        if not isinstance(pairs, list) or not 1 <= len(pairs) <= MAX_FIELD_PAIRS:
+            raise ValueError(f"{name}.pairs must be a list of 1 to {MAX_FIELD_PAIRS} pairs")
+        for pair in pairs:
+            if (
+                not isinstance(pair, list)
+                or len(pair) != 2
+                or not all(isinstance(field, str) for field in pair)
+                or pair[0] == pair[1]
+            ):
+                raise ValueError(f"{name}.pairs entries must be two different field names")
+            unknown = [field for field in pair if field not in fields]
+            if unknown:
+                raise ValueError(
+                    f"{name}.pairs: {unknown[0][:70]!r} is not one of the layer's fields"
+                )
+            if any(set(pair) == set(other) for other in named):
+                raise ValueError(f"{name}.pairs lists {pair[0]}, {pair[1]} twice")
+            named.append((pair[0], pair[1]))
+    correlation = data.get("correlation")
+    if correlation is not None and (
+        isinstance(correlation, bool)
+        or not isinstance(correlation, int | float)
+        or not MIN_PAIR_CORRELATION <= correlation <= 1
+    ):
+        raise ValueError(f"{name}.correlation must be a number from {MIN_PAIR_CORRELATION:g} to 1")
+    margin = data.get("margin", DEFAULT_PAIR_MARGIN)
+    if (
+        isinstance(margin, bool)
+        or not isinstance(margin, int | float)
+        or not 0 <= margin <= MAX_PAIR_MARGIN
+    ):
+        raise ValueError(f"{name}.margin must be a number from 0 to {MAX_PAIR_MARGIN:g}")
+    return tuple(named), None if correlation is None else float(correlation), float(margin)
 
 
 def limits_as_dict(limits: tuple[Limit, ...]) -> dict[str, dict[str, float]]:

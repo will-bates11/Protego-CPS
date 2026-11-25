@@ -14,7 +14,7 @@ from sklearn.ensemble import IsolationForest
 from sklearn.pipeline import Pipeline
 from sklearn.svm import OneClassSVM
 
-from protego_cps.detection import repeats, stuck
+from protego_cps.detection import pairs, repeats, stuck
 from protego_cps.device_classes import CLASS_NAME
 from protego_cps.feature_config import DEFAULTS, LayerFeatures
 from protego_cps.layers import LAYERS, check_layer
@@ -232,7 +232,8 @@ class ModelMismatchError(Exception):
 # outside it. They may also carry "repeats", the sources whose replayed
 # readings are flagged (see protego_cps.detection.repeats); without it none are.
 # And "training_extent" (see training_extent), which range alerts need, and
-# "stuck", the stuck-value check (see protego_cps.detection.stuck).
+# "stuck", the stuck-value check (see protego_cps.detection.stuck), and
+# "pairs", the paired-field check (see protego_cps.detection.pairs).
 BUNDLE_FORMAT = 3
 MODEL_SUFFIX = ".skops"
 # Model files of earlier versions: pickles, converted by `protego-cps models convert`.
@@ -404,6 +405,9 @@ def fit_bundle(
         )
     if stuck_check:
         bundle["stuck"] = stuck.learn(records, list(features.fields))
+    if features.pair_check is not None:
+        named, correlation, _ = features.pair_check
+        bundle["pairs"] = pairs.learn(records, list(features.fields), named, correlation)
     if provenance is not None:
         bundle["provenance"] = provenance
     return bundle
@@ -438,6 +442,8 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
         raise ModelMismatchError(f"{path} has a malformed repeat check; retrain", reason)
     if "stuck" in found and not _valid_stuck(found):
         raise ModelMismatchError(f"{path} has a malformed stuck-value check; retrain", reason)
+    if "pairs" in found and not _valid_pairs(found):
+        raise ModelMismatchError(f"{path} has a malformed paired-field check; retrain", reason)
     trained = found.get("feature_names")
     if trained != expected:
         raise ModelMismatchError(
@@ -445,6 +451,12 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
             f"definition has {_summary(expected)}; retrain with `protego-cps train`",
             reason,
         )
+
+
+def _valid_pairs(metadata):
+    spec = metadata.get("features")
+    fields = spec.get("fields") if isinstance(spec, dict) else None
+    return isinstance(fields, list) and pairs.valid(metadata["pairs"], fields)
 
 
 def _valid_stuck(metadata):

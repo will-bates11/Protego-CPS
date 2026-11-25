@@ -46,6 +46,7 @@ import numpy as np
 import pandas as pd
 
 from protego_cps import metrics
+from protego_cps.detection import pairs
 from protego_cps.detection.correlation import (
     FindingLinker,
     FindingMerger,
@@ -306,6 +307,7 @@ class DetectionService:
         self._rounding_warned: set[str] = set()
         # (layer, device class) whose model has no training extent for a range alert.
         self._range_warned: set[tuple[str, str | None]] = set()
+        self._pairs_warned: set[tuple[str, str | None]] = set()
         # Per layer, which sources keep running outside the training range.
         self._outside_share = {
             layer: OutsideShare(training_range_warn_minutes * 60.0, training_range_warn_share)
@@ -468,6 +470,7 @@ class DetectionService:
                 self._mark_beyond_limits(layer, part, subset, device_class)
                 self._mark_outside_range(layer, part, subset, bundle, device_class)
                 self._mark_stuck(layer, part, subset, bundle, device_class)
+                self._mark_disagreeing(layer, part, subset, bundle, device_class)
                 parts.append(part)
         except Exception as e:
             raise ScoringError(e, retry=False) from e
@@ -479,6 +482,7 @@ class DetectionService:
             self._mark_beyond_limits(layer, empty, records.iloc[:0], None)
             self._mark_outside_range(layer, empty, records.iloc[:0], {}, None)
             self._mark_stuck(layer, empty, records.iloc[:0], {}, None)
+            self._mark_disagreeing(layer, empty, records.iloc[:0], {}, None)
             return empty
         return pd.concat(parts).sort_index()
 
@@ -696,6 +700,7 @@ class DetectionService:
             self._report_beyond_limits(layer, scored)
             self._report_outside_range(layer, scored)
             self._report_stuck(layer, scored)
+            self._report_disagreeing(layer, scored)
             self._report_rounding(layer, scored)
             self._report_outside(layer, scored)
         # Only counted; correlation and the checkpoint never see them.
@@ -706,6 +711,7 @@ class DetectionService:
                 "beyond_fields",
                 "range_fields",
                 "stuck_fields",
+                "pair_fields",
             ],
             errors="ignore",
         )
@@ -869,6 +875,63 @@ class DetectionService:
         scored["stuck"] = flagged
         scored["stuck_fields"] = fields
         scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | flagged
+
+    def _mark_disagreeing(self, layer, scored, records, bundle, device_class):
+        """
+        Add "disagreeing" (two paired fields whose readings differ by more
+        than they ever did in the model's training records, widened by the
+        check's margin; see protego_cps.detection.pairs) and "pair_fields"
+        (those pairs, as "a~b") to scored records. Such a record is anomalous
+        whatever its score, and a strong anomaly in correlation. The pairs
+        are the model's; the margin configured now applies.
+        """
+        check = model_features(self.features, self.class_features, layer, device_class).pair_check
+        fields: list[tuple[str, ...]] = [()] * len(scored)
+        scored["disagreeing"] = False
+        scored["pair_fields"] = fields
+        if check is None or scored.empty:
+            return
+        saved = bundle.get("pairs")
+        if saved is None:
+            if (layer, device_class) not in self._pairs_warned:
+                logger.warning(
+                    "%s has a pair check configured, but its model%s was trained without "
+                    "one; retrain it for the check to apply",
+                    layer,
+                    f" for class {device_class}" if device_class else "",
+                )
+                self._pairs_warned.add((layer, device_class))
+            return
+        apart = pairs.disagreeing(records, saved, check[2])
+        flagged = apart.any(axis=1)
+        names = np.array(pairs.labels(saved), dtype=object)
+        for i in np.flatnonzero(flagged):
+            fields[i] = tuple(names[apart[i]])
+        scored["disagreeing"] = flagged
+        scored["pair_fields"] = fields
+        scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | flagged
+
+    def _report_disagreeing(self, layer, scored):
+        if "disagreeing" not in scored:
+            return
+        apart = scored[scored["disagreeing"].eq(True)]
+        if apart.empty:
+            return
+        metrics.RECORDS_DISAGREEING.inc(len(apart), layer=layer)
+        found = sorted({pair for names in apart["pair_fields"] for pair in names})
+        sources = (
+            sorted(set(apart["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)))
+            if "source_id" in apart
+            else []
+        )
+        logger.warning(
+            "%d %s records have paired fields that disagree by more than they ever did in "
+            "training (pairs: %s)%s",
+            len(apart),
+            layer,
+            ", ".join(found[:10]),
+            f"; sources: {', '.join(sources[:10])}" if sources else "",
+        )
 
     def _report_stuck(self, layer, scored):
         if "stuck" not in scored:

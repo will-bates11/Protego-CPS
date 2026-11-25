@@ -57,6 +57,8 @@ from protego_cps.detection.correlation import correlate
 from protego_cps.detection.dataset_configurations import CONFIGURATIONS
 from protego_cps.detection.etapr import THETA_P, THETA_R, etapr
 from protego_cps.detection.outside_share import BUCKETS, OutsideShare
+from protego_cps.detection.pairs import disagreeing
+from protego_cps.detection.pairs import learn as learn_pairs
 from protego_cps.detection.stuck import StuckTracker
 from protego_cps.detection.stuck import learn as learn_stuck
 from protego_cps.device_classes import DeviceClassifier, parse_device_class_file
@@ -578,6 +580,64 @@ def evaluate_stuck_values(
     return report
 
 
+# The correlation pairs are found at and the margins the pair check is
+# reported at (see protego_cps.detection.pairs).
+PAIR_CORRELATION = 0.999
+PAIR_MARGINS = (0.5, 1.0)
+
+
+def evaluate_pair_check(
+    dataset: Dataset,
+    window_seconds: int,
+    correlation: float = PAIR_CORRELATION,
+    margins: tuple[float, ...] = PAIR_MARGINS,
+) -> dict[str, Any]:
+    """
+    What the paired-field check alone would raise, without a model (issue
+    #142): pairs of tags correlating at least `correlation` in training, and
+    a finding for each window in which a pair disagrees by more than its
+    largest training difference widened by the margin.
+    :return: {"tags": count, "correlation", "pairs": count, "margins":
+        {margin: event metrics, with "normal_disagreeing", the share of
+        normal readings with a disagreeing pair}}.
+    """
+    staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
+    features = _definition(varying(dataset.train, staged), None)
+    fields = list(features.fields)
+    learned = learn_pairs(_records(dataset.train, "plant", features), fields, (), correlation)
+    test = dataset.test.reset_index(drop=True)
+    records = _records(test, "plant", features)
+    normal = ~test["attack"].to_numpy(dtype=bool)
+    events = attack_events(test)
+    days = _test_days(test, dataset.interval_seconds)
+    scored = records[["id", "timestamp", "source_id"]].assign(score=0.0)
+    # Only the check makes a window significant: no score is strong.
+    calibration = {"fp_rate": MIN_FP_RATE, "strong_threshold": -np.inf}
+    report: dict[str, Any] = {
+        "tags": len(fields),
+        "correlation": correlation,
+        "pairs": len(learned["pairs"]),
+        "margins": {},
+    }
+    for margin in margins:
+        apart = np.asarray(disagreeing(records, learned, margin).any(axis=1), dtype=bool)
+        scored["is_anomaly"] = apart
+        scored["disagreeing"] = apart
+        findings = correlate(
+            {LAYER: scored},
+            window_seconds,
+            1,
+            calibration={LAYER: calibration},
+            alpha=0.0,
+            hop_seconds=window_seconds,
+        )
+        report["margins"][str(margin)] = {
+            "normal_disagreeing": _share(apart[normal]),
+            **event_metrics(findings, events, window_seconds, days),
+        }
+    return report
+
+
 def evaluate_dataset(
     dataset: Dataset,
     detection: dict[str, Any],
@@ -645,4 +705,5 @@ def evaluate_dataset(
         )
     report["range_alert"] = evaluate_range_alert(dataset, window)
     report["stuck_values"] = evaluate_stuck_values(dataset, window)
+    report["pair_check"] = evaluate_pair_check(dataset, window)
     return report
