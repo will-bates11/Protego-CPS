@@ -113,6 +113,8 @@ from protego_cps.findings import (
 )
 
 logger = logging.getLogger(__name__)
+# The Kafka client module that logs topics missing from the cluster metadata.
+KAFKA_CLUSTER_LOGGER = "aiokafka.cluster"
 
 ALERT_SCHEMA = "protego-cps.alert.v1"
 _RANK = {"low": 0, "medium": 1, "high": 2}
@@ -380,6 +382,39 @@ class OutboxExporter:
             await _wait(wake)
 
 
+class _FirstMissingTopic(logging.Filter):
+    """
+    Lowers to INFO the Kafka client's first "Topic ... not found in cluster
+    metadata" line for the alert topic (issue #147).
+
+    On a broker that creates topics on first use, the first alert makes the
+    client ask for a topic that does not exist yet; the client logs that at
+    ERROR, the broker creates the topic and the alert is delivered. One such
+    line is the expected start of a new deployment, not a failure. Every
+    later one passes unchanged: where the topic is never created, the client
+    keeps logging it at ERROR and delivery is retried and counted (see
+    OutboxExporter.run).
+    """
+
+    MESSAGE = "Topic %s not found in cluster metadata"
+
+    def __init__(self, topic: str):
+        super().__init__()
+        self.topic = topic
+        self.seen = False
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self.seen or record.msg != self.MESSAGE or record.args != (self.topic,):
+            return True
+        self.seen = True
+        record.levelno, record.levelname = logging.INFO, "INFO"
+        record.msg = (
+            "Topic %s does not exist yet; a broker that creates topics on first use "
+            "creates it now. If this is followed by errors, create the topic"
+        )
+        return True
+
+
 class AlertPublisher(OutboxExporter):
     """
     Deliver findings from storage to a Kafka topic, at least once (see
@@ -401,17 +436,23 @@ class AlertPublisher(OutboxExporter):
 
             producer_factory = create_producer
         self._producer = producer_factory()
+        self._client_log = logging.getLogger(KAFKA_CLUSTER_LOGGER)
+        self._missing_topic = _FirstMissingTopic(topic)
 
     @property
     def destination(self) -> str:
         return f"Kafka topic {self.topic}"
 
     async def start(self):
+        self._client_log.addFilter(self._missing_topic)
         await self._producer.start()
         logger.info("Publishing %s+ findings to Kafka topic %s", self.min_severity, self.topic)
 
     async def stop(self):
-        await self._producer.stop()
+        try:
+            await self._producer.stop()
+        finally:
+            self._client_log.removeFilter(self._missing_topic)
 
     def _delivered(self, count=1):
         super()._delivered(count)
