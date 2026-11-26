@@ -18,8 +18,8 @@ from protego_cps.detection.anomaly_detection import (
     model_path,
     train_layer,
 )
-from protego_cps.detection.evaluation import evaluate_history
 from protego_cps.detection.service import DetectionService
+from protego_cps.evaluation.synthetic import evaluate_history
 from protego_cps.feature_config import (
     DEFAULTS,
     MAX_FILE_BYTES,

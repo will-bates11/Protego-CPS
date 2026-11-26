@@ -42,9 +42,7 @@ from protego_cps.config.settings import (
     SERVICE,
     STATUS,
 )
-from protego_cps.detection import first_training, injected, screening
-from protego_cps.detection.adversarial import evaluate_adversarial
-from protego_cps.detection.adversarial_scenarios import SCENARIOS as ADVERSARIAL_SCENARIOS
+from protego_cps.detection import first_training, screening
 from protego_cps.detection.alerts import AlertPublisher, should_alert
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
@@ -57,12 +55,6 @@ from protego_cps.detection.anomaly_detection import (
     save_bundle,
 )
 from protego_cps.detection.correlation import hop_seconds
-from protego_cps.detection.evaluation import (
-    evaluate,
-    evaluate_device_classes,
-    evaluate_history,
-    evaluate_windowing,
-)
 from protego_cps.detection.leases import (
     ShardedDetection,
     StartRefused,
@@ -1147,12 +1139,10 @@ def _rows(frame, names):
     ]
 
 
-def run_injected(
-    frames, seed=0, train_share=0.7, max_events=injected.MAX_EVENTS, inject_layers=None
-):
+def run_injected(frames, seed=0, train_share=0.7, max_events=None, inject_layers=None):
     """
     Evaluate the configured models on a site's own attack-free records (issue
-    #120; see protego_cps.detection.injected): train as `protego-cps train`
+    #120; see protego_cps.evaluation.injected): train as `protego-cps train`
     does on the earlier part, manipulate single fields in the later part, and
     run the detection service over it, in memory.
 
@@ -1161,10 +1151,16 @@ def run_injected(
     :param frames: Layer -> records (timestamp, source_id and the layer's
         stored fields), attack-free.
     :param train_share: The share of the records' time span that trains.
+    :param max_events: The most attacks to inject; injected.MAX_EVENTS by default.
     :param inject_layers: The layers whose fields are manipulated; all by default.
     :return: The report.
     :raises TrainingDataError: If the training part has too few records for a layer.
     """
+    # Imported here: evaluation code is loaded by `evaluate` only, never by a service.
+    from protego_cps.evaluation import injected
+
+    if max_events is None:
+        max_events = injected.MAX_EVENTS
     window_seconds = CORRELATION["window_seconds"]
     stored = stored_fields(FEATURES, CLASS_FEATURES)
     split = injected.split_time(frames, train_share)
@@ -1298,8 +1294,8 @@ def _evaluate_injected(args):
 
 
 def _evaluate_dataset(args):
-    from protego_cps.datasets import DatasetError, loaders
-    from protego_cps.detection.dataset_evaluation import CONFIGURATIONS, evaluate_dataset
+    from protego_cps.evaluation.dataset_evaluation import CONFIGURATIONS, evaluate_dataset
+    from protego_cps.evaluation.datasets import DatasetError, loaders
 
     try:
         dataset = loaders()[args.dataset].load(args.path, args.version, fetch=args.download)
@@ -1354,6 +1350,16 @@ def cmd_evaluate(args):
         return EXIT_CONFIG
     if args.dataset:
         return _evaluate_dataset(args)
+    # Imported here: evaluation code is loaded by `evaluate` only, never by a service.
+    from protego_cps.evaluation.adversarial import evaluate_adversarial
+    from protego_cps.evaluation.adversarial_scenarios import SCENARIOS as ADVERSARIAL_SCENARIOS
+    from protego_cps.evaluation.synthetic import (
+        evaluate,
+        evaluate_device_classes,
+        evaluate_history,
+        evaluate_windowing,
+    )
+
     windows = args.windows or 500
     if args.adversarial:
         report = evaluate_adversarial(

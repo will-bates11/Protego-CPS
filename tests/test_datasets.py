@@ -11,15 +11,15 @@ import pandas as pd
 import pytest
 
 from protego_cps.cli import main
-from protego_cps.datasets import DatasetError, batadal, hai, skab, swat, tep, wadi
-from protego_cps.datasets.common import attack_events, download, field_names
-from protego_cps.detection.dataset_evaluation import (
+from protego_cps.device_classes import parse_device_class_file
+from protego_cps.evaluation.dataset_evaluation import (
     class_file,
     evaluate_dataset,
     event_metrics,
     model_definitions,
 )
-from protego_cps.device_classes import parse_device_class_file
+from protego_cps.evaluation.datasets import DatasetError, batadal, hai, skab, swat, tep, wadi
+from protego_cps.evaluation.datasets.common import attack_events, download, field_names
 
 DETECTION = {
     "detector": "isolation_forest",
@@ -685,7 +685,7 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
 def test_the_pair_check_report_finds_a_copy_that_stops_following(hai_fixture):
     import dataclasses
 
-    from protego_cps.detection.dataset_evaluation import evaluate_pair_check
+    from protego_cps.evaluation.dataset_evaluation import evaluate_pair_check
 
     dataset = hai.load(str(hai_fixture))
     rng = np.random.default_rng(8)
@@ -707,7 +707,7 @@ def test_the_pair_check_report_finds_a_copy_that_stops_following(hai_fixture):
 def test_the_stuck_value_report_finds_a_tag_held_still(hai_fixture):
     import dataclasses
 
-    from protego_cps.detection.dataset_evaluation import evaluate_stuck_values
+    from protego_cps.evaluation.dataset_evaluation import evaluate_stuck_values
 
     dataset = hai.load(str(hai_fixture))
     test = dataset.test.copy()
@@ -741,7 +741,7 @@ def test_a_subset_of_configurations_reports_the_full_runs_numbers(hai_fixture):
 )
 def test_records_built_in_chunks_equal_the_whole(hai_fixture, configuration):
     """Each piece carries the earlier records its history needs (#108)."""
-    from protego_cps.detection import dataset_evaluation as de
+    from protego_cps.evaluation import dataset_evaluation as de
 
     dataset = hai.load(str(hai_fixture))
     for source, features in model_definitions(dataset, configuration, 20).items():
@@ -761,7 +761,7 @@ def test_records_built_in_chunks_equal_the_whole(hai_fixture, configuration):
 
 
 def test_frames_with_missing_readings_are_built_whole(hai_fixture):
-    from protego_cps.detection import dataset_evaluation as de
+    from protego_cps.evaluation import dataset_evaluation as de
 
     dataset = hai.load(str(hai_fixture))
     source, features = next(iter(model_definitions(dataset, "dynamics", 20).items()))
@@ -772,7 +772,7 @@ def test_frames_with_missing_readings_are_built_whole(hai_fixture):
 
 
 def test_reports_do_not_depend_on_the_chunk_size(hai_fixture, monkeypatch):
-    from protego_cps.detection import dataset_evaluation as de
+    from protego_cps.evaluation import dataset_evaluation as de
 
     dataset = hai.load(str(hai_fixture))
     configurations = ("per_record", "history", "per_stage", "dynamics", "plant_dynamics")
@@ -788,7 +788,7 @@ def test_reports_do_not_depend_on_the_chunk_size(hai_fixture, monkeypatch):
 
 
 def test_configuration_names_are_one_list():
-    from protego_cps.detection import dataset_configurations, dataset_evaluation
+    from protego_cps.evaluation import dataset_configurations, dataset_evaluation
 
     assert dataset_evaluation.CONFIGURATIONS is dataset_configurations.CONFIGURATIONS
     # The module docstring describes each.

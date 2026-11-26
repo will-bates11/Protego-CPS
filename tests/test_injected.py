@@ -8,7 +8,7 @@ import pytest
 
 from protego_cps import synthetic
 from protego_cps.cli import main
-from protego_cps.detection import injected
+from protego_cps.evaluation import injected
 from protego_cps.layers import FIELDS, LAYERS
 
 START = pd.Timestamp("2026-01-01")

@@ -10,7 +10,8 @@ from datetime import timedelta
 import pytest
 
 from protego_cps.cli import main
-from protego_cps.detection import adversarial, service
+from protego_cps.detection import service
+from protego_cps.evaluation import adversarial
 
 # The service's defaults (see DEPLOYMENT.md).
 DETECTION = {

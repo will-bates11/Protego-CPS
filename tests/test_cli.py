@@ -188,7 +188,7 @@ def test_help_lists_the_database_exit_status(command):
 
 def test_scenario_choices_are_the_evaluations_scenarios():
     from protego_cps.cli import arguments
-    from protego_cps.detection import adversarial
+    from protego_cps.evaluation import adversarial
 
     assert arguments.SCENARIOS is adversarial.SCENARIOS
 

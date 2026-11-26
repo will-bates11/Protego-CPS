@@ -1,6 +1,6 @@
 """
 The configurations `protego-cps evaluate --dataset` compares (see
-protego_cps.detection.dataset_evaluation, which describes each), in report
+protego_cps.evaluation.dataset_evaluation, which describes each), in report
 order. Kept apart so the argument parser can list them without importing the
 evaluation and its dependencies.
 """

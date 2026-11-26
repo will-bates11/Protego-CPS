@@ -22,7 +22,6 @@ from protego_cps.detection.anomaly_detection import (
     train_layer,
 )
 from protego_cps.detection.correlation import correlate
-from protego_cps.detection.evaluation import evaluate_device_classes
 from protego_cps.detection.service import DetectionService
 from protego_cps.device_classes import (
     MAX_CLASSES,
@@ -31,6 +30,7 @@ from protego_cps.device_classes import (
     load_device_classes,
     parse_device_classes,
 )
+from protego_cps.evaluation.synthetic import evaluate_device_classes
 from protego_cps.layers import LAYERS
 
 DETECTION = {

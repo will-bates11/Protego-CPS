@@ -82,8 +82,9 @@ src/protego_cps/
     ingestion/            # Kafka consumers and message validation
     bridge/               # Bridges from OT sources to the Kafka topics (MQTT, Modbus)
     processing/           # Feature derivation, detectors and relations between tags
-    detection/            # Models, correlation, the detection service, alerts, evaluation
-    datasets/             # Loaders for public CPS datasets (no dataset content)
+    detection/            # Models, correlation, the detection service, alerts
+    evaluation/           # `protego-cps evaluate` only; no service imports it
+        datasets/         # Loaders for public CPS datasets (no dataset content)
     storage/              # PostgreSQL and in-memory storage, SQL migrations, database roles
     cli/                  # Command-line entry points
     layers.py             # Layer names and fields

@@ -23,8 +23,8 @@ import os
 import numpy as np
 import pandas as pd
 
-from protego_cps.datasets import Dataset, DatasetError
-from protego_cps.datasets.common import download, require_files, verify
+from protego_cps.evaluation.datasets import Dataset, DatasetError
+from protego_cps.evaluation.datasets.common import download, require_files, verify
 
 NAME = "tep"
 DEFAULT_VERSION = "braatz"

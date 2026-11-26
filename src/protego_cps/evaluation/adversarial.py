@@ -35,7 +35,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from protego_cps import synthetic
 from protego_cps.detection import repeats, screening
-from protego_cps.detection.adversarial_scenarios import SCENARIOS
 from protego_cps.detection.anomaly_detection import (
     fit_bundle,
     manifest_path,
@@ -44,6 +43,7 @@ from protego_cps.detection.anomaly_detection import (
 )
 from protego_cps.detection.repeats import DEFAULT_LOOKBACK
 from protego_cps.detection.service import DetectionService
+from protego_cps.evaluation.adversarial_scenarios import SCENARIOS
 from protego_cps.feature_config import DEFAULTS
 from protego_cps.findings import is_source_flood
 from protego_cps.ingestion.consumer import bound_event_time

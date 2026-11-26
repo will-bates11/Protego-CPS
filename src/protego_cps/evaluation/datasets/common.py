@@ -9,7 +9,7 @@ import urllib.request
 
 import pandas as pd
 
-from protego_cps.datasets import DatasetError
+from protego_cps.evaluation.datasets import DatasetError
 from protego_cps.feature_config import FIELD_NAME, RESERVED_NAMES
 
 logger = logging.getLogger(__name__)

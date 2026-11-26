@@ -37,7 +37,7 @@ it), with the share of normal readings outside the training range of the
 model that scores them (operation the models never saw) and how many sources
 the detection service would warn about for running outside it on normal data
 (see OutsideShare), eTaPR over the flagged readings in test order (see
-protego_cps.detection.etapr), and per attack: the
+protego_cps.evaluation.etapr), and per attack: the
 share of attacks with a finding while they ran or within one window after,
 the time from an attack's start to the end of the first such window (when the
 finding can be stored), and findings outside any attack per day of test data.
@@ -51,17 +51,17 @@ import numpy as np
 import pandas as pd
 
 from protego_cps import incidents
-from protego_cps.datasets import Dataset
-from protego_cps.datasets.common import attack_events
 from protego_cps.detection.correlation import correlate
-from protego_cps.detection.dataset_configurations import CONFIGURATIONS
-from protego_cps.detection.etapr import THETA_P, THETA_R, etapr
 from protego_cps.detection.outside_share import BUCKETS, OutsideShare
 from protego_cps.detection.pairs import disagreeing
 from protego_cps.detection.pairs import learn as learn_pairs
 from protego_cps.detection.stuck import StuckTracker
 from protego_cps.detection.stuck import learn as learn_stuck
 from protego_cps.device_classes import DeviceClassifier, parse_device_class_file
+from protego_cps.evaluation.dataset_configurations import CONFIGURATIONS
+from protego_cps.evaluation.datasets import Dataset
+from protego_cps.evaluation.datasets.common import attack_events
+from protego_cps.evaluation.etapr import THETA_P, THETA_R, etapr
 from protego_cps.feature_config import DEFAULTS, LayerFeatures, model_features, parse_features
 from protego_cps.processing.features import (
     MIN_FP_RATE,
