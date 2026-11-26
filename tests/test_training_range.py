@@ -8,7 +8,6 @@ import pytest
 from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import metrics, synthetic
-from protego_cps.datasets import Dataset
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
     bundle_metadata,
@@ -17,8 +16,9 @@ from protego_cps.detection.anomaly_detection import (
     save_model,
     train_layer,
 )
-from protego_cps.detection.dataset_evaluation import evaluate_dataset
 from protego_cps.detection.service import DetectionService
+from protego_cps.evaluation.dataset_evaluation import evaluate_dataset
+from protego_cps.evaluation.datasets import Dataset
 from protego_cps.feature_config import LayerFeatures
 from protego_cps.layers import LAYERS
 from protego_cps.processing.detectors import RelationResiduals

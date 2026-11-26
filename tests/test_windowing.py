@@ -17,8 +17,8 @@ from protego_cps.detection.correlation import (
     window_findings,
     window_totals,
 )
-from protego_cps.detection.evaluation import evaluate_windowing
 from protego_cps.detection.service import DetectionService
+from protego_cps.evaluation.synthetic import evaluate_windowing
 from protego_cps.layers import LAYERS
 
 DETECTION = {
@@ -305,7 +305,7 @@ def test_windowing_evaluation():
 def test_evaluate_honours_the_correlation_mode(monkeypatch, capsys):
     import json
 
-    from protego_cps.detection import evaluation
+    from protego_cps.evaluation import synthetic as evaluation
 
     report = evaluation.evaluate(DETECTION, SLIDING, seed=0, windows=100)
     assert report["correlation"]["recall"] >= 0.9

@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from protego_cps.detection.dataset_evaluation import episodes, event_metrics
+from protego_cps.evaluation.dataset_evaluation import episodes, event_metrics
 from protego_cps.feature_config import LayerFeatures
 from protego_cps.processing.detectors import CLIP, MaxDeviation
 from protego_cps.processing.features import (

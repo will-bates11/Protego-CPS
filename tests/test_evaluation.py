@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from protego_cps import synthetic
-from protego_cps.detection.evaluation import evaluate
+from protego_cps.evaluation.synthetic import evaluate
 from protego_cps.layers import FIELDS, LAYERS
 
 DETECTION = {

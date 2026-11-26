@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from protego_cps.detection.etapr import etapr, ranges
+from protego_cps.evaluation.etapr import etapr, ranges
 
 
 def _stream(length, runs):

@@ -13,8 +13,8 @@ from signing_helpers import SIGNER, TRUSTED
 from protego_cps import incidents, metrics, synthetic
 from protego_cps.detection.alerts import AlertPublisher
 from protego_cps.detection.anomaly_detection import model_path, train_layer
-from protego_cps.detection.dataset_evaluation import episodes
 from protego_cps.detection.service import DetectionService
+from protego_cps.evaluation.dataset_evaluation import episodes
 from protego_cps.findings import finding_id, merge_findings, severity
 from protego_cps.layers import DEFAULT_SOURCE_ID, LAYERS
 from protego_cps.storage.mock_database import MockStorage

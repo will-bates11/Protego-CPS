@@ -17,8 +17,8 @@ import os
 
 import pandas as pd
 
-from protego_cps.datasets import Dataset, DatasetError
-from protego_cps.datasets.common import (
+from protego_cps.evaluation.datasets import Dataset, DatasetError
+from protego_cps.evaluation.datasets.common import (
     check_same_tags,
     download,
     field_names,

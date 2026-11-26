@@ -13,8 +13,8 @@ import re
 from importlib import metadata
 
 from protego_cps.cli import view
-from protego_cps.detection.adversarial_scenarios import SCENARIOS
-from protego_cps.detection.dataset_configurations import CONFIGURATIONS as DATASET_CONFIGURATIONS
+from protego_cps.evaluation.adversarial_scenarios import SCENARIOS
+from protego_cps.evaluation.dataset_configurations import CONFIGURATIONS as DATASET_CONFIGURATIONS
 from protego_cps.layers import LAYERS
 
 HEALTH_DESCRIPTION = """Health checks for monitoring and container orchestration.

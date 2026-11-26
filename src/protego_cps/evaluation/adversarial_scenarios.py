@@ -1,5 +1,5 @@
 """
-Names of the adversarial evaluation scenarios (see protego_cps.detection.adversarial).
+Names of the adversarial evaluation scenarios (see protego_cps.evaluation.adversarial).
 
 Kept apart so the command line can offer them without loading the configuration.
 """
