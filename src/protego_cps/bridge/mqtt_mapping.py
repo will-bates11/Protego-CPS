@@ -31,6 +31,21 @@ or milliseconds since the epoch ("epoch_s", "epoch_ms"). Records go to the
 layer's KAFKA_TOPIC_*, or to the subscription's "kafka_topic" (for example a
 topic SOURCE_TOPICS_FILE binds the sources to).
 
+A subscription with "readings" instead of "fields" takes one reading per
+message, a topic per tag (issue #117):
+
+    {"topic": "plant/+/+", "layer": "sensor",
+     "source_id": {"topic_level": 1},
+     "readings": {"topic_level": 2,
+                  "fields": {"sensor_1": "temp", "sensor_2": "pressure",
+                             "sensor_3": "flow"},
+                  "window_seconds": 2}}
+
+The topic level names the tag, "fields" says which field each tag is, and the
+payload is the number itself, or with "value" a JSON object holding it at
+that path. The bridge combines the readings of one source into a record (see
+mqtt_combine).
+
 TLS is required, with the broker's certificate verified against "ca_file"
 (and its host name checked); "insecure_plaintext": true instead connects
 without TLS, which the bridge logs as a warning at every start. Passwords are
@@ -42,7 +57,7 @@ import math
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -73,7 +88,21 @@ _BROKER_KEYS = {
     "session_expiry_seconds",
 }
 _TLS_KEYS = {"ca_file", "cert_file", "key_file"}
-_SUBSCRIPTION_KEYS = {"topic", "qos", "layer", "source_id", "fields", "timestamp", "kafka_topic"}
+_SUBSCRIPTION_KEYS = {
+    "topic",
+    "qos",
+    "layer",
+    "source_id",
+    "fields",
+    "readings",
+    "timestamp",
+    "kafka_topic",
+}
+_READINGS_KEYS = {"topic_level", "fields", "value", "window_seconds"}
+DEFAULT_WINDOW_SECONDS = 2.0
+MAX_WINDOW_SECONDS = 60.0
+MIN_WINDOW_SECONDS = 0.1
+MAX_TAG_LENGTH = 128
 # Kafka's topic names.
 _KAFKA_TOPIC = re.compile(r"[A-Za-z0-9._-]{1,249}")
 
@@ -103,6 +132,19 @@ class Broker:
 
 
 @dataclass(frozen=True)
+class Readings:
+    """One reading per message: the topic level naming the tag, and its field."""
+
+    level: int
+    # (field, tag), in the mapping's order.
+    fields: tuple[tuple[str, str], ...]
+    # Where the number is in a JSON object payload; None when the payload is the number.
+    value_path: tuple[str, ...] | None
+    window_seconds: float
+    field_of: Mapping[str, str] = field(default_factory=dict, compare=False)
+
+
+@dataclass(frozen=True)
 class Subscription:
     topic: str
     qos: int
@@ -115,6 +157,8 @@ class Subscription:
     timestamp_format: str | None
     # The Kafka topic to produce to; None for the layer's KAFKA_TOPIC_*.
     kafka_topic: str | None = None
+    # Set when each message holds one reading; then fields is empty.
+    readings: Readings | None = None
 
     def matches(self, topic: str) -> bool:
         return topic_matches(self.topic, topic)
@@ -266,6 +310,75 @@ def _broker(data: Any) -> Broker:
     )
 
 
+def _field_name(name: Any, where: str, layer: str, known: set[str]) -> None:
+    if not isinstance(name, str) or not _FIELD.fullmatch(name):
+        raise MappingError(f"{where}: {str(name)[:40]!r} is not a valid field name")
+    if name not in known:
+        raise MappingError(
+            f"{where}: {name!r} is not a field of the {layer} layer "
+            "(FEATURES_FILE, or a device class's own fields)"
+        )
+
+
+def _readings(
+    data: Any, where: str, topic: str, layer: str, known: set[str], source_level: int | None
+) -> Readings:
+    where = f"{where}.readings"
+    if not isinstance(data, dict):
+        raise MappingError(f"{where} must be an object")
+    _only(data, _READINGS_KEYS, where)
+    level = _int(data, "topic_level", where, None, 0, 63)
+    levels = topic.split("/")
+    if level >= len(levels) or "#" in levels[: level + 1]:
+        raise MappingError(f"{where}.topic_level is beyond the topic filter")
+    if level == source_level:
+        raise MappingError(f"{where}.topic_level is the level source_id is read from")
+    fields = data.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        raise MappingError(f"{where}.fields must map field names to tags")
+    mapped = []
+    field_of: dict[str, str] = {}
+    for name, tag in fields.items():
+        _field_name(name, f"{where}.fields", layer, known)
+        if (
+            not isinstance(tag, str)
+            or not 0 < len(tag) <= MAX_TAG_LENGTH
+            or any(c in tag for c in "/+#\x00")
+        ):
+            raise MappingError(
+                f"{where}.fields.{name} must be a topic level: 1 to {MAX_TAG_LENGTH} "
+                "characters without / + #"
+            )
+        if tag in field_of:
+            raise MappingError(f"{where}.fields: the tag {tag[:40]!r} is listed twice")
+        if levels[level] not in ("+", tag):
+            raise MappingError(
+                f"{where}.fields.{name}: the topic filter never matches the tag {tag[:40]!r}"
+            )
+        field_of[tag] = name
+        mapped.append((name, tag))
+    value_path = None
+    if "value" in data:
+        value_path = _path(data["value"], f"{where}.value")
+    window = data.get("window_seconds", DEFAULT_WINDOW_SECONDS)
+    if (
+        isinstance(window, bool)
+        or not isinstance(window, int | float)
+        or not MIN_WINDOW_SECONDS <= window <= MAX_WINDOW_SECONDS
+    ):
+        raise MappingError(
+            f"{where}.window_seconds must be a number from {MIN_WINDOW_SECONDS} to "
+            f"{MAX_WINDOW_SECONDS:g}"
+        )
+    return Readings(
+        level=level,
+        fields=tuple(mapped),
+        value_path=value_path,
+        window_seconds=float(window),
+        field_of=field_of,
+    )
+
+
 def _subscription(data: Any, index: int, fields_of: Mapping[str, set[str]]) -> Subscription:
     where = f"subscriptions[{index}]"
     if not isinstance(data, dict):
@@ -307,20 +420,28 @@ def _subscription(data: Any, index: int, fields_of: Mapping[str, set[str]]) -> S
         source_path = _path(source["path"], f"{where}.source_id.path")
     else:
         raise MappingError(f"{where}.source_id must have value, topic_level or path")
-    fields = data.get("fields")
-    if not isinstance(fields, dict) or not fields:
-        raise MappingError(f"{where}.fields must map field names to paths")
+    if ("fields" in data) == ("readings" in data):
+        raise MappingError(
+            f"{where} must have either fields (a whole record per message) or readings "
+            "(one reading per message)"
+        )
     known = fields_of[layer]
     mapped = []
-    for name, path in fields.items():
-        if not _FIELD.fullmatch(name):
-            raise MappingError(f"{where}.fields: {name[:40]!r} is not a valid field name")
-        if name not in known:
+    readings = None
+    if "readings" in data:
+        readings = _readings(data["readings"], where, topic, layer, known, source_level)
+        if readings.value_path is None and (source_path is not None or "timestamp" in data):
             raise MappingError(
-                f"{where}.fields: {name!r} is not a field of the {layer} layer "
-                "(FEATURES_FILE, or a device class's own fields)"
+                f"{where}: source_id.path and timestamp need readings.value, since without "
+                "it the payload is only the number"
             )
-        mapped.append((name, _path(path, f"{where}.fields.{name}")))
+    else:
+        fields = data["fields"]
+        if not isinstance(fields, dict) or not fields:
+            raise MappingError(f"{where}.fields must map field names to paths")
+        for name, path in fields.items():
+            _field_name(name, f"{where}.fields", layer, known)
+            mapped.append((name, _path(path, f"{where}.fields.{name}")))
     timestamp_path = timestamp_format = None
     if "timestamp" in data:
         stamp = data["timestamp"]
@@ -350,6 +471,7 @@ def _subscription(data: Any, index: int, fields_of: Mapping[str, set[str]]) -> S
         fields=tuple(mapped),
         timestamp_path=timestamp_path,
         timestamp_format=timestamp_format,
+        readings=readings,
     )
 
 
@@ -459,31 +581,7 @@ def _timestamp(value: Any, kind: str) -> datetime:
         raise Rejected("invalid_timestamp") from None
 
 
-def to_record(
-    mapping: MqttMapping,
-    subscription: Subscription,
-    topic: str,
-    payload: bytes,
-    received: datetime,
-) -> tuple[str, dict[str, Any], datetime]:
-    """
-    Turn one MQTT message into a record.
-    :param received: When the bridge received it (aware, UTC).
-    :return: (layer, record as ingestion's message format, event time).
-    :raises Rejected: With a short reason code if it cannot become a record.
-    """
-    if len(payload) > mapping.max_payload_bytes:
-        raise Rejected("too_large")
-    try:
-        text = payload.decode("utf-8")
-    except UnicodeDecodeError:
-        raise Rejected("invalid_encoding") from None
-    try:
-        data = json.loads(text, parse_constant=_reject_constant)
-    except (json.JSONDecodeError, RecursionError):
-        raise Rejected("invalid_json") from None
-    if not isinstance(data, dict):
-        raise Rejected("not_an_object")
+def _source_id(subscription: Subscription, topic: str, data: Any) -> str:
     if subscription.source_value is not None:
         source_id: Any = subscription.source_value
     elif subscription.source_level is not None:
@@ -501,6 +599,91 @@ def to_record(
         or not _SOURCE_ID.fullmatch(source_id)
     ):
         raise Rejected("invalid_source_id")
+    return source_id
+
+
+def _event_time(subscription: Subscription, data: Any, received: datetime) -> datetime:
+    if subscription.timestamp_path is None:
+        return received
+    try:
+        raw = _lookup(data, subscription.timestamp_path)
+    except KeyError:
+        raise Rejected("missing_timestamp") from None
+    return _timestamp(raw, subscription.timestamp_format or "iso8601")
+
+
+def _decode(mapping: MqttMapping, payload: bytes) -> str:
+    if len(payload) > mapping.max_payload_bytes:
+        raise Rejected("too_large")
+    try:
+        return payload.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Rejected("invalid_encoding") from None
+
+
+def to_reading(
+    mapping: MqttMapping,
+    subscription: Subscription,
+    topic: str,
+    payload: bytes,
+    received: datetime,
+) -> tuple[str, str, float, datetime]:
+    """
+    Turn one MQTT message of a "readings" subscription into a reading.
+    :return: (source_id, field, value, event time).
+    :raises Rejected: With a short reason code if it cannot become a reading.
+    """
+    readings = subscription.readings
+    if readings is None:
+        raise Rejected("unmapped_topic")
+    levels = topic.split("/")
+    tag = levels[readings.level] if readings.level < len(levels) else None
+    name = readings.field_of.get(tag) if tag is not None else None
+    if name is None:
+        raise Rejected("unmapped_tag")
+    text = _decode(mapping, payload)
+    if readings.value_path is None:
+        # The payload is the number: as JSON (23.5, "23.5") or as plain text.
+        try:
+            data: Any = json.loads(text, parse_constant=_reject_constant)
+        except (json.JSONDecodeError, RecursionError):
+            data = text.strip()
+        return _source_id(subscription, topic, None), name, _number(data), received
+    try:
+        data = json.loads(text, parse_constant=_reject_constant)
+    except (json.JSONDecodeError, RecursionError):
+        raise Rejected("invalid_json") from None
+    if not isinstance(data, dict):
+        raise Rejected("not_an_object")
+    source_id = _source_id(subscription, topic, data)
+    try:
+        value = _lookup(data, readings.value_path)
+    except KeyError:
+        raise Rejected("missing_field") from None
+    return source_id, name, _number(value), _event_time(subscription, data, received)
+
+
+def to_record(
+    mapping: MqttMapping,
+    subscription: Subscription,
+    topic: str,
+    payload: bytes,
+    received: datetime,
+) -> tuple[str, dict[str, Any], datetime]:
+    """
+    Turn one MQTT message into a record.
+    :param received: When the bridge received it (aware, UTC).
+    :return: (layer, record as ingestion's message format, event time).
+    :raises Rejected: With a short reason code if it cannot become a record.
+    """
+    text = _decode(mapping, payload)
+    try:
+        data = json.loads(text, parse_constant=_reject_constant)
+    except (json.JSONDecodeError, RecursionError):
+        raise Rejected("invalid_json") from None
+    if not isinstance(data, dict):
+        raise Rejected("not_an_object")
+    source_id = _source_id(subscription, topic, data)
     record: dict[str, Any] = {"source_id": source_id}
     for name, path in subscription.fields:
         try:
@@ -508,14 +691,7 @@ def to_record(
         except KeyError:
             raise Rejected("missing_field") from None
         record[name] = _number(value)
-    event_time = received
-    if subscription.timestamp_path is not None:
-        try:
-            raw = _lookup(data, subscription.timestamp_path)
-        except KeyError:
-            raise Rejected("missing_timestamp") from None
-        event_time = _timestamp(raw, subscription.timestamp_format or "iso8601")
-    return subscription.layer, record, event_time
+    return subscription.layer, record, _event_time(subscription, data, received)
 
 
 def mapped_fields(fields_of: Mapping[str, set[str]]) -> dict[str, set[str]]:
