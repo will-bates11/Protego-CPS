@@ -472,11 +472,12 @@ def parse_generate(argv=None):
 
 BRIDGE_DESCRIPTION = """\
 Bridge an OT source to the ingestion topics: read it, and produce its readings
-as records to the layers' Kafka topics (see DEPLOYMENT.md, "Bridges").
+as records to the layers' Kafka topics, or with INGEST_TRANSPORT=direct store
+them in the database itself (see DEPLOYMENT.md, "Bridges from OT sources").
 
 exit status:
   0  stopped by SIGTERM or SIGINT
-  1  producing to Kafka failed, or the bridge could not start
+  1  producing to Kafka or storing failed, or the bridge could not start
   2  configuration error (environment or mapping file)
 """
 

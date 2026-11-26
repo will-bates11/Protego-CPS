@@ -1,0 +1,51 @@
+# A single site without Kafka (issue #154). Use it after docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d
+#
+# (or add it to COMPOSE_FILE in .env). Kafka and the ingest service are not
+# started. What produces records stores them itself with INGEST_TRANSPORT=direct,
+# through the same checks as ingestion: the test data generator here, and the
+# MQTT bridge with docker-compose.bridge.yml and docker-compose.bridge.direct.yml.
+# Each connects as protego_ingester, which can add records and nothing else.
+#
+# What this stack does not have: records are not buffered while PostgreSQL is
+# away, and alerts cannot go to a Kafka topic (use syslog, STIX or the view
+# service). See "Without Kafka" in DEPLOYMENT.md. docker-compose.tls.yml does
+# not apply: it secures Kafka.
+services:
+  # Only with --profile kafka, which this stack does not use.
+  kafka:
+    profiles: ["kafka"]
+
+  ingest:
+    profiles: ["kafka"]
+
+  protego-cps:
+    depends_on: !override
+      db-init:
+        condition: service_completed_successfully
+      keygen:
+        condition: service_completed_successfully
+    environment:
+      INGEST_TRANSPORT: direct
+      # No broker to publish alerts to.
+      ALERT_TOPIC: ""
+
+  test-data-generator:
+    depends_on: !override
+      db-init:
+        condition: service_completed_successfully
+    # It exits with status 1 when storing fails; without a broker in between,
+    # that is every time PostgreSQL restarts, so it must come back by itself.
+    restart: unless-stopped
+    environment:
+      INGEST_TRANSPORT: direct
+      DB_MOCK: "false"
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-cps_data}
+      DB_AUTO_MIGRATE: "false"
+      DB_USER: protego_ingester
+      DB_PASSWORD_FILE: /app/keys/db/ingest/password
+    volumes:
+      - db_password_ingest:/app/keys/db/ingest:ro

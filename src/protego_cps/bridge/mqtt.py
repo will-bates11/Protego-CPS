@@ -43,6 +43,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from protego_cps import metrics
+from protego_cps.bridge import sink_check
 from protego_cps.bridge.mqtt_combine import Combiner
 from protego_cps.bridge.mqtt_mapping import MqttMapping, Rejected, to_reading, to_record
 from protego_cps.ingestion.consumer import MessageRejected, parse_message
@@ -411,7 +412,7 @@ class MqttBridge:
             )
 
     async def run(self) -> None:
-        """Bridge until cancelled; raises if producing to Kafka fails."""
+        """Bridge until cancelled; raises if producing to Kafka (or storing directly) fails."""
         broker = self.mapping.broker
         if broker.insecure_plaintext:
             logger.warning(
@@ -482,7 +483,7 @@ class BridgeStatus:
         return {
             "mqtt_connected": self.bridge.connected.is_set(),
             "mqtt_subscribed": self.bridge.subscribed.is_set(),
-            "kafka_producer": self.producer_started(),
+            sink_check(): self.producer_started(),
         }
 
     def feed_lost(self):

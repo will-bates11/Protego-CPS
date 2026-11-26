@@ -1,5 +1,8 @@
 """
 Send synthetic layer data to the Kafka topics, optionally with labelled anomalies.
+
+With INGEST_TRANSPORT=direct the records are stored in the database instead,
+through ingestion's checks (issue #154).
 """
 
 import asyncio
@@ -13,9 +16,17 @@ from aiokafka.errors import KafkaError
 
 from protego_cps import synthetic
 from protego_cps.cli.arguments import parse_generate as parse_args
-from protego_cps.config.settings import CLASS_FEATURES, DEVICE_CLASSES, FEATURES, KAFKA, LOGGING
+from protego_cps.config.settings import (
+    CLASS_FEATURES,
+    DEVICE_CLASSES,
+    FEATURES,
+    INGESTION,
+    KAFKA,
+    LOGGING,
+)
 from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import LayerFeatures, model_features
+from protego_cps.ingestion.direct import SinkFailed, direct_needs_database, direct_sink
 from protego_cps.kafka_client import create_producer
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, LAYERS
 from protego_cps.logging_setup import configure_logging
@@ -100,11 +111,12 @@ async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None,
         layer for each of the sources "device-1" to "device-N".
     """
     rng = np.random.default_rng(seed)
-    producer = create_producer()
+    producer = direct_sink() if INGESTION["transport"] == "direct" else create_producer()
     try:
         await producer.start()
         logger.info(
-            "Sending test data to Kafka topics (interval=%ss, anomaly_rate=%s)",
+            "Sending test data to %s (interval=%ss, anomaly_rate=%s)",
+            "the database" if INGESTION["transport"] == "direct" else "Kafka topics",
             interval,
             anomaly_rate,
         )
@@ -135,6 +147,10 @@ def main(argv=None):
     except ValueError as e:
         print(f"Logging configuration error: {e}", file=sys.stderr)
         return 1
+    problem = direct_needs_database()
+    if problem:
+        print(f"Configuration error: {problem}", file=sys.stderr)
+        return 2
     missing = unsendable_fields(source_ids(args.sources), FEATURES, CLASS_FEATURES, DEVICE_CLASSES)
     if missing:
         print(
@@ -151,6 +167,9 @@ def main(argv=None):
         logger.info("Stopping test data generation")
     except KafkaError as e:
         logger.error("Kafka error: %s", e)
+        return 1
+    except SinkFailed as e:
+        logger.error("%s", e)
         return 1
     return 0
 

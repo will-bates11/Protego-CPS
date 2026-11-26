@@ -144,6 +144,8 @@ docker:
 	# The compose files parse in the combinations the documentation gives.
 	$(COMPOSE_CHECK) docker compose config > /dev/null
 	$(COMPOSE_CHECK) docker compose -f docker-compose.yml -f docker-compose.bridge.yml config > /dev/null
+	$(COMPOSE_CHECK) docker compose -f docker-compose.yml -f docker-compose.direct.yml \
+		-f docker-compose.bridge.yml -f docker-compose.bridge.direct.yml config > /dev/null
 	$(COMPOSE_CHECK) docker compose -f docker-compose.yml -f docker-compose.tls.yml \
 		-f docker-compose.monitoring.yml -f docker-compose.bridge.yml \
 		-f docker-compose.bridge.tls.yml -f docker-compose.bridge.monitoring.yml config > /dev/null
