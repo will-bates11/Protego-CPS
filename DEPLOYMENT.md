@@ -286,15 +286,12 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `FEATURES_FILE` | JSON file defining each layer's measurement fields and history features; see "Measurement fields and features" in [docs/DETECTION.md](docs/DETECTION.md). Unset: the built-in fields and features. | none |
 | `SOURCE_TOPICS_FILE` | JSON file binding each layer's sources to the topics allowed to carry them; records of other sources are rejected. See "Binding sources to producers". Unset: each layer is consumed from its `KAFKA_TOPIC_*` topic with any source allowed. | none |
 | `DEVICE_CLASSES_FILE` | JSON file assigning sources to device classes that get their own models, and optionally their own fields; see "Device classes" in [docs/DETECTION.md](docs/DETECTION.md). Unset: one shared model per layer. | none |
-| `DETECTOR` | `deviation`, `isolation_forest` or `one_class_svm`; see "Detection models" in [docs/DETECTION.md](docs/DETECTION.md) | deviation |
-| `DETECTOR_CONTAMINATION` | Target share of normal records flagged (0.000001-0.5; 0.00003 is recommended with relations and lag features). Deviation: set on held-out training records. Isolation Forest: share of training records treated as anomalous, or `auto` | 0.0003 for deviation, 0.01 otherwise |
-| `DETECTOR_N_ESTIMATORS` | Isolation Forest: number of trees | 200 |
-| `DETECTOR_NU` | One-Class SVM: upper bound on the share of training records treated as outliers | 0.01 |
-| `DETECTOR_STRONG_QUANTILE` | Training score quantile at or below which a single record counts as a strong anomaly in correlation | 0.0002 |
-| `DETECTOR_RANDOM_STATE` | Seed for reproducible training | 42 |
+| `DETECTOR` | `deviation`, the only detector; see "Detection models" in [docs/DETECTION.md](docs/DETECTION.md). The removed values `isolation_forest` and `one_class_svm` are refused at start | deviation |
+| `DETECTOR_CONTAMINATION` | Target share of normal records flagged (0.000001-0.5; 0.00003 is recommended with relations and lag features), set on held-out training records | 0.0003 |
+| `DETECTOR_RANDOM_STATE` | Seed recorded in a model's provenance | 42 |
 | `CORRELATION_WINDOW_SECONDS` | Length of the time windows used to correlate anomalies across layers | 60 |
 | `CORRELATION_MODE` | `tumbling` (fixed windows) or `sliding` (a window starts every quarter window); see "Cross-layer correlation" in [docs/DETECTION.md](docs/DETECTION.md) | tumbling |
-| `CORRELATION_ALPHA` | Significance level for a layer's anomaly count in a window (1e-12 to 0.5), or `auto` to use the layer's measured false positive rate | 1e-9 for deviation, auto otherwise |
+| `CORRELATION_ALPHA` | Significance level for a layer's anomaly count in a window (1e-12 to 0.5), or `auto` to use the layer's measured false positive rate | 1e-9 |
 | `CORRELATION_MIN_LAYERS` | Anomalous layers needed in one window to mark it correlated (1-3) | 2 |
 | `CORRELATION_LOOKBACK_WINDOWS` | Layers significant in a source's findings up to this many windows before or after a finding count towards its correlation and severity (0-100; 0 turns it off); see "Across windows" in [docs/DETECTION.md](docs/DETECTION.md) | 2 |
 | `DETECT_INTERVAL_SECONDS` | Seconds between detection cycles | 30 |

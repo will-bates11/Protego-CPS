@@ -883,10 +883,7 @@ def test_readings_at_the_largest_float_are_stored_and_scored(pg):
     detection = {
         "detector": "deviation",
         "contamination": 0.001,
-        "n_estimators": 20,
-        "nu": 0.01,
         "random_state": 0,
-        "strong_quantile": 0.0002,
     }
     now = datetime(2026, 1, 2)
     records = synthetic.normal_records("sensor", 300, np.random.default_rng(0))

@@ -28,10 +28,7 @@ SECOND = FIRST + timedelta(days=1)
 DETECTION = {
     "detector": "deviation",
     "contamination": 0.0003,
-    "n_estimators": 20,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 
 
@@ -113,7 +110,7 @@ def test_a_model_signed_with_another_key_is_not_used(tmp_path, caplog):
     assert screening.model_in_service(str(tmp_path / "missing.skops"), TRUSTED) is None
 
 
-def test_threshold_rise_compares_deviation_models_only(tmp_path):
+def test_threshold_rise_compares_two_models_thresholds(tmp_path):
     rng = np.random.default_rng(0)
     clean = fit_bundle("sensor", _frame(rng), DETECTION)
     poisoned = fit_bundle("sensor", _frame(rng, attacks=5), DETECTION)
@@ -121,9 +118,6 @@ def test_threshold_rise_compares_deviation_models_only(tmp_path):
     assert screening.threshold_rise(clean, poisoned["pipeline"]) > 5
     assert screening.threshold_rise(clean, clean["pipeline"]) == pytest.approx(1.0)
     assert screening.threshold_rise(None, poisoned["pipeline"]) is None
-    forest = fit_bundle("sensor", _frame(rng), {**DETECTION, "detector": "isolation_forest"})
-    assert screening.threshold(forest["pipeline"]) is None
-    assert screening.threshold_rise(clean, forest["pipeline"]) is None
 
 
 # protego-cps train

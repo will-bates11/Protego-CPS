@@ -14,12 +14,11 @@ Within a window a layer is significant when either:
 - its number of anomalous records is unlikely under the layer's false
   positive rate p (measured on held-out training data) given how many
   records the window holds: the binomial probability of that many or more
-  false positives is at most alpha. With alpha "auto" (alpha = p, the
-  Isolation Forest default) the count must be at least as surprising as a
-  single false positive, so one anomalous record in a sparse window is
-  significant while a busy window of 60 records needs about four. The
-  deviation detector's default of 1e-9 instead needs a deviation that
-  persists over several records; or
+  false positives is at most alpha. The default of 1e-9 needs a deviation
+  that persists over several records. With alpha "auto" (alpha = p) the
+  count must be at least as surprising as a single false positive, so one
+  anomalous record in a sparse window is significant while a busy window
+  of 60 records needs about four; or
 - one of its records scores at or below the layer's strong-anomaly
   threshold, so a single severe anomaly is not lost in a busy window.
 

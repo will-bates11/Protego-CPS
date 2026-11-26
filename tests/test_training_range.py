@@ -27,10 +27,7 @@ from protego_cps.processing.features import outside_training, training_range
 DETECTION = {
     "detector": "deviation",
     "contamination": 0.001,
-    "n_estimators": 20,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 FIELDS = LayerFeatures(fields=("level", "flow"))
 START = pd.Timestamp("2026-01-01 12:00")
@@ -83,18 +80,18 @@ def test_missing_values_and_fields_without_a_range_are_never_outside():
 
 def test_every_model_records_its_training_range(tmp_path):
     train = _frame(3000)
-    for detector in ("deviation", "isolation_forest", "one_class_svm"):
-        path = str(tmp_path / f"{detector}.skops")
+    for contamination in (0.01, 0.0003):
+        path = str(tmp_path / f"{contamination}.skops")
         bundle = train_layer(
             "sensor",
-            train.iloc[:500] if detector == "one_class_svm" else train,
-            {**DETECTION, "detector": detector, "contamination": 0.01},
+            train,
+            {**DETECTION, "contamination": contamination},
             model_path=path,
             signer=SIGNER,
             features=FIELDS,
         )
         loaded = load_layer_model("sensor", path, trusted_keys=TRUSTED, features=FIELDS)
-        assert loaded["training_range"] == bundle["training_range"], detector
+        assert loaded["training_range"] == bundle["training_range"], contamination
         assert loaded["training_range"]["fields"] == ["level", "flow"]
 
 

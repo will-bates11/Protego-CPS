@@ -312,11 +312,9 @@ def _files(directory):
 
 
 @pytest.mark.usefixtures("restore_root_logging")
-@pytest.mark.parametrize("detector", ["deviation", "isolation_forest"])
 def test_reproduce_trains_the_same_model_again(
-    storage, model_dir, trainer_keys, monkeypatch, capsys, detector
+    storage, model_dir, trainer_keys, monkeypatch, capsys
 ):
-    monkeypatch.setitem(main.DETECTION, "detector", detector)
     monkeypatch.setitem(main.DETECTION, "contamination", 0.01)
     _history(storage)
     main.train_models(storage, main.trainer_signer(), now=NOW, model_dir=str(model_dir))

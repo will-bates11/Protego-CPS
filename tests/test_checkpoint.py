@@ -15,12 +15,9 @@ from protego_cps.layers import LAYERS
 from protego_cps.storage.mock_database import MockStorage
 
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 100,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 TUMBLING = {"window_seconds": 60, "min_layers": 2, "alpha": "auto", "mode": "tumbling"}
 SLIDING = {**TUMBLING, "mode": "sliding"}

@@ -17,10 +17,7 @@ from protego_cps.evaluation import adversarial
 DETECTION = {
     "detector": "deviation",
     "contamination": 0.0003,
-    "n_estimators": 200,
-    "nu": 0.01,
     "random_state": 42,
-    "strong_quantile": 0.0002,
 }
 CORRELATION = {
     "window_seconds": 60,

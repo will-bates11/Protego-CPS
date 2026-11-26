@@ -19,10 +19,7 @@ START = datetime(2026, 1, 2)
 DETECTION = {
     "detector": "deviation",
     "contamination": 0.0003,
-    "n_estimators": 20,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 FEATURES = DEFAULTS["sensor"]
 

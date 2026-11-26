@@ -59,12 +59,9 @@ def _pem(public_key):
 
 
 TINY_DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 5,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 PROBE = pd.DataFrame(synthetic.normal_records("sensor", 60, np.random.default_rng(3)))
 # A small fitted sensor pipeline, as the trainer saves it.
@@ -335,12 +332,9 @@ def records():
 
 
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 50,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 
 
@@ -397,7 +391,7 @@ def test_detector_type_must_match_the_signed_detection_settings(tmp_path):
     path = str(tmp_path / "sensor_model.skops")
     bundle = train_layer("sensor", PROBE, TINY_DETECTION, model_path=path, signer=SIGNER)
     metadata = bundle_metadata(bundle)
-    metadata["detection"] = metadata["detection"] | {"detector": "one_class_svm"}
+    metadata["detection"] = metadata["detection"] | {"detector": "kmeans"}
     save_model(bundle["pipeline"], path, signer=SIGNER, metadata=metadata)
     with pytest.raises(ModelMismatchError) as info:
         load_layer_model("sensor", path, trusted_keys=TRUSTED)

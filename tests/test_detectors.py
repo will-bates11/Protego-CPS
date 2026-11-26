@@ -9,7 +9,6 @@ from protego_cps.feature_config import LayerFeatures
 from protego_cps.processing.detectors import CLIP, MaxDeviation
 from protego_cps.processing.features import (
     MIN_FP_RATE,
-    build_pipeline,
     fit_layer,
     holdout_mask,
 )
@@ -17,10 +16,7 @@ from protego_cps.processing.features import (
 DEVIATION = {
     "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 20,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 FIELDS = LayerFeatures(fields=("level", "flow"))
 
@@ -84,17 +80,6 @@ def test_deviation_threshold_is_set_on_held_out_data():
     assert calibration["strong_threshold"] == pytest.approx(2 * strongest - detector.offset_)
 
 
-def test_contiguous_calibration_sees_drift_a_random_split_hides():
-    records = _drifting(seed=3)
-    forest = DEVIATION | {"detector": "isolation_forest"}
-    pipeline, calibration = fit_layer("sensor", forest, records, FIELDS)
-    in_sample = float(np.mean(pipeline.predict(records) == -1))
-    # The drifted last fifth, scored by a model fitted before it, is flagged
-    # more often than the training share.
-    assert calibration["fp_rate"] > in_sample
-    assert calibration["holdout_records"] == 400
-
-
 def test_small_training_sets_use_all_records():
     records = _drifting(n=200)
     pipeline, calibration = fit_layer("sensor", DEVIATION, records, FIELDS)
@@ -115,10 +100,6 @@ def test_deviation_pipeline_flags_one_deviating_tag_among_many():
     probe.loc[probe.index[:100], "t7"] += 8
     flagged = deviation.predict(probe) == -1
     assert flagged[:100].mean() > 0.9 and flagged[100:].mean() < 0.05
-    # The multivariate forest dilutes one tag among 40.
-    forest = build_pipeline("sensor", detection | {"detector": "isolation_forest"}, features)
-    forest.fit(frame)
-    assert (forest.predict(probe) == -1)[:100].mean() < flagged[:100].mean()
 
 
 # episodes

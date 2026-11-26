@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass, field
 
 from protego_cps.config.errors import ConfigError
+from protego_cps.layers import REMOVED_DETECTORS
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -270,58 +271,46 @@ def _ingestion(env):
     }
 
 
-_DETECTORS = {"isolation_forest", "one_class_svm", "deviation"}
-
-
-# Defaults that depend on the detector (see docs/DETECTION.md, "Detection models").
-_DEFAULT_CONTAMINATION = {"deviation": 0.0003}
-_DEFAULT_ALPHA = {"deviation": 1e-9}
+DETECTOR = "deviation"
 
 
 def _detection(env):
-    detector = _get(env, "DETECTOR", "deviation").lower()
-    if detector not in _DETECTORS:
-        raise ConfigError(f"DETECTOR must be one of {', '.join(sorted(_DETECTORS))}")
-    default = _DEFAULT_CONTAMINATION.get(detector, 0.01)
-    contamination = (_get(env, "DETECTOR_CONTAMINATION") or str(default)).lower()
-    if contamination == "auto" and detector == "deviation":
-        raise ConfigError("DETECTOR_CONTAMINATION cannot be auto with DETECTOR=deviation")
-    if contamination != "auto":
-        # Down to 1e-6: with relations and lag features, 0.00003 (about the most
-        # extreme held-out record) is recommended (see docs/EVALUATION.md).
-        contamination = _float(env, "DETECTOR_CONTAMINATION", default, 0.000001, 0.5)
+    detector = _get(env, "DETECTOR", DETECTOR).lower()
+    if detector in REMOVED_DETECTORS:
+        raise ConfigError(
+            f"DETECTOR={detector} was removed: the only detector is {DETECTOR}. "
+            "Unset DETECTOR and retrain the models with `protego-cps train`"
+        )
+    if detector != DETECTOR:
+        raise ConfigError(f"DETECTOR must be {DETECTOR}")
     return {
         "detector": detector,
-        # IsolationForest: the threshold is set so this share of the (assumed
-        # normal) training data scores as anomalous, i.e. the target false
-        # positive rate. "auto" uses the paper's fixed offset instead, which
-        # flags far more records on typical data.
-        "contamination": contamination,
-        "n_estimators": _int(env, "DETECTOR_N_ESTIMATORS", 200, 10, 5000),
-        # OneClassSVM: upper bound on the share of training rows treated as outliers.
-        "nu": _float(env, "DETECTOR_NU", 0.01, 0.0001, 0.5),
+        # The target share of normal records flagged: the threshold is set at
+        # this quantile of the held-out training records' scores. Down to
+        # 1e-6: with relations and lag features, 0.00003 (about the most
+        # extreme held-out record) is recommended (see docs/EVALUATION.md).
+        "contamination": _float(env, "DETECTOR_CONTAMINATION", 0.0003, 0.000001, 0.5),
+        # Recorded as the seed in a model's provenance.
         "random_state": _int(env, "DETECTOR_RANDOM_STATE", 42, 0, 2**32 - 1),
-        # Training score quantile at or below which one record is a strong anomaly.
-        "strong_quantile": _float(env, "DETECTOR_STRONG_QUANTILE", 0.0002, 0.0, 0.1),
     }
 
 
-def _alpha(env, detector):
-    default = _DEFAULT_ALPHA.get(detector, "auto")
+def _alpha(env):
+    default = 1e-9
     raw = (_get(env, "CORRELATION_ALPHA") or str(default)).lower()
     if raw == "auto":
         return "auto"
     return _float(env, "CORRELATION_ALPHA", default, 1e-12, 0.5)
 
 
-def _correlation(env, detector):
+def _correlation(env):
     return {
         "window_seconds": _int(env, "CORRELATION_WINDOW_SECONDS", 60, 1, 86400),
         "min_layers": _int(env, "CORRELATION_MIN_LAYERS", 2, 1, 3),
         # Significance level for "this layer has more anomalies in the window
         # than its false positive rate explains". "auto" uses each layer's
         # calibrated false positive rate.
-        "alpha": _alpha(env, detector),
+        "alpha": _alpha(env),
         # "tumbling": fixed windows; "sliding": windows starting every quarter window.
         "mode": _correlation_mode(env),
         # Layers significant in a source's findings up to this many windows away
@@ -615,7 +604,7 @@ def load_settings(env=None):
         model_dir=_required(env, "MODEL_DIR", "models"),
         ingestion=_ingestion(env),
         detection=detection,
-        correlation=_correlation(env, detection["detector"]),
+        correlation=_correlation(env),
         service=_service(env),
         status=_status(env),
         alerts=_alerts(env),

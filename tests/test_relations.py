@@ -38,10 +38,7 @@ from protego_cps.processing.features import (
 DETECTION = {
     "detector": "deviation",
     "contamination": 0.001,
-    "n_estimators": 20,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 VALUES = LayerFeatures(fields=("valve", "flow", "pressure"))
 RELATIONS = replace(VALUES, relations="linear")
@@ -613,8 +610,6 @@ def test_a_model_that_can_never_flag_is_reported(caplog):
     assert "can never flag a record" in caplog.text
     fine, _ = fit_layer("sensor", DETECTION, _plant(6000, seed=1), VALUES)
     assert not never_flags(fine)
-    forest, _ = fit_layer("sensor", {**DETECTION, "detector": "isolation_forest"}, train, VALUES)
-    assert not never_flags(forest)
 
 
 def test_relation_envelope_option():
@@ -713,7 +708,6 @@ def test_no_field_is_named_when_several_share_the_threshold(caplog):
         # Models whose fields are not equalised: a heavier tail there is ordinary.
         values, _ = fit_layer("sensor", DETECTION, train, VALUES)
         fit_layer("sensor", DETECTION, train, RELATIONS)
-        fit_layer("sensor", {**DETECTION, "detector": "isolation_forest"}, train, VALUES)
     assert "alone" not in caplog.text
     held = add_history(train, "sensor", LAGGED).iloc[4800:]
     assert threshold_field(pipeline, pipeline[:-1].transform(held), list(LAGGED.fields)) is None

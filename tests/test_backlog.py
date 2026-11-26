@@ -15,12 +15,9 @@ from protego_cps.layers import LAYERS
 from protego_cps.storage.mock_database import MockStorage
 
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 100,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 CORRELATION = {"window_seconds": 60, "min_layers": 2, "alpha": "auto", "mode": "tumbling"}
 T0 = datetime(2026, 1, 1, 12, 0, 0)
@@ -40,12 +37,14 @@ def trained_dir(tmp_path_factory):
 
 
 def _backlog(store, minutes=12, attack_at=None, seed=5):
-    """One reading per layer per second; optionally a coordinated attack."""
+    """One reading per layer per second; optionally coordinated attacks, at
+    one second or at each of several."""
     rng = np.random.default_rng(seed)
+    attacks = {attack_at} if isinstance(attack_at, int) else set(attack_at or ())
     for layer in LAYERS:
         rows = []
         for i in range(minutes * 60):
-            if attack_at is not None and i == attack_at:
+            if i in attacks:
                 record = synthetic.anomalous_record(layer, synthetic.COORDINATED, rng)
             else:
                 record = synthetic.normal_record(layer, rng)
@@ -84,9 +83,11 @@ def _run(trained_dir, max_records, attack_at=None, backlog_max_seconds=600.0):
 
 @pytest.mark.parametrize("max_records", [60, 13, 7])
 def test_small_batches_give_the_same_findings_as_one_batch(trained_dir, max_records):
-    reference, _ = _run(trained_dir, 10_000)
-    batched, _ = _run(trained_dir, max_records)
-    assert _findings(reference)
+    # Attacks in four windows, one of them with two anomalous records.
+    attacks = (65, 200, 301, 302, 500)
+    reference, _ = _run(trained_dir, 10_000, attack_at=attacks)
+    batched, _ = _run(trained_dir, max_records, attack_at=attacks)
+    assert len(_findings(reference)) >= 4
     assert _findings(batched) == _findings(reference)
     # Every window was judged on all its 60 records, and never revised.
     assert all(f[2] == 1 for f in _findings(batched))

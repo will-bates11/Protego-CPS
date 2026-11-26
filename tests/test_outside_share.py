@@ -146,10 +146,7 @@ def _service(storage, tmp_path, minutes=10.0, with_range=True):
 DETECTION = {
     "detector": "deviation",
     "contamination": 0.001,
-    "n_estimators": 20,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 
 
