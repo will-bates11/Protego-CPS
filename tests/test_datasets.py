@@ -592,6 +592,8 @@ def test_event_metrics():
     findings = [finding(11), finding(32), finding(50), finding(70)]
     metrics = event_metrics(findings, events, 60, 1.0)
     assert metrics["attacks_detected"] == 2 and metrics["detection_rate"] == 1.0
+    assert metrics["attacks_found"] == [1, 2]
+    assert event_metrics(findings[1:], events, 60, 1.0)["attacks_found"] == [2]
     assert metrics["median_seconds_to_detection"] == (120 + 180) / 2
     assert metrics["false_alarms"] == 2 and metrics["false_alarms_per_day"] == 2.0
     assert 0 < metrics["detection_rate_by_chance"] < 0.05
@@ -715,6 +717,79 @@ def test_the_stuck_value_report_finds_a_tag_held_still(hai_fixture):
     for events in held["factors"].values():
         assert events["attacks_detected"] == 1 and events["false_alarms"] == 0
         assert events["normal_stuck"] == 0.0
+
+
+INVARIANTS = {
+    "invariants": [
+        {"name": "level_range", "holds": "p1_lit01 < 60"},
+        {"name": "speed_near_1500", "residual": "p2_sit01 - 1500", "for": 5},
+        {"name": "flow_rule", "when": "p1_ft01 > 100", "holds": "p1_const == 1"},
+    ]
+}
+
+
+def test_the_invariant_report_finds_what_breaks_a_declared_relation(hai_fixture):
+    from protego_cps.evaluation.dataset_evaluation import evaluate_invariants
+
+    dataset = hai.load(str(hai_fixture))
+    report = evaluate_invariants(dataset, dataset.window_seconds, INVARIANTS)
+    assert report["invariants"] == 3
+    assert report["attacks"] == 3 and report["attacks_found"] == [1, 2, 3]
+    assert report["false_alarms"] == 0 and report["normal_broken"] == 0.0
+    training = report["training"]
+    assert training["level_range"] == {"tolerance": None, "judged": 6000, "broken": 0}
+    # Learned: the swing of the speed in training, widened by a quarter.
+    assert 25 < training["speed_near_1500"]["tolerance"] < 35
+    assert training["flow_rule"]["judged"] == 0
+    # Only the invariants that were broken are listed, each with its attacks.
+    assert report["by_invariant"] == {
+        "level_range": {"normal_broken": 0, "attack_broken": 420, "attacks": [1, 2, 3]},
+        "speed_near_1500": {"normal_broken": 0, "attack_broken": 408, "attacks": [1, 2, 3]},
+    }
+
+
+def test_the_invariant_report_refuses_a_file_naming_an_unknown_tag(hai_fixture):
+    from protego_cps.evaluation.dataset_evaluation import evaluate_invariants
+    from protego_cps.evaluation.invariants import InvariantError
+
+    dataset = hai.load(str(hai_fixture))
+    data = {"invariants": [{"name": "a", "holds": "p9_nope == 1"}]}
+    with pytest.raises(InvariantError, match="'p9_nope' is not a field"):
+        evaluate_invariants(dataset, dataset.window_seconds, data)
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_evaluate_command_with_an_invariant_file(hai_fixture, tmp_path, capsys):
+    path = tmp_path / "invariants.json"
+    path.write_text(json.dumps(INVARIANTS), encoding="utf-8")
+    argv = ["evaluate", "--dataset", "hai", "--path", str(hai_fixture)]
+    argv += ["--train-max-records", "3000", "--config", "per_record"]
+    assert main.main([*argv, "--invariants", str(path)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["invariants"]["attacks_found"] == [1, 2, 3]
+    # Without the option the report has no such part.
+    assert main.main(argv) == 0
+    assert "invariants" not in json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_evaluate_command_refuses_a_bad_invariant_file(hai_fixture, tmp_path, capsys):
+    argv = ["evaluate", "--dataset", "hai", "--path", str(hai_fixture), "--invariants"]
+    assert main.main([*argv, str(tmp_path / "missing.json")]) == 2
+    assert "Cannot use the invariant file" in capsys.readouterr().err
+    path = tmp_path / "invariants.json"
+    for text, message in (
+        ("{not json", "Cannot use the invariant file"),
+        ('{"invariants": [{"name": "a", "holds": "__import__(1)"}]}', "only the functions"),
+        ('{"invariants": [{"name": "a", "holds": "p9_nope == 1"}]}', "is not a field"),
+        ("[" * 100_000, "Cannot use the invariant file"),
+    ):
+        path.write_text(text, encoding="utf-8")
+        assert main.main([*argv, str(path)]) == 2
+        err = capsys.readouterr().err
+        assert message in err and "Traceback" not in err
+    assert main.main(["evaluate", "--invariants", str(path)]) == 2
+    assert "--invariants needs --dataset" in capsys.readouterr().err
 
 
 def test_a_subset_of_configurations_reports_the_full_runs_numbers(hai_fixture):

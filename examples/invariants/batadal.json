@@ -1,0 +1,303 @@
+{
+  "invariants": [
+    {
+      "name": "pu1_on_when_t1_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU1 opens when tank T1 is below 4 m",
+      "when": "l_t1 < 4",
+      "holds": "s_pu1 == 1"
+    },
+    {
+      "name": "pu1_off_when_t1_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU1 closes when tank T1 is above 6.3 m",
+      "when": "l_t1 > 6.3",
+      "holds": "s_pu1 == 0"
+    },
+    {
+      "name": "pu2_on_when_t1_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU2 opens when tank T1 is below 1 m",
+      "when": "l_t1 < 1",
+      "holds": "s_pu2 == 1"
+    },
+    {
+      "name": "pu2_off_when_t1_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU2 closes when tank T1 is above 4.5 m",
+      "when": "l_t1 > 4.5",
+      "holds": "s_pu2 == 0"
+    },
+    {
+      "name": "v2_on_when_t2_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): V2 opens when tank T2 is below 0.5 m",
+      "when": "l_t2 < 0.5",
+      "holds": "s_v2 == 1"
+    },
+    {
+      "name": "v2_off_when_t2_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): V2 closes when tank T2 is above 5.5 m",
+      "when": "l_t2 > 5.5",
+      "holds": "s_v2 == 0"
+    },
+    {
+      "name": "pu4_on_when_t3_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU4 opens when tank T3 is below 3 m",
+      "when": "l_t3 < 3",
+      "holds": "s_pu4 == 1"
+    },
+    {
+      "name": "pu4_off_when_t3_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU4 closes when tank T3 is above 5.3 m",
+      "when": "l_t3 > 5.3",
+      "holds": "s_pu4 == 0"
+    },
+    {
+      "name": "pu5_on_when_t3_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU5 opens when tank T3 is below 1 m",
+      "when": "l_t3 < 1",
+      "holds": "s_pu5 == 1"
+    },
+    {
+      "name": "pu5_off_when_t3_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU5 closes when tank T3 is above 3.5 m",
+      "when": "l_t3 > 3.5",
+      "holds": "s_pu5 == 0"
+    },
+    {
+      "name": "pu6_on_when_t4_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU6 opens when tank T4 is below 2 m",
+      "when": "l_t4 < 2",
+      "holds": "s_pu6 == 1"
+    },
+    {
+      "name": "pu6_off_when_t4_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU6 closes when tank T4 is above 3.5 m",
+      "when": "l_t4 > 3.5",
+      "holds": "s_pu6 == 0"
+    },
+    {
+      "name": "pu7_on_when_t4_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU7 opens when tank T4 is below 3 m",
+      "when": "l_t4 < 3",
+      "holds": "s_pu7 == 1"
+    },
+    {
+      "name": "pu7_off_when_t4_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU7 closes when tank T4 is above 4.5 m",
+      "when": "l_t4 > 4.5",
+      "holds": "s_pu7 == 0"
+    },
+    {
+      "name": "pu8_on_when_t5_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU8 opens when tank T5 is below 1.5 m",
+      "when": "l_t5 < 1.5",
+      "holds": "s_pu8 == 1"
+    },
+    {
+      "name": "pu8_off_when_t5_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU8 closes when tank T5 is above 4.5 m",
+      "when": "l_t5 > 4.5",
+      "holds": "s_pu8 == 0"
+    },
+    {
+      "name": "pu10_on_when_t7_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU10 opens when tank T7 is below 2.5 m",
+      "when": "l_t7 < 2.5",
+      "holds": "s_pu10 == 1"
+    },
+    {
+      "name": "pu10_off_when_t7_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU10 closes when tank T7 is above 4.8 m",
+      "when": "l_t7 > 4.8",
+      "holds": "s_pu10 == 0"
+    },
+    {
+      "name": "pu11_on_when_t7_low",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU11 opens when tank T7 is below 1 m",
+      "when": "l_t7 < 1",
+      "holds": "s_pu11 == 1"
+    },
+    {
+      "name": "pu11_off_when_t7_high",
+      "description": "[CONTROLS] of the C-Town EPANET model published with epanetCPA (ctown_map.inp): PU11 closes when tank T7 is above 3 m",
+      "when": "l_t7 > 3",
+      "holds": "s_pu11 == 0"
+    },
+    {
+      "name": "pu2_head_curve",
+      "description": "Head across PU2 (J280 to J269) against its flow: [CURVES] 8 of the C-Town EPANET model published with epanetCPA (ctown_map.inp), as EPANET fits a three-point curve",
+      "when": "s_pu2 == 1",
+      "residual": "p_j269 - p_j280 - (70 - 0.077308829 * f_pu2 ** 1.356915)",
+      "tolerance": 1.0
+    },
+    {
+      "name": "pu5_head_curve",
+      "description": "Head across PU5 (J300 to J256) against its flow: [CURVES] 9 of the C-Town EPANET model published with epanetCPA (ctown_map.inp), as EPANET fits a three-point curve",
+      "when": "s_pu5 == 1",
+      "residual": "p_j256 - p_j300 - (90 - 0.013312029 * f_pu5 ** 2.150660)",
+      "tolerance": 1.0
+    },
+    {
+      "name": "pu6_head_curve",
+      "description": "Head across PU6 (J289 to J415, 25 m higher) against its flow: [CURVES] 10 of the C-Town EPANET model published with epanetCPA (ctown_map.inp), as EPANET fits a three-point curve",
+      "when": "s_pu6 == 1",
+      "residual": "p_j415 - p_j289 + 25 - (120 - 0.0014774359 * f_pu6 ** 2.593214)",
+      "tolerance": 1.0
+    },
+    {
+      "name": "pu9_head_curve",
+      "description": "Head across PU9 (J302 to J306) against its flow: [CURVES] 9 of the C-Town EPANET model published with epanetCPA (ctown_map.inp), as EPANET fits a three-point curve",
+      "when": "s_pu9 == 1",
+      "residual": "p_j306 - p_j302 - (90 - 0.013312029 * f_pu9 ** 2.150660)",
+      "tolerance": 1.0
+    },
+    {
+      "name": "pu10_head_curve",
+      "description": "Head across PU10 (J307 to J317) against its flow: [CURVES] 11 of the C-Town EPANET model published with epanetCPA (ctown_map.inp), as EPANET fits a three-point curve",
+      "when": "s_pu10 == 1",
+      "residual": "p_j317 - p_j307 - (90 - 0.01104214 * f_pu10 ** 2.409421)",
+      "tolerance": 1.0
+    },
+    {
+      "name": "pu1_closed_no_flow",
+      "description": "No flow through PU1 while it is closed",
+      "when": "s_pu1 == 0",
+      "holds": "f_pu1 == 0"
+    },
+    {
+      "name": "pu1_open_has_flow",
+      "description": "Flow through PU1 while it is open",
+      "when": "s_pu1 == 1",
+      "holds": "f_pu1 > 0"
+    },
+    {
+      "name": "pu2_closed_no_flow",
+      "description": "No flow through PU2 while it is closed",
+      "when": "s_pu2 == 0",
+      "holds": "f_pu2 == 0"
+    },
+    {
+      "name": "pu2_open_has_flow",
+      "description": "Flow through PU2 while it is open",
+      "when": "s_pu2 == 1",
+      "holds": "f_pu2 > 0"
+    },
+    {
+      "name": "pu3_closed_no_flow",
+      "description": "No flow through PU3 while it is closed",
+      "when": "s_pu3 == 0",
+      "holds": "f_pu3 == 0"
+    },
+    {
+      "name": "pu3_open_has_flow",
+      "description": "Flow through PU3 while it is open",
+      "when": "s_pu3 == 1",
+      "holds": "f_pu3 > 0"
+    },
+    {
+      "name": "pu4_closed_no_flow",
+      "description": "No flow through PU4 while it is closed",
+      "when": "s_pu4 == 0",
+      "holds": "f_pu4 == 0"
+    },
+    {
+      "name": "pu4_open_has_flow",
+      "description": "Flow through PU4 while it is open",
+      "when": "s_pu4 == 1",
+      "holds": "f_pu4 > 0"
+    },
+    {
+      "name": "pu5_closed_no_flow",
+      "description": "No flow through PU5 while it is closed",
+      "when": "s_pu5 == 0",
+      "holds": "f_pu5 == 0"
+    },
+    {
+      "name": "pu5_open_has_flow",
+      "description": "Flow through PU5 while it is open",
+      "when": "s_pu5 == 1",
+      "holds": "f_pu5 > 0"
+    },
+    {
+      "name": "pu6_closed_no_flow",
+      "description": "No flow through PU6 while it is closed",
+      "when": "s_pu6 == 0",
+      "holds": "f_pu6 == 0"
+    },
+    {
+      "name": "pu6_open_has_flow",
+      "description": "Flow through PU6 while it is open",
+      "when": "s_pu6 == 1",
+      "holds": "f_pu6 > 0"
+    },
+    {
+      "name": "pu7_closed_no_flow",
+      "description": "No flow through PU7 while it is closed",
+      "when": "s_pu7 == 0",
+      "holds": "f_pu7 == 0"
+    },
+    {
+      "name": "pu7_open_has_flow",
+      "description": "Flow through PU7 while it is open",
+      "when": "s_pu7 == 1",
+      "holds": "f_pu7 > 0"
+    },
+    {
+      "name": "pu8_closed_no_flow",
+      "description": "No flow through PU8 while it is closed",
+      "when": "s_pu8 == 0",
+      "holds": "f_pu8 == 0"
+    },
+    {
+      "name": "pu8_open_has_flow",
+      "description": "Flow through PU8 while it is open",
+      "when": "s_pu8 == 1",
+      "holds": "f_pu8 > 0"
+    },
+    {
+      "name": "pu9_closed_no_flow",
+      "description": "No flow through PU9 while it is closed",
+      "when": "s_pu9 == 0",
+      "holds": "f_pu9 == 0"
+    },
+    {
+      "name": "pu9_open_has_flow",
+      "description": "Flow through PU9 while it is open",
+      "when": "s_pu9 == 1",
+      "holds": "f_pu9 > 0"
+    },
+    {
+      "name": "pu10_closed_no_flow",
+      "description": "No flow through PU10 while it is closed",
+      "when": "s_pu10 == 0",
+      "holds": "f_pu10 == 0"
+    },
+    {
+      "name": "pu10_open_has_flow",
+      "description": "Flow through PU10 while it is open",
+      "when": "s_pu10 == 1",
+      "holds": "f_pu10 > 0"
+    },
+    {
+      "name": "pu11_closed_no_flow",
+      "description": "No flow through PU11 while it is closed",
+      "when": "s_pu11 == 0",
+      "holds": "f_pu11 == 0"
+    },
+    {
+      "name": "pu11_open_has_flow",
+      "description": "Flow through PU11 while it is open",
+      "when": "s_pu11 == 1",
+      "holds": "f_pu11 > 0"
+    },
+    {
+      "name": "v2_closed_no_flow",
+      "description": "No flow through V2 while it is closed",
+      "when": "s_v2 == 0",
+      "holds": "f_v2 == 0"
+    },
+    {
+      "name": "v2_open_has_flow",
+      "description": "Flow through V2 while it is open",
+      "when": "s_v2 == 1",
+      "holds": "f_v2 > 0"
+    }
+  ]
+}

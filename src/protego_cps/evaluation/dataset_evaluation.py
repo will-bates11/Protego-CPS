@@ -58,6 +58,7 @@ from protego_cps.detection.pairs import learn as learn_pairs
 from protego_cps.detection.stuck import StuckTracker
 from protego_cps.detection.stuck import learn as learn_stuck
 from protego_cps.device_classes import DeviceClassifier, parse_device_class_file
+from protego_cps.evaluation import invariants as declared
 from protego_cps.evaluation.dataset_configurations import CONFIGURATIONS
 from protego_cps.evaluation.datasets import Dataset
 from protego_cps.evaluation.datasets.common import attack_events
@@ -295,11 +296,12 @@ def event_metrics(findings, events, window_seconds, test_days):
     rates close to it mean little.
     """
     grace = pd.Timedelta(seconds=window_seconds)
-    detected, delays = 0, []
-    for start, end in events:
+    detected, delays, found = 0, [], []
+    for number, (start, end) in enumerate(events, 1):
         hits = [f for f in findings if _overlaps(f, start, end + grace)]
         if hits:
             detected += 1
+            found.append(number)
             first_end = min(pd.Timestamp(f["window_end"]) for f in hits)
             delays.append(max((first_end - start).total_seconds(), 0.0))
     false = [f for f in findings if not any(_overlaps(f, s, e + grace) for s, e in events)]
@@ -314,6 +316,8 @@ def event_metrics(findings, events, window_seconds, test_days):
     return {
         "attacks": len(events),
         "attacks_detected": detected,
+        # Which ones, numbered from 1 in time order: lets two checks be compared.
+        "attacks_found": found,
         "detection_rate": round(detected / len(events), 4) if events else 0.0,
         "median_seconds_to_detection": round(float(np.median(delays)), 1) if delays else None,
         "mean_seconds_to_detection": round(float(np.mean(delays)), 1) if delays else None,
@@ -638,6 +642,89 @@ def evaluate_pair_check(
     return report
 
 
+def invariant_fields(dataset: Dataset) -> list[str]:
+    """The names an invariant file for the dataset may use: every tag."""
+    return [c for c in dataset.train.columns if c not in ("timestamp", "segment", "attack")]
+
+
+def evaluate_invariants(dataset: Dataset, window_seconds: int, data: Any) -> dict[str, Any]:
+    """
+    What declared invariants alone would raise, without a model (issue #158,
+    experimental): a finding for each window with a record that breaks one.
+    :param data: A parsed invariant file (see protego_cps.evaluation.invariants).
+    :return: {"invariants": count, "training": {name: tolerance, records the
+        invariant applied to and records breaking it in training},
+        "by_invariant": {name: normal and attack records breaking it and the
+        attacks (numbered from 1) it is broken in}, "normal_broken": the
+        share of normal records breaking one, and the event metrics}.
+    :raises declared.InvariantError: If the file is not valid for the dataset's tags.
+    """
+    invariants = declared.parse(data, invariant_fields(dataset))
+
+    def records(frame: pd.DataFrame) -> pd.DataFrame:
+        frame = frame.reset_index(drop=True)
+        used = sorted({f for invariant in invariants for f in invariant.fields})
+        return frame[["timestamp", *used]].assign(
+            id=np.arange(1, len(frame) + 1),
+            source_id="plant@" + frame["segment"].astype(str).to_numpy(),
+        )
+
+    learned = declared.learn(records(dataset.train), invariants)
+    test = dataset.test.reset_index(drop=True)
+    flags = declared.broken(records(test), invariants, learned)
+    attack = test["attack"].to_numpy(dtype=bool)
+    events = attack_events(test)
+    days = _test_days(test, dataset.interval_seconds)
+    grace = pd.Timedelta(seconds=window_seconds)
+    times = test["timestamp"]
+
+    def attacks(flagged: np.ndarray) -> list[int]:
+        at = times[flagged]
+        return [
+            number
+            for number, (start, end) in enumerate(events, 1)
+            if bool(((at >= start) & (at <= end + grace)).any())
+        ]
+
+    any_broken = np.asarray(flags.any(axis=1), dtype=bool)
+    scored = pd.DataFrame(
+        {
+            "id": np.arange(1, len(test) + 1),
+            "timestamp": times.to_numpy(),
+            "source_id": "plant@" + test["segment"].astype(str).to_numpy(),
+            # A record breaking an invariant is a strong anomaly, by its
+            # score: correlation has no column for this check while it is
+            # an experiment.
+            "score": np.where(any_broken, -1.0, 0.0),
+            "is_anomaly": any_broken,
+        }
+    )
+    calibration = {"fp_rate": MIN_FP_RATE, "strong_threshold": -0.5}
+    findings = correlate(
+        {LAYER: scored},
+        window_seconds,
+        1,
+        calibration={LAYER: calibration},
+        alpha=0.0,
+        hop_seconds=window_seconds,
+    )
+    return {
+        "invariants": len(invariants),
+        "training": learned,
+        "by_invariant": {
+            invariant.name: {
+                "normal_broken": int((flags[:, k] & ~attack).sum()),
+                "attack_broken": int((flags[:, k] & attack).sum()),
+                "attacks": attacks(flags[:, k]),
+            }
+            for k, invariant in enumerate(invariants)
+            if flags[:, k].any()
+        },
+        "normal_broken": _share(any_broken[~attack]),
+        **event_metrics(findings, events, window_seconds, days),
+    }
+
+
 def evaluate_dataset(
     dataset: Dataset,
     detection: dict[str, Any],
@@ -648,12 +735,15 @@ def evaluate_dataset(
     configurations: tuple[str, ...] = CONFIGURATIONS,
     warn_minutes: float = 60.0,
     warn_share: float = 0.5,
+    invariants: Any = None,
 ) -> dict[str, Any]:
     """
     Train on the dataset's attack-free split and evaluate on its labelled split.
     :param window_seconds: Correlation window; the dataset's default when None.
     :param train_max_records: Training records per model, evenly spaced over the split.
     :param history_records: Readings in the rolling history features.
+    :param invariants: A parsed invariant file; adds what its invariants alone
+        would raise to the report (experimental, see evaluate_invariants).
     :param warn_minutes: TRAINING_RANGE_WARN_MINUTES, for the sources that would be warned about.
     :param warn_share: TRAINING_RANGE_WARN_SHARE, likewise.
     :param configurations: The configurations to run (CONFIGURATIONS); each is
@@ -706,4 +796,6 @@ def evaluate_dataset(
     report["range_alert"] = evaluate_range_alert(dataset, window)
     report["stuck_values"] = evaluate_stuck_values(dataset, window)
     report["pair_check"] = evaluate_pair_check(dataset, window)
+    if invariants is not None:
+        report["invariants"] = evaluate_invariants(dataset, window, invariants)
     return report

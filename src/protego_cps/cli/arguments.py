@@ -365,6 +365,12 @@ def parse_main(argv=None):
         + ", ".join(DATASET_CONFIGURATIONS),
     )
     evaluate_parser.add_argument(
+        "--invariants",
+        metavar="FILE",
+        help="with --dataset, also report what the declared invariants in this JSON file "
+        "would raise (experimental; see docs/EVALUATION.md)",
+    )
+    evaluate_parser.add_argument(
         "--path",
         default="datasets",
         help="directory holding the dataset's own directory (default: %(default)s)",
