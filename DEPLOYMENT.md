@@ -804,7 +804,7 @@ Limits: a producer can still write records for every source allowed on its own t
 
 ## Bridges from OT sources
 
-Records enter only through the layers' Kafka topics. A bridge reads an OT source and produces its readings there, as the JSON messages ingestion validates: `protego-cps-bridge <kind> --mapping FILE`. Each bridge is its own process, so OT protocol libraries and OT network access stay out of the detection and ingestion services, and a bridge can run close to the OT network (for example in a DMZ) with only Kafka access onwards. The MQTT bridge (#112) and the Modbus bridge (#114) exist; OPC UA (#113) is planned.
+Records enter only through the layers' Kafka topics. A bridge reads an OT source and produces its readings there, as the JSON messages ingestion validates: `protego-cps-bridge <kind> --mapping FILE`. Each bridge is its own process, so OT protocol libraries and OT network access stay out of the detection and ingestion services, and a bridge can run close to the OT network (for example in a DMZ) with only Kafka access onwards. The MQTT bridge (#112) and the Modbus bridge (#114) exist. There is no OPC UA bridge yet (#113); see "OPC UA" below for the way in until there is.
 
 A bridge needs the Kafka settings (`KAFKA_*`, the same TLS and SASL options as the other services), `FEATURES_FILE` and `DEVICE_CLASSES_FILE` when they are used (to know the layers' field names), `STATUS_BIND`/`STATUS_PORT` and `LOG_*`; it never connects to the database and needs none of its settings. The MQTT bridge's dependencies are an optional extra, not in the detection image (the Modbus bridge has none): `pip install 'protego-cps[mqtt]'`, or the bridge image built from the same Dockerfile with the MQTT lock, `docker build --build-arg REQUIREMENTS=requirements-mqtt.txt -t protego-cps-bridge .`. Run it with `DB_MOCK=true` in its environment so that `protego-cps-health --service` (the image's health check) needs no database settings either.
 
@@ -812,7 +812,7 @@ Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka fail
 
 ### MQTT
 
-`protego-cps-bridge mqtt --mapping mqtt.json` subscribes to the topic filters of the mapping and never publishes. MQTT 3.1.1 and 5. Each MQTT message must be a JSON object holding one record of one source:
+`protego-cps-bridge mqtt --mapping mqtt.json` subscribes to the topic filters of the mapping and never publishes. MQTT 3.1.1 and 5. Each MQTT message is a JSON object holding one record of one source, as below, or one reading of one tag (see "One reading per message"):
 
 ```json
 {
@@ -846,12 +846,49 @@ Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka fail
 | `subscriptions[].qos` | 1 (default) or 0. With 1, delivery is at least once (below); with 0, messages sent while the bridge is down are lost |
 | `subscriptions[].layer` | `sensor`, `network` or `application` |
 | `subscriptions[].source_id` | `{"value": "plc-1"}` (fixed), `{"topic_level": 1}` (a level of the topic, from 0, within the filter and before any `#`), or `{"path": "device.id"}` (in the payload) |
+| `subscriptions[].readings` | Instead of `fields`, for one reading per message; see "One reading per message" |
 | `subscriptions[].fields` | Field name to a dotted path in the payload (a part that is a whole number indexes a list). The names must be fields of the layer (`FEATURES_FILE`, or a device class's own fields); the value must be a number, or a string holding one |
 | `subscriptions[].timestamp` | `{"path": ..., "format": "iso8601" \| "epoch_s" \| "epoch_ms"}`; ISO 8601 times without an offset are UTC. Without it the receive time is the event time. Ingestion's bounds on event times still apply |
 | `subscriptions[].kafka_topic` | The Kafka topic to produce to, instead of the layer's `KAFKA_TOPIC_*`; for example a topic `SOURCE_TOPICS_FILE` binds the sources to (see "Binding sources to producers") |
 | `max_payload_bytes` | Largest message accepted, 65536 by default |
 
 Each record is checked exactly as ingestion will check it, so a record ingestion would reject (a missing field of the layer, an invalid `source_id`) is never produced. It goes to the layer's topic keyed by its `source_id`, with its event time as the Kafka timestamp. A message that cannot become a record (not JSON, a missing or non-numeric field, an invalid timestamp, an unmapped topic, too large) is dropped and counted in `protego_bridge_messages_total{bridge="mqtt", outcome=<reason>}`, and logged as one warning per batch and reason with the first topic, never the payload.
+
+#### One reading per message
+
+Some plants publish each tag on its own topic, one reading per message (`plant/pump-1/temp` with the payload `23.5`). Ingestion needs every field of a layer in one record, so a subscription with `readings` instead of `fields` has the bridge combine a source's readings:
+
+```json
+{"topic": "plant/+/+", "layer": "sensor",
+ "source_id": {"topic_level": 1},
+ "readings": {"topic_level": 2,
+              "fields": {"sensor_1": "temp", "sensor_2": "pressure", "sensor_3": "flow"},
+              "window_seconds": 2}}
+```
+
+| Key | Meaning |
+|-----|---------|
+| `readings.topic_level` | The level of the topic that names the tag (from 0, within the filter and before any `#`, not the level `source_id` is read from) |
+| `readings.fields` | Field name to tag: the value of that topic level for the field. Map every field of the layer; a record lacking one is rejected as ingestion would reject it |
+| `readings.value` | A dotted path to the number when the payload is a JSON object, for example `"value"` for `{"value": 23.5, "ts": 1763380740000}`. Without it the payload is the number itself, as JSON or plain text (`23.5`, `"23.5"`) |
+| `readings.window_seconds` | How far apart the readings of one record may be: 2 by default, 0.1 to 60 |
+
+`source_id` is fixed or a topic level; `{"path": ...}` and `timestamp` read the JSON object and so need `readings.value`. An example is in `examples/mqtt-bridge/mapping-readings.json`.
+
+**Only complete sets become records.** The bridge holds the readings of a source until it has one of every mapped field with event times no further apart than the window, and sends them as one record whose event time is the latest of them. A reading is used in one record only and a value is never repeated. The bridge deliberately does not send "the latest value of every tag every N seconds": a tag that stopped publishing would then go on appearing in records with its last value, which hides a silenced sensor from the silence check and a frozen one from the stuck-value and replay checks. With complete sets, a source whose tag stops publishing gets no records at all, and "Sources that go silent" reports it.
+
+A held reading is dropped when a newer reading of the same field arrives before its set is complete, when it is older than the newest reading of its set by more than the window, or when it has waited longer than the window. Dropped readings are counted in `protego_bridge_messages_total{bridge="mqtt", outcome="incomplete_set"}` and logged at most once a minute with their number and one source, as are messages for tags the mapping does not name (`unmapped_tag`), which a wildcard filter usually delivers too. A steady `incomplete_set` rate says the layout does not fit: see the limits.
+
+Limits, which follow from that rule:
+
+- **The tags of a source must publish together and about equally often**, as a device does that publishes all its tags every cycle. Set the window above the spread within one cycle and below the cycle time.
+- **Report by exception is not supported.** A tag that publishes only when its value changes leaves most sets incomplete, so its source gets few records or none. Have the device or gateway publish periodically, or publish whole records.
+- If one tag publishes more often than the others, its extra readings are dropped and the slowest tag sets the record rate.
+- Without a timestamp in the payload the receive time is the event time, so readings delivered together after a reconnection look simultaneous and may be combined although they were measured at different times. Use `readings.value` with `timestamp` where the publisher sends one.
+- Each reading is acknowledged to the broker once the bridge holds it, since the broker would otherwise stop delivering the rest of its set. Readings of sets still incomplete when the bridge stops are therefore lost: at most a window's worth, and never a completed record, which is acknowledged only after Kafka accepted it.
+- At most 10,000 sources per bridge may have an incomplete set at one time; readings of further sources are dropped as `too_many_sources`.
+
+Sparkplug B payloads are not supported (#151).
 
 Delivery is at least once with QoS 1: a message is acknowledged to the broker only after Kafka has accepted its record (or it was dropped), in the order the messages arrived. While the bridge is down the broker keeps its session and the unacknowledged messages; when it comes back they are delivered again, provided the broker queues for offline sessions (see below). A bridge stopped between Kafka accepting a record and the acknowledgement therefore produces that record twice, with two Kafka positions; ingestion stores both. When Kafka is slow the bridge stops reading from the broker, which holds the messages, instead of buffering without bound; when producing fails the bridge exits with status 1.
 
@@ -869,7 +906,7 @@ Known so far:
 
 When the bridge reconnects without restarting, it logs how long it was away, and a warning if the broker did not keep its session, in which case the messages published meanwhile were not delivered. A bridge that restarts cannot know how long it was down; compare with the silence of its sources (see "Sources that go silent") and with `protego_bridge_last_produced_timestamp_seconds`.
 
-Status endpoints (`STATUS_PORT`): `/readyz` is ready while the bridge is connected to the broker (`mqtt_connected`), the broker has accepted every subscription of that connection (`mqtt_subscribed`) and its Kafka producer is started (`kafka_producer`). A broker that refuses a subscription, for example because its access rules do not let the bridge's user read the topic filter, still accepts the connection and then delivers nothing: the bridge logs an error naming the refused topic filters and the reason the broker gave, and stays not ready until a later connection is accepted in full. Metrics: `protego_bridge_messages_total{bridge, outcome}` (`produced`, or the reason a message was dropped), `protego_bridge_connected{bridge}`, `protego_bridge_connect_failures_total{bridge, reason}` and `protego_bridge_last_produced_timestamp_seconds{bridge}`; alert when the last one gets old.
+Status endpoints (`STATUS_PORT`): `/readyz` is ready while the bridge is connected to the broker (`mqtt_connected`), the broker has accepted every subscription of that connection (`mqtt_subscribed`) and its Kafka producer is started (`kafka_producer`). A broker that refuses a subscription, for example because its access rules do not let the bridge's user read the topic filter, still accepts the connection and then delivers nothing: the bridge logs an error naming the refused topic filters and the reason the broker gave, and stays not ready until a later connection is accepted in full. Metrics: `protego_bridge_messages_total{bridge, outcome}` (`produced` for records, `combined` for single readings that went into one, or the reason a message was dropped), `protego_bridge_connected{bridge}`, `protego_bridge_connect_failures_total{bridge, reason}` and `protego_bridge_last_produced_timestamp_seconds{bridge}`; alert when the last one gets old.
 
 When the bridge is not connected, its log says why:
 
@@ -916,6 +953,14 @@ COMPOSE_ENV_FILES=.env,certs/tls.env
 Checked on a running stack against an Eclipse Mosquitto broker with TLS and a password: without the other overrides, five published messages were stored as records of five sources and the bridge was healthy; with the TLS and monitoring overrides together, the records were stored over SASL_SSL and Prometheus scraped the bridge.
 
 Not supported yet: one reading per message (a topic per tag, which needs combining several messages into one record) and Sparkplug B payloads (#117).
+
+### OPC UA
+
+There is no OPC UA bridge yet (#113). The client library it would use, `asyncua`, is LGPL-3.0 and its current release (2.1.0) does not declare support for the Python versions this project runs on; the bridge waits for a release that does. Until then an OPC UA server's values reach the system through a gateway that subscribes to the server and publishes to MQTT, with the MQTT bridge reading the broker:
+
+- Have the gateway publish a whole record of a device per message where it can (the `fields` form), with the server's source timestamp in the payload and mapped as `timestamp`, so that event times are the server's and not the bridge's receive times.
+- If it can only publish a topic per node, have it publish every node of a device on each cycle and use "One reading per message". A gateway that publishes on data change only does not fit (see the limits there).
+- The gateway holds the OPC UA session: its security mode (use Sign or SignAndEncrypt with Basic256Sha256 or newer, never None), its certificate trust list and its credentials are the gateway's configuration, and this project checks none of them. The link the bridge does check is MQTT over TLS to the broker.
 
 ### Modbus
 
