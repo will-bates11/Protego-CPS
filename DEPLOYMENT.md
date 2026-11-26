@@ -493,7 +493,7 @@ Metrics (all prefixed `protego_`):
 | `records_scored_total`, `record_anomalies_total` | layer | Per-record anomaly rate |
 | `sources_outside_training` | layer | Sources warned about for running outside their model's training range now (see "Outside the training range" in [docs/DETECTION.md](docs/DETECTION.md)) |
 | `records_outside_training_total` | layer | Records with a reading outside the range of their model's training data, for every model (see "Outside the training range" in [docs/DETECTION.md](docs/DETECTION.md)); retrain on data that covers the new operation when its share keeps rising |
-| `relation_outside_records_total` | layer | Records with readings outside a relation model's training regime, judged by values instead (see "Outside the training regime" in [docs/DETECTION.md](docs/DETECTION.md)) |
+| `relation_outside_records_total` | layer | Records with readings outside a relation model's training regime, whose relation errors were reduced by what those readings can explain (see "Outside the training regime" in [docs/DETECTION.md](docs/DETECTION.md)) |
 | `relation_rounded_records_total` | layer | Records that relation models saw reported with fewer decimals than in training (see "Relations between tags" in [docs/DETECTION.md](docs/DETECTION.md)); retrain when it keeps rising |
 | `findings_total` | severity, correlated | New findings stored |
 | `sources_silent` | layer | Sources sending nothing in the layer now while records keep arriving from elsewhere (see "Sources that go silent" in [docs/DETECTION.md](docs/DETECTION.md)) |
