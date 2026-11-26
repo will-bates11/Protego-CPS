@@ -233,7 +233,7 @@ def test_coarser_readings_are_not_mistaken_for_broken_relations():
     shifted = rounded.copy()
     shifted.loc[300:399, "gauge"] = (shifted.loc[300:399, "gauge"] + 0.05).round(2)
     assert (pipeline.predict(shifted)[300:400] == -1).mean() > 0.9
-    # Relations that lean on the rounded gauge lose sensitivity (see DEPLOYMENT.md);
+    # Relations that lean on the rounded gauge lose sensitivity (see docs/DETECTION.md);
     # without such a field, a held reading is still found on rounded readings.
     plain, _ = fit_layer("sensor", DETECTION, _process(6000, seed=1), RELATIONS)
     held = _process(600, seed=2)

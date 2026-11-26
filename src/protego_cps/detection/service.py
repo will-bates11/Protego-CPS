@@ -98,7 +98,7 @@ REPEAT_REBUILD_RECORDS = 1_000_000
 SILENCE_LEARN_WINDOWS = 30
 
 # Above this many records per layer in one window, the strong-anomaly rule
-# adds noticeable correlated false alarms; see DEPLOYMENT.md.
+# adds noticeable correlated false alarms; see docs/DETECTION.md.
 BUSY_WINDOW_RECORDS = 120
 
 

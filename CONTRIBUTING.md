@@ -68,7 +68,7 @@ The schema is created and changed only by the SQL files in `src/protego_cps/stor
 
 ## Documentation
 
-Update README.md and DEPLOYMENT.md with the change, and keep "Status and Known Limitations" in the README accurate: say plainly whether a behaviour is implemented, experimental or planned. Record notable changes under "Unreleased" in CHANGELOG.md.
+Update README.md and the guide the change belongs to (DEPLOYMENT.md for deployment and operations, docs/DETECTION.md for the models and checks, docs/EVALUATION.md and docs/RESULTS.md for measured results), and keep "Status and Known Limitations" in the README accurate: say plainly whether a behaviour is implemented, experimental or planned. Record notable changes under "Unreleased" in CHANGELOG.md.
 
 Do not use the em dash character (U+2014) anywhere in the repository, including commit messages. Check with:
 

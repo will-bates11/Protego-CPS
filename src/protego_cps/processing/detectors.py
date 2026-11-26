@@ -57,7 +57,7 @@ class MaxDeviation(OutlierMixin, BaseEstimator):
 
 # Ridge penalty on standardized tags, so that tags that move together do not
 # make the relations unstable. HAI results barely change between 0.001 and
-# 0.03 (see DEPLOYMENT.md, "Evaluation on public datasets").
+# 0.03 (see docs/EVALUATION.md, "Evaluation on public datasets").
 RELATIONS_RIDGE = 0.01
 # Readings are on a decimal grid of at most this many decimals.
 MAX_DECIMALS = 9
