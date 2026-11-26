@@ -1550,6 +1550,8 @@ The order of anomalies across a source's layers (network, then application, then
 
 ## Evaluation on public datasets
 
+A summary with one table per dataset is in [docs/RESULTS.md](docs/RESULTS.md); it holds no figure that is not in this section, so change both together.
+
 `protego-cps evaluate --dataset NAME` replays a public CPS dataset through the same functions as the service: a feature definition validated like `FEATURES_FILE`, the layer pipeline, calibration, scoring and the window test. It trains on the dataset's attack-free split, evaluates on its labelled split, and prints a JSON report:
 
 - **records**: precision, recall and false positive rate per reading; with several models, a reading is flagged when any model flagged it. `normal_outside_training` is the share of normal readings outside the training range of the model scoring them (see "Outside the training range"). `etapr` is the enhanced time-series aware precision and recall that HAI's benchmark reports (Hwang et al., ACM SAC 2022), over the flagged readings in test order, with θp 0.5, θr 0.1 and δ 0, the reference implementation's defaults; `attacks_detected` there is the share of attacks with at least θr of their readings flagged (see "eTaPR").
