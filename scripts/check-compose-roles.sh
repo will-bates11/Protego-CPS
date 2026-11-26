@@ -16,10 +16,14 @@
 # its data. Run it from the repository root against a stack started with
 # `docker compose up -d`; extra compose arguments go in COMPOSE_ARGS, for
 # example COMPOSE_ARGS="-f docker-compose.yml -f docker-compose.tls.yml".
+# In the stack without Kafka (docker-compose.direct.yml) there is no ingest
+# service: name the one that stores records as INGEST_SERVICE, for example
+# INGEST_SERVICE=test-data-generator or INGEST_SERVICE=mqtt-bridge.
 # Exits 1 if any check fails.
 set -euo pipefail
 
 COMPOSE=(docker compose ${COMPOSE_ARGS:-})
+INGEST_SERVICE=${INGEST_SERVICE:-ingest}
 
 # Runs inside a container: connects as the container's own login and checks
 # each argument. allow:SQL and deny:SQL run a statement (rolled back) and
@@ -126,8 +130,8 @@ run_check() {
   fi
 }
 
-echo "== ingest"
-run_check exec ingest \
+echo "== $INGEST_SERVICE (ingestion)"
+run_check exec "$INGEST_SERVICE" \
   "exact:$(grants INSERT $RECORDS)" \
   "allow:SELECT id FROM cps_data.sensor_data LIMIT 1" \
   "deny:SELECT measurements FROM cps_data.sensor_data LIMIT 1" \
@@ -207,10 +211,26 @@ done
 
 # The MQTT bridge, when it runs, has no database settings beyond DB_MOCK: it
 # never connects to the database, so its container must hold no login and
-# none of the key volumes (database passwords, model signing keys).
+# none of the key volumes (database passwords, model signing keys). Storing
+# records itself (INGEST_TRANSPORT=direct), it holds the ingester's login and
+# that password alone, and its privileges are checked above as INGEST_SERVICE.
 for container in $("${COMPOSE[@]}" ps -q mqtt-bridge 2>/dev/null); do
   echo "== mqtt-bridge"
   name=$(docker inspect "$container" --format '{{.Name}}')
+  if docker inspect "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' |
+    grep -qx 'INGEST_TRANSPORT=direct'; then
+    user=$(docker inspect "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' |
+      sed -n 's/^DB_USER=//p')
+    mounts=$(docker inspect "$container" --format \
+      '{{range .Mounts}}{{println .Destination}}{{end}}' | grep '^/app/keys' | tr '\n' ' ' || true)
+    if [[ $user == protego_ingester && $mounts == "/app/keys/db/ingest " ]]; then
+      echo "ok   ${name#/}: stores records as protego_ingester, with that password only"
+    else
+      echo "FAIL ${name#/}: database user ${user:-none}; key volumes: ${mounts:-none}"
+      failures=$((failures + 1))
+    fi
+    continue
+  fi
   settings=$(docker inspect "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' |
     grep -E '^DB_' | grep -v '^DB_MOCK=true$' | cut -d= -f1 | tr '\n' ' ' || true)
   keys=$(docker inspect "$container" --format \

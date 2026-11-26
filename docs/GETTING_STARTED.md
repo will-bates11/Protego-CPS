@@ -67,7 +67,7 @@ docker compose --profile testdata down -v
 
 The generator stands in for your producers. To monitor a real plant, decide these, in this order:
 
-1. **How readings arrive.** Either your systems produce JSON records to the three Kafka topics (see "Message Format" in [README.md](../README.md)), or a bridge reads them from MQTT or Modbus/TCP (see "Bridges from OT sources" in [DEPLOYMENT.md](../DEPLOYMENT.md)).
+1. **How readings arrive, and whether you need Kafka.** A single site whose readings come through one bridge can run without a broker (see "Without Kafka" in [DEPLOYMENT.md](../DEPLOYMENT.md)); the steps above work the same with `-f docker-compose.yml -f docker-compose.direct.yml`. Otherwise, either your systems produce JSON records to the three Kafka topics (see "Message Format" in [README.md](../README.md)), or a bridge reads them from MQTT or Modbus/TCP (see "Bridges from OT sources" in [DEPLOYMENT.md](../DEPLOYMENT.md)).
 2. **Which fields a record has.** The built-in fields suit the generator. A plant names its own in `FEATURES_FILE` (see "Measurement fields and features" in [DETECTION.md](DETECTION.md)).
 3. **What you train on.** A period you believe is free of attacks and that covers normal operation, including its slow changes (see "Training" in [DEPLOYMENT.md](../DEPLOYMENT.md)).
 4. **Where alerts go.** Kafka by default; syslog, CEF and STIX 2.1 are optional (see "Alerts" in [DEPLOYMENT.md](../DEPLOYMENT.md)).

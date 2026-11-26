@@ -849,7 +849,11 @@ async def _run_detect(ingest, trusted_keys):
 
 def cmd_detect(args):
     try:
-        return asyncio.run(_run_detect(not args.no_ingest, args.trusted_keys))
+        ingest = not args.no_ingest
+        if ingest and INGESTION["transport"] == "direct":
+            logger.info("INGEST_TRANSPORT=direct: detecting only; the bridges store the records")
+            ingest = False
+        return asyncio.run(_run_detect(ingest, args.trusted_keys))
     except KeyboardInterrupt:
         logger.info("Detection service stopped")
         return EXIT_OK
@@ -878,6 +882,11 @@ async def _run_ingest(layers):
 
 
 def cmd_ingest(args):
+    if INGESTION["transport"] == "direct":
+        raise ConfigError(
+            "INGEST_TRANSPORT=direct: there are no topics to consume; the bridges store "
+            "their records themselves, so do not run ingest"
+        )
     # Keep the order of first mention and drop repeats.
     layers = tuple(dict.fromkeys(args.layer)) if args.layer else LAYERS
     try:

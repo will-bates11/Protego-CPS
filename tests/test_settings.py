@@ -37,6 +37,7 @@ def test_mock_mode_defaults():
         "trusted_keys_file": None,
     }
     assert s.ingestion == {
+        "transport": "kafka",
         "batch_size": 500,
         "flush_seconds": 1.0,
         "max_past_skew_seconds": 86400,
@@ -298,6 +299,7 @@ def test_ingestion_overrides():
         MOCK_MAX_ROWS="10",
     )
     assert s.ingestion == {
+        "transport": "kafka",
         "batch_size": 50,
         "flush_seconds": 0.25,
         "max_past_skew_seconds": 0,

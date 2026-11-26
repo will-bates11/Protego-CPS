@@ -248,8 +248,17 @@ def _logging(env):
 MAX_PAST_SKEW_LIMIT = 10 * 365 * 86400
 
 
+TRANSPORTS = ("kafka", "direct")
+
+
 def _ingestion(env):
+    transport = _get(env, "INGEST_TRANSPORT", "kafka").lower()
+    if transport not in TRANSPORTS:
+        raise ConfigError(f"INGEST_TRANSPORT must be one of {', '.join(TRANSPORTS)}")
     return {
+        # How records reach the database: through the Kafka topics and
+        # `ingest`, or stored by the bridges themselves (no Kafka; issue #154).
+        "transport": transport,
         "batch_size": _int(env, "INGEST_BATCH_SIZE", 500, 1, 10000),
         "flush_seconds": _float(env, "INGEST_FLUSH_SECONDS", 1.0, 0.05, 60.0),
         # Event times older than this before ingestion are replaced with the

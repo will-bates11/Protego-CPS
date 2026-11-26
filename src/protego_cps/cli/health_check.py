@@ -16,7 +16,16 @@ import urllib.error
 import urllib.request
 
 from protego_cps.cli.arguments import parse_health as parse_args
-from protego_cps.config.settings import DATABASE, KAFKA, LOGGING, MODEL_DIR, SOURCE_TOPICS, STATUS
+from protego_cps.config.settings import (
+    ALERTS,
+    DATABASE,
+    INGESTION,
+    KAFKA,
+    LOGGING,
+    MODEL_DIR,
+    SOURCE_TOPICS,
+    STATUS,
+)
 from protego_cps.status_server import bind_address
 
 TIMEOUT_SECONDS = 5
@@ -118,6 +127,13 @@ def check_service():
         return False, f"unreachable: {e}"
 
 
+def kafka_in_use(ingestion=None, alerts=None):
+    """Whether this deployment uses Kafka at all: for records, or for alerts."""
+    ingestion = INGESTION if ingestion is None else ingestion
+    alerts = ALERTS if alerts is None else alerts
+    return ingestion["transport"] != "direct" or bool(alerts["topic"])
+
+
 def health_check(skip_kafka=False, service=False):
     """Run the checks and print the results. :return: True if all passed."""
     if service:
@@ -128,7 +144,7 @@ def health_check(skip_kafka=False, service=False):
             "models_dir": check_models(),
             "logs_dir": check_logs(),
         }
-        if not skip_kafka:
+        if not skip_kafka and kafka_in_use():
             checks["kafka"] = check_kafka()
 
     print("Health Check Results:")

@@ -2,8 +2,9 @@
 `protego-cps-bridge KIND --mapping FILE` (issue #45; MQTT in #112, Modbus in #114).
 
 Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka
-fails or the bridge cannot start, 2 for a configuration error (the
-environment, the mapping file, or the bridge's extra not installed).
+(or, with INGEST_TRANSPORT=direct, storing in the database) fails or the
+bridge cannot start, 2 for a configuration error (the environment, the mapping
+file, or the bridge's extra not installed).
 """
 
 import asyncio
@@ -14,7 +15,15 @@ import sys
 from protego_cps.bridge import modbus_mapping
 from protego_cps.bridge.mqtt_mapping import MappingError, load_mapping
 from protego_cps.cli.arguments import parse_bridge
-from protego_cps.config.settings import CLASS_FEATURES, FEATURES, KAFKA, LOGGING, STATUS
+from protego_cps.config.settings import (
+    CLASS_FEATURES,
+    FEATURES,
+    INGESTION,
+    KAFKA,
+    LOGGING,
+    STATUS,
+)
+from protego_cps.ingestion.direct import SinkFailed, direct_needs_database
 from protego_cps.logging_setup import configure_logging
 from protego_cps.status_server import start_status_server
 
@@ -36,14 +45,33 @@ def fields_by_layer(features=None, class_features=None) -> dict[str, set[str]]:
     return fields
 
 
+def record_sink():
+    """
+    Where a bridge sends its records: a Kafka producer, or with
+    INGEST_TRANSPORT=direct a sink with the same interface that stores them
+    through ingestion's checks (protego_cps.ingestion.direct).
+    """
+    if INGESTION["transport"] == "direct":
+        from protego_cps.ingestion.direct import direct_sink
+
+        return direct_sink()
+    from protego_cps.kafka_client import create_producer
+
+    return create_producer()
+
+
 async def _run(name: str, make) -> int:
     """
     Run a bridge until it is stopped or fails.
     :param make: Given the producer, returns (the bridge, its status class).
     """
-    from protego_cps.kafka_client import create_producer
-
-    producer = create_producer()
+    try:
+        producer = record_sink()
+    except SinkFailed as e:
+        # The database cannot be reached at start: one line, and exit 1 for
+        # the supervisor to restart, as when it is lost while running.
+        logger.error("%s bridge could not start: %s", name, e)
+        return EXIT_FAILURE
     bridge, status_class = make(producer)
     started = False
     status = status_class(bridge, lambda: started)
@@ -117,6 +145,10 @@ def _modbus(args) -> int:
 def main(argv=None) -> int:
     args = parse_bridge(argv)
     configure_logging(LOGGING["log_level"], LOGGING["log_file"])
+    problem = direct_needs_database()
+    if problem:
+        print(f"Configuration error: {problem}", file=sys.stderr)
+        return EXIT_CONFIG
     if args.kind == "modbus":
         return _modbus(args)
     try:

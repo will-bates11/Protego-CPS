@@ -268,6 +268,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `KAFKA_TOPIC_NETWORK` | Network data topic | network_data |
 | `KAFKA_TOPIC_APP` | Application data topic | app_data |
 | `INGEST_BATCH_SIZE` | Maximum messages stored per batch | 500 |
+| `INGEST_TRANSPORT` | How records reach the database: `kafka` (the bridges produce to the topics and `ingest` stores them) or `direct` (the bridges store them themselves; see "Without Kafka") | kafka |
 | `INGEST_FLUSH_SECONDS` | Longest wait before storing a partial batch | 1.0 |
 | `INGEST_MAX_PAST_SKEW_SECONDS` | How far before ingestion a message's event time is trusted; older ones are replaced with the ingest time (see "Ingestion and storage"). 0 trusts any past time, for replaying historical data | 86400 (one day) |
 | `MOCK_MAX_ROWS` | Records kept per layer by the in-memory store; oldest are dropped first | 100000 |
@@ -776,6 +777,37 @@ To replay historical data through Kafka, for example to backfill a new deploymen
 
 With `DB_MOCK=true` records live in memory in the current process only and are lost on exit.
 
+### Without Kafka
+
+A site with one bridge host and one database does not need a broker between them. With `INGEST_TRANSPORT=direct` in a bridge's environment (and the test data generator's), the bridge stores its records in PostgreSQL itself, and neither Kafka nor `protego-cps ingest` runs (#154). The default, `kafka`, is unchanged.
+
+What stays the same:
+
+- **The checks.** Every record passes the code the Kafka consumers run: the same validation and rejection reasons, the same bounds on event times (`INGEST_MAX_PAST_SKEW_SECONDS`), the same batches (`INGEST_BATCH_SIZE`) and the same metrics (`protego_messages_consumed_total`, `protego_messages_rejected_total`, `protego_records_stored_total`, `protego_records_duplicate_total`), served on the bridge's own status port.
+- **Binding sources to producers.** `SOURCE_TOPICS_FILE` applies with the topic the bridge's mapping names (`kafka_topic`), although no such topic exists: a bridge whose mapping names `plant_a` can store only the sources bound to `plant_a`. Without Kafka's ACLs this binds a bridge by its own configuration, not by a credential, so it guards against a mapping mistake and not against a bridge host that is taken over. That host holds a database login that can add records for any source.
+- **At least once, stored once.** A bridge acknowledges its source only after the record is stored. A record delivered again (an MQTT broker redelivers what was not acknowledged) is stored once: where a consumed record keeps its topic, partition and offset, a directly stored one keeps its topic, partition `-1`, a digest of its content and its event time under the same unique index. The same reading at another time, or from another source, is a different record.
+
+What changes:
+
+- **The bridge needs the database.** Set `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD` (or `DB_PASSWORD_FILE`) for it, with a login that is a member of `protego_ingest`, which can add records and nothing else (see "Database roles"), and `DB_AUTO_MIGRATE=false`. `DB_MOCK=true` is refused. It needs no `KAFKA_*` setting. The readiness check that was `kafka_producer` is `database_sink`.
+- **Nothing buffers records while PostgreSQL is away.** When storing fails, the bridge logs one line and exits with status 1 for its supervisor to restart, as it does when Kafka fails. Up to 10,000 records wait in the bridge while the database is slow; beyond that the bridge stops reading its source. What happens to readings in the meantime depends on the source: an MQTT broker keeps QoS 1 messages for the bridge's session and delivers them when it returns (see "MQTT"); a polled Modbus device is simply not read, and those readings are lost. With Kafka, the broker holds them for as long as its retention.
+- **Alerts cannot go to a Kafka topic** unless a broker exists for that alone: leave `ALERT_TOPIC` empty and use syslog, STIX or `protego-cps findings` (see "Alerts").
+- **`protego-cps ingest` refuses to start**, and `protego-cps detect` detects only, as with `--no-ingest`. `protego-cps-health` leaves out the Kafka check unless `ALERT_TOPIC` is set.
+- **One bridge per source of records.** Several bridges can store at once, but nothing shares one source's load between them as a consumer group does.
+
+With docker compose, add `docker-compose.direct.yml`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d
+# with the MQTT bridge:
+docker compose -f docker-compose.yml -f docker-compose.direct.yml \
+  -f docker-compose.bridge.yml -f docker-compose.bridge.direct.yml up -d
+```
+
+Kafka and the ingest service are not started; the generator (`--profile testdata`) and the MQTT bridge connect as `protego_ingester`. `docker-compose.tls.yml` does not apply, since it secures Kafka. Run on 2026-11-26 with the generator (three devices, one round a second): training on 444 records per layer, a first finding in the window after the anomalies began, and at rest about 145 MB for the detection service, 52 MB for PostgreSQL and 67 MB for the generator. Stopping PostgreSQL made the generator exit with one line and the detection service restart until the database was back. With the MQTT bridge against an Eclipse Mosquitto broker: five published messages were stored as records of three sources; five more published while PostgreSQL was stopped were stored after it returned (the bridge restarted, resumed its session, and the broker delivered them); and `INGEST_SERVICE=mqtt-bridge scripts/check-compose-roles.sh` passed, which checks the bridge's privileges as it does the ingest service's.
+
+Choose Kafka when records come from more than one host that should not hold database credentials, when they must survive a database outage whatever the source, or when ingestion has to scale beyond one process per source.
+
 ### Binding sources to producers
 
 A record's `source_id` comes from its message, and Kafka does not tell a consumer which producer sent a message. Without more, any producer allowed to write a topic can write records for any source: dilute a source's windows with normal records so that a sustained moderate attack is lost among them, or attribute its own records to another source.
@@ -810,11 +842,11 @@ Limits: a producer can still write records for every source allowed on its own t
 
 ## Bridges from OT sources
 
-Records enter only through the layers' Kafka topics. A bridge reads an OT source and produces its readings there, as the JSON messages ingestion validates: `protego-cps-bridge <kind> --mapping FILE`. Each bridge is its own process, so OT protocol libraries and OT network access stay out of the detection and ingestion services, and a bridge can run close to the OT network (for example in a DMZ) with only Kafka access onwards. The MQTT bridge (#112) and the Modbus bridge (#114) exist. There is no OPC UA bridge yet (#113); see "OPC UA" below for the way in until there is.
+Records enter through the layers' Kafka topics, or at a site without Kafka are stored by the bridge itself (`INGEST_TRANSPORT=direct`, see "Without Kafka"; what follows describes the default). A bridge reads an OT source and produces its readings there, as the JSON messages ingestion validates: `protego-cps-bridge <kind> --mapping FILE`. Each bridge is its own process, so OT protocol libraries and OT network access stay out of the detection and ingestion services, and a bridge can run close to the OT network (for example in a DMZ) with only Kafka access onwards. The MQTT bridge (#112) and the Modbus bridge (#114) exist. There is no OPC UA bridge yet (#113); see "OPC UA" below for the way in until there is.
 
 A bridge needs the Kafka settings (`KAFKA_*`, the same TLS and SASL options as the other services), `FEATURES_FILE` and `DEVICE_CLASSES_FILE` when they are used (to know the layers' field names), `STATUS_BIND`/`STATUS_PORT` and `LOG_*`; it never connects to the database and needs none of its settings. The MQTT bridge's dependencies are an optional extra, not in the detection image (the Modbus bridge has none): `pip install 'protego-cps[mqtt]'`, or the bridge image built from the same Dockerfile with the MQTT lock, `docker build --build-arg REQUIREMENTS=requirements-mqtt.txt -t protego-cps-bridge .`. Run it with `DB_MOCK=true` in its environment so that `protego-cps-health --service` (the image's health check) needs no database settings either.
 
-Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka fails or the bridge cannot start (for its supervisor to restart it), 2 for a configuration error, reported in one line: the environment, the mapping file, or the extra not installed.
+Exit status: 0 when stopped by SIGTERM or SIGINT, 1 when producing to Kafka (or, with `INGEST_TRANSPORT=direct`, storing) fails or the bridge cannot start (for its supervisor to restart it), 2 for a configuration error, reported in one line: the environment, the mapping file, or the extra not installed.
 
 ### MQTT
 

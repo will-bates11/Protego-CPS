@@ -1,0 +1,22 @@
+# The MQTT bridge in the stack without Kafka (issue #154): it stores its
+# records itself, as protego_ingester. Use it after docker-compose.direct.yml
+# and docker-compose.bridge.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.direct.yml \
+#     -f docker-compose.bridge.yml -f docker-compose.bridge.direct.yml up -d
+services:
+  mqtt-bridge:
+    depends_on: !override
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      INGEST_TRANSPORT: direct
+      DB_MOCK: "false"
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-cps_data}
+      DB_AUTO_MIGRATE: "false"
+      DB_USER: protego_ingester
+      DB_PASSWORD_FILE: /app/keys/db/ingest/password
+    volumes:
+      - db_password_ingest:/app/keys/db/ingest:ro

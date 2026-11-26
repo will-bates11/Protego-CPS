@@ -37,6 +37,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from protego_cps import metrics
+from protego_cps.bridge import sink_check
 from protego_cps.bridge.modbus_mapping import (
     ADDRESSES,
     BIT_FUNCTIONS,
@@ -282,7 +283,7 @@ class ModbusBridge:
             await future
         except Exception as e:
             # A network error from Kafka must not be taken for a device's.
-            raise ProduceFailed(f"producing to Kafka failed: {type(e).__name__}: {e}") from e
+            raise ProduceFailed(f"delivering the record failed: {type(e).__name__}: {e}") from e
         metrics.BRIDGE_MESSAGES.inc(bridge=BRIDGE, outcome="produced")
         metrics.BRIDGE_LAST_PRODUCED.set(time.time(), bridge=BRIDGE)
 
@@ -467,7 +468,7 @@ class ModbusBridge:
             self.answering[endpoint] = False
 
     async def run(self) -> None:
-        """Bridge until cancelled; raises if producing to Kafka fails."""
+        """Bridge until cancelled; raises if producing to Kafka (or storing directly) fails."""
         metrics.BRIDGE_CONNECTED.set(0, bridge=BRIDGE)
         if self.mapping.mode == "passive":
             await self._follow()
@@ -553,7 +554,7 @@ class ModbusStatus:
 
     def checks(self):
         source = "zeek_log" if self.bridge.mapping.mode == "passive" else "modbus_servers"
-        return {source: self.bridge.source_ready(), "kafka_producer": self.producer_started()}
+        return {source: self.bridge.source_ready(), sink_check(): self.producer_started()}
 
     def feed_lost(self):
         return []

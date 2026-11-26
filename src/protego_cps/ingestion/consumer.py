@@ -18,6 +18,7 @@ import math
 import re
 import time
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -242,6 +243,65 @@ def handle_message(
     return record
 
 
+async def store_batch(
+    layer: str,
+    messages: Sequence[Any],
+    storage: Any,
+    max_bytes: int,
+    past_skew: timedelta | None,
+) -> int:
+    """
+    Validate a batch of messages and store its valid records.
+
+    The one path into storage for records from outside: the Kafka consumers
+    use it, and so does the sink that stores records without Kafka
+    (protego_cps.ingestion.direct).
+    :return: Number of records stored; redelivered ones already stored are not counted.
+    :raises Exception: If storage fails; nothing of the batch is acknowledged then.
+    """
+    records = []
+    replaced: Counter = Counter()
+    rejected: dict[str, list] = {}
+    for message in messages:
+        record = handle_message(layer, message, max_bytes, past_skew, replaced, rejected=rejected)
+        if record is not None:
+            records.append(record)
+    metrics.MESSAGES_CONSUMED.inc(len(messages), layer=layer)
+    # One line per batch and reason, with the first message as an
+    # example to look up; protego_messages_rejected_total counts them all.
+    for reason, (count, (topic, partition, offset)) in sorted(rejected.items()):
+        logger.warning(
+            "Rejected %d %s message(s): %s (first: topic=%s partition=%s offset=%s)",
+            count,
+            layer,
+            reason,
+            topic,
+            partition,
+            offset,
+        )
+    if replaced:
+        # One line per batch: a producer with a wrong clock sends many.
+        logger.warning(
+            "Stored %d %s records at the ingest time instead of their event time "
+            "(%d too far in the past, %d in the future). Check the producers' clocks",
+            sum(replaced.values()),
+            layer,
+            replaced["past"],
+            replaced["future"],
+        )
+    if not records:
+        return 0
+    # Storage calls block, so they run off the event loop.
+    stored = await asyncio.to_thread(storage.insert_records, layer, records)
+    metrics.RECORDS_STORED.inc(stored, layer=layer)
+    if stored < len(records):
+        duplicates = len(records) - stored
+        metrics.RECORDS_DUPLICATE.inc(duplicates, layer=layer)
+        logger.info("Skipped %d redelivered %s messages already stored", duplicates, layer)
+    metrics.LAST_BATCH_STORED.set(time.time(), layer=layer)
+    return stored
+
+
 async def consume_layer(layer, consumer_factory=None, storage=None):
     """
     Consume one layer's topic, or its bound topics (SOURCE_TOPICS_FILE), until
@@ -282,52 +342,8 @@ async def consume_layer(layer, consumer_factory=None, storage=None):
             batches = await consumer.getmany(timeout_ms=timeout_ms, max_records=batch_size)
             if not batches:
                 continue
-            records = []
-            consumed = 0
-            replaced: Counter = Counter()
-            rejected: dict[str, list] = {}
-            for messages in batches.values():
-                for message in messages:
-                    consumed += 1
-                    record = handle_message(
-                        layer, message, max_bytes, past_skew, replaced, rejected=rejected
-                    )
-                    if record is not None:
-                        records.append(record)
-            metrics.MESSAGES_CONSUMED.inc(consumed, layer=layer)
-            # One line per batch and reason, with the first message as an
-            # example to look up; protego_messages_rejected_total counts them all.
-            for reason, (count, (topic, partition, offset)) in sorted(rejected.items()):
-                logger.warning(
-                    "Rejected %d %s message(s): %s (first: topic=%s partition=%s offset=%s)",
-                    count,
-                    layer,
-                    reason,
-                    topic,
-                    partition,
-                    offset,
-                )
-            if replaced:
-                # One line per batch: a producer with a wrong clock sends many.
-                logger.warning(
-                    "Stored %d %s records at the ingest time instead of their event time "
-                    "(%d too far in the past, %d in the future). Check the producers' clocks",
-                    sum(replaced.values()),
-                    layer,
-                    replaced["past"],
-                    replaced["future"],
-                )
-            if records:
-                # Storage calls block, so they run off the event loop.
-                stored = await asyncio.to_thread(storage.insert_records, layer, records)
-                metrics.RECORDS_STORED.inc(stored, layer=layer)
-                if stored < len(records):
-                    duplicates = len(records) - stored
-                    metrics.RECORDS_DUPLICATE.inc(duplicates, layer=layer)
-                    logger.info(
-                        "Skipped %d redelivered %s messages already stored", duplicates, layer
-                    )
-                metrics.LAST_BATCH_STORED.set(time.time(), layer=layer)
+            messages = [message for batch in batches.values() for message in batch]
+            await store_batch(layer, messages, storage, max_bytes, past_skew)
             # Commit only after the batch is stored (at-least-once delivery).
             await consumer.commit()
     except Exception as e:

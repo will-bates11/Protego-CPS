@@ -17,7 +17,7 @@ Measured detection on public datasets, with false alarm rates and what is missed
 
 ## Architecture
 
-1. **Ingestion**: one Kafka consumer per layer validates each message and stores records in batches (PostgreSQL, or memory with `DB_MOCK=true`). Bridges (`protego-cps-bridge`) produce those messages from OT sources: MQTT and Modbus/TCP so far.
+1. **Ingestion**: one Kafka consumer per layer validates each message and stores records in batches (PostgreSQL, or memory with `DB_MOCK=true`). Bridges (`protego-cps-bridge`) produce those messages from OT sources: MQTT and Modbus/TCP so far. A single site can run without Kafka: with `INGEST_TRANSPORT=direct` the bridges store their records themselves, through the same checks (see "Without Kafka" in [DEPLOYMENT.md](DEPLOYMENT.md)).
 2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, optional relations between tags, robust scaling, detector) on recent records and saves it as a signed model.
 3. **Detection** (`protego-cps detect`): continuously scores newly stored records with the current models. The sources are divided into 16 shards; each running instance detects the shards it holds leases on, and the instances divide them between themselves as they start and stop.
 4. **Correlation**: groups each source's anomalies into time windows (fixed by default, or sliding). A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`. A source's findings close together in time form one incident, which is alerted on when it opens and when it escalates, rather than once per window; alerts are optionally published to Kafka, sent to a SIEM over syslog (CEF), or exported as STIX 2.1 incidents.
@@ -103,6 +103,7 @@ tests/                    # Test suite
 Dockerfile                # Container image
 docker-compose.yml        # Kafka, PostgreSQL and the application
 docker-compose.tls.yml    # Override enabling Kafka TLS and SCRAM authentication
+docker-compose.direct.yml # Override for a single site without Kafka
 requirements.txt          # Hash-pinned lock used by the image (generated)
 Makefile                  # Local validation gate
 DEPLOYMENT.md             # Deployment and operations guide

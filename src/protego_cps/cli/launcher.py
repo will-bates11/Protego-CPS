@@ -64,7 +64,10 @@ def ingest_layer(layer):
 def bridge():
     argv = sys.argv[1:]
     arguments.parse_bridge(argv)
-    # A bridge never connects to the database, so its settings are not
-    # required (the bridge may run in a DMZ without them).
-    os.environ["DB_MOCK"] = "true"
+    # A bridge that produces to Kafka never connects to the database, so its
+    # settings are not required (the bridge may run in a DMZ without them).
+    # One that stores its records itself (issue #154) needs them like any
+    # other service.
+    if os.environ.get("INGEST_TRANSPORT", "").strip().lower() != "direct":
+        os.environ["DB_MOCK"] = "true"
     return _launch("protego_cps.bridge.cli", "main", argv)
