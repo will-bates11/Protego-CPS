@@ -75,6 +75,11 @@ COARSE_SHARE = 0.5
 # protego_cps.processing.features.training_range).
 ENVELOPE_QUANTILE = 0.0005
 ENVELOPE_MARGIN = 0.1
+# How many times its weight an input beyond the training regime may explain
+# of a field's error (see RelationResiduals). Detection on HAI and
+# BATADAL changes little between 3 and 100, and false alarms stay at or below
+# those of not judging such records by relations at all (#159).
+OUTSIDE_FACTOR = 10.0
 
 
 def envelope(values):
@@ -149,19 +154,25 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
 
     Relations learned in one operating regime need not hold in another: a
     plant that moves, in normal operation, to values its training data never
-    reached would get large errors on every record. A record with any input
-    outside the training regime (see ENVELOPE_QUANTILE) is therefore not
-    judged by relations; each field's error becomes its distance from its
-    training median in its own interquartile ranges, expressed in the units
-    of its relation error: the record is judged as a model of values alone
-    would judge it. Far-out values still stand out, while a modest move to a
-    new regime does not. With envelope False, relations judge every record.
+    reached would get large errors on every record. An input outside the
+    training regime (see ENVELOPE_QUANTILE) therefore excuses what it can
+    explain of each field's error: its distance beyond the regime, times its
+    weight in that field's error, times OUTSIDE_FACTOR, since the weight is
+    not known to hold out there. That covers the field's own reading, whose
+    weight in its own error is 1. Fields that do not depend on the input
+    keep their relation error, so one reading out of range no longer hides
+    every other field of the record (#159). What is left is never less than
+    the field's distance from its training median in its own interquartile
+    ranges, expressed in the units of its relation error, which is how a
+    model of values alone would judge it: far-out values still stand out,
+    while a modest move to a new regime does not. With envelope False,
+    relations judge every record in full.
 
     A field that holds one value for most of training (a parked valve, a pump
     status, a manual/auto switch) has no interquartile range to measure its
     distance in: its other usual values would count as infinitely far out,
     and a model whose held-out records held one could never flag (#116).
-    Such a field keeps its relation error outside the regime too.
+    Such a field keeps its whole relation error outside the regime too.
 
     :param fields: Column positions of the fields.
     :param context: Column positions of predictor-only columns (lag features).
@@ -261,20 +272,37 @@ class RelationResiduals(TransformerMixin, BaseEstimator):
             return np.zeros(len(values), dtype=bool)
         return outside_envelope(values, low, self.envelope_high_).any(axis=1)
 
+    def _excess(self, values):
+        """Per input, how far it lies beyond the training regime (0 inside it);
+        None for a model fitted without an envelope, or before it was recorded."""
+        low = getattr(self, "envelope_low_", None)
+        if low is None:
+            return None
+        with np.errstate(invalid="ignore"):
+            beyond = np.maximum(low - values, 0.0) + np.maximum(values - self.envelope_high_, 0.0)
+        return np.nan_to_num(beyond, nan=0.0, posinf=CLIP)
+
     def transform(self, X):
         values, others = self._split(X)
         targets = self.weights_.shape[0]
         standardized = (values - self.mean_) / self.spread_
         errors = (standardized @ self.weights_.T) * self.spread_[:targets]
         errors = np.sign(errors) * np.maximum(np.abs(errors) - self._rounding(values), 0.0)
-        outside = self._outside(values)
-        if outside.any():
-            judged = (values[outside, :targets] - self.median_) * self.outside_scale_
+        excess = self._excess(values)
+        rows = np.flatnonzero((excess > 0).any(axis=1)) if excess is not None else ()
+        if len(rows):
+            # Input i enters field j's error with weight w_ji * spread_j / spread_i.
+            weight = np.abs(self.weights_) * self.spread_[:targets, None] / self.spread_[None, :]
+            allowance = OUTSIDE_FACTOR * excess[rows] @ weight.T
+            judged = (values[rows, :targets] - self.median_) * self.outside_scale_
             # Fitted before #116: every field is judged by its value.
             keep = getattr(self, "keep_relation_", None)
             if keep is not None:
-                judged = np.where(keep, errors[outside], judged)
-            errors[outside] = judged
+                allowance = np.where(keep, 0.0, allowance)
+                judged = np.where(keep, 0.0, judged)
+            left = errors[rows]
+            left = np.sign(left) * np.maximum(np.abs(left) - allowance, 0.0)
+            errors[rows] = np.where(np.abs(judged) > np.abs(left), judged, left)
         return np.hstack([errors, others])
 
 

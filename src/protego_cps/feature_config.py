@@ -23,9 +23,9 @@ source's earlier records:
 A layer can also set "relations": "linear": each field is then replaced by
 how far it is from what the layer's other fields imply, so a tag that keeps
 a plausible value but stops agreeing with the others is detected (see
-protego_cps.processing.detectors.RelationResiduals). Records outside the
-training regime are judged by values instead, unless "relation_envelope" is
-false.
+protego_cps.processing.detectors.RelationResiduals). A reading outside the
+training regime excuses what it can explain of each field's error, unless
+"relation_envelope" is false.
 
 - "fields": the numeric fields every message for the layer must carry. When
   omitted, the built-in fields and their built-in derived features are used;
@@ -127,7 +127,7 @@ class LayerFeatures:
     history: tuple[tuple[str, int], ...] = ()
     # "linear" to model each field by its error against the others; None for values.
     relations: str | None = None
-    # With relations: judge records outside the training regime by values instead.
+    # With relations: readings outside the training regime excuse what they can explain.
     relation_envelope: bool = True
     # Physical limits of some fields, in field order; not part of as_dict.
     limits: tuple[Limit, ...] = ()

@@ -22,6 +22,7 @@ from protego_cps.layers import LAYERS
 from protego_cps.processing.detectors import (
     CLIP,
     MAX_DECIMALS,
+    OUTSIDE_FACTOR,
     RelationResiduals,
     TailScaler,
     reading_steps,
@@ -509,24 +510,72 @@ def test_a_move_to_an_untrained_regime_is_judged_by_values():
     assert (pipeline.predict(_new_regime(train, beyond=60.0)) == -1).mean() > 0.9
 
 
-def test_records_outside_the_regime_get_value_errors():
+def _excused(step, probe, relation):
+    """What the rule for records outside the regime leaves of relation errors (#159)."""
+    fields = relation.shape[1]
+    beyond = np.maximum(step.envelope_low_ - probe, 0) + np.maximum(probe - step.envelope_high_, 0)
+    weight = np.abs(step.weights_) * step.spread_[:fields, None] / step.spread_[None, :]
+    allowance = np.where(step.keep_relation_, 0.0, OUTSIDE_FACTOR * beyond @ weight.T)
+    left = np.sign(relation) * np.maximum(np.abs(relation) - allowance, 0)
+    judged = np.where(
+        step.keep_relation_, 0.0, (probe[:, :fields] - step.median_) * step.outside_scale_
+    )
+    return np.where(np.abs(judged) > np.abs(left), judged, left)
+
+
+def test_an_input_outside_the_regime_excuses_what_it_can_explain():
     train = _matrix(_plant(6000, seed=1))
     step = RelationResiduals(fields=[0, 1, 2]).fit(train)
     unchecked = RelationResiduals(fields=[0, 1, 2], envelope=False).fit(train)
-    probe = train[:4].copy()
-    probe[2:, 0] = step.envelope_high_[0] + 1.0
-    outside = step.outside_records(probe)
-    assert outside.tolist() == [False, False, True, True]
+    probe = train[:6].copy()
+    # The valve a little, then far, beyond the regime, the flow not following.
+    probe[2:4, 0] = step.envelope_high_[0] + 0.2
+    probe[4:, 0] = step.envelope_high_[0] + 40.0
+    assert step.outside_records(probe).tolist() == [False, False, True, True, True, True]
     errors = step.transform(probe)
-    # Inside the regime, relations judge; outside it, each field's distance from
-    # its median, in its interquartile ranges, in relation-error units.
-    assert errors[:2] == pytest.approx(unchecked.transform(probe)[:2])
-    assert errors[2:] == pytest.approx((probe[2:] - step.median_) * step.outside_scale_)
+    relation = unchecked.transform(probe)
+    # Inside the regime, relations judge in full.
+    assert errors[:2] == pytest.approx(relation[:2])
+    assert errors[2:] == pytest.approx(_excused(step, probe, relation)[2:])
+    # A little outside, little is excused: the valve and the flow still disagree.
+    assert np.all(np.abs(errors[2:4, :2]) > 0.5 * np.abs(relation[2:4, :2]))
+    assert np.all(np.abs(errors[2:4, :2]) < np.abs(relation[2:4, :2]))
+    # Far outside, the relation is excused altogether and the valve is judged
+    # by its distance from its median, in its interquartile ranges, in
+    # relation-error units: never less than a model of values alone would say.
+    value = (probe[4:, 0] - step.median_[0]) * step.outside_scale_[0]
+    assert errors[4:, 0] == pytest.approx(value)
+    assert errors[4:, 1] == pytest.approx((probe[4:, 1] - step.median_[1]) * step.outside_scale_[1])
     assert not unchecked.outside_records(probe).any()
     assert not hasattr(unchecked, "envelope_low_")
     # The regime spans the training values with a tenth of their span to spare.
     span = np.quantile(train[:, 0], 0.9995) - np.quantile(train[:, 0], 0.0005)
     assert step.envelope_high_[0] == pytest.approx(np.quantile(train[:, 0], 0.9995) + span / 10)
+
+
+def test_one_reading_outside_the_regime_does_not_hide_the_other_fields():
+    """#159: a record with any input outside the regime used to be judged by
+    values alone, in every field."""
+    train = _process(6000, seed=1)
+    train["level"] = 2 * train["pressure"] + np.random.default_rng(8).normal(0, 0.05, len(train))
+    data = train[["valve", "flow", "pressure", "level"]].to_numpy()
+    step = RelationResiduals(fields=[0, 1, 2, 3]).fit(data)
+    unchecked = RelationResiduals(fields=[0, 1, 2, 3], envelope=False).fit(data)
+    probe = data[:200].copy()
+    # The valve and the flow move together a little out of range, as in a new
+    # regime; from record 100 on the level stops following the pressure.
+    probe[:, 0] = step.envelope_high_[0] + 0.2
+    probe[:, 1] = 3 * (probe[:, 0] - 50) + 20
+    probe[100:, 3] += 1.0
+    assert step.outside_records(probe).all()
+    errors = step.transform(probe)
+    relation = unchecked.transform(probe)
+    # The level keeps its relation error, far above what its value alone says.
+    assert errors[100:, 3] == pytest.approx(relation[100:, 3], abs=0.02)
+    by_value = (probe[:, 3] - step.median_[3]) * step.outside_scale_[3]
+    assert np.all(np.abs(errors[100:, 3]) > 0.4)
+    assert np.all(np.abs(errors[100:, 3]) > 3 * np.abs(by_value[100:]))
+    assert np.all(np.abs(errors[:100, 3]) < 0.2)
 
 
 def _parked(n=6000, seed=1):
@@ -580,10 +629,11 @@ def test_fields_without_a_spread_keep_their_relation_error_outside_the_regime():
     probe[2:, 3] = 2.0
     errors = step.transform(probe)
     relation = unchecked.transform(probe)
-    # Outside the regime, the valve, flow and pressure are judged by value, the
-    # status and the constant field by relations, as inside it.
-    judged = (probe[2:, :3] - step.median_[:3]) * step.outside_scale_[:3]
-    assert errors[2:, :3] == pytest.approx(judged)
+    # Outside the regime, the valve, flow and pressure are excused what the
+    # valve's distance beyond it can explain; the status and the constant
+    # field keep their whole relation error, as inside it.
+    assert errors[2:] == pytest.approx(_excused(step, probe, relation)[2:])
+    assert np.all(np.abs(errors[2:, :2]) < np.abs(relation[2:, :2]))
     assert errors[2:, 3:] == pytest.approx(relation[2:, 3:])
     assert errors[:2] == pytest.approx(relation[:2])
 

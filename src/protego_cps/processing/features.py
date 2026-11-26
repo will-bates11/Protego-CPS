@@ -250,7 +250,7 @@ def score_records(pipeline: Pipeline, df: pd.DataFrame) -> pd.DataFrame:
         (lower is more anomalous; negative means anomalous) and "is_anomaly". Pipelines
         with relations add "rounded": whether the record's readings were reported more
         coarsely than in training, and "outside": whether any reading lay outside the
-        training regime, so relations did not judge it (see RelationResiduals).
+        training regime, which excuses part of the relation errors (see RelationResiduals).
     """
     result = pd.DataFrame(index=df.index)
     for column in ("id", "timestamp", "source_id"):
