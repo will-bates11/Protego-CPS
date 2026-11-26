@@ -48,7 +48,7 @@ import pandas as pd
 
 # The default of STUCK_VALUE_FACTOR: off. Ceilings learned from a few hours or
 # days of training are often passed in normal operation later (measured on
-# HAI, see DEPLOYMENT.md), so a site turns the check on once its training
+# HAI, see docs/DETECTION.md), so a site turns the check on once its training
 # covers how long its fields hold still.
 DEFAULT_FACTOR = 0.0
 # A run is stuck only when more than this many records longer than its ceiling.

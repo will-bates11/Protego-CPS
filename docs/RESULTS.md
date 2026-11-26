@@ -1,6 +1,6 @@
 # Detection results on public datasets
 
-What Protego CPS detects, and what it misses, on public cyber-physical datasets. Every figure here is reproduced by one command on data the command downloads and checks against pinned SHA-256 values. The full record (every setting, the method, the experiments that were not adopted) is in [DEPLOYMENT.md](../DEPLOYMENT.md) under "Evaluation on public datasets"; this page is its summary and holds no figure that is not there.
+What Protego CPS detects, and what it misses, on public cyber-physical datasets. Every figure here is reproduced by one command on data the command downloads and checks against pinned SHA-256 values. The full record (every setting, the method, the experiments that were not adopted) is in [EVALUATION.md](EVALUATION.md) under "Evaluation on public datasets"; this page is its summary and holds no figure that is not there.
 
 ## Summary
 
@@ -25,7 +25,7 @@ Read with these in mind:
 - **Only one layer is measured.** The datasets hold process readings only, so cross-layer correlation, which distinguishes this project, is not measured by them; the synthetic evaluation is the only measure of it.
 - **HAI 21.03 is not independent.** The detector's threshold and window significance were chosen on its test split, and the relation models were developed on HAI 21.03 and 22.04. Tennessee Eastman and SKAB were held out and run once.
 - **SKAB's row is a failure, shown as one.** Its detections are chance (see its table).
-- **No configuration is best on every plant**, and a choice made on other plants does not carry over (see "Further datasets" in DEPLOYMENT.md). `protego-cps evaluate --injected` ranks configurations on a site's own records.
+- **No configuration is best on every plant**, and a choice made on other plants does not carry over (see "Further datasets" in [EVALUATION.md](EVALUATION.md)). `protego-cps evaluate --injected` ranks configurations on a site's own records.
 
 ## How to read the tables
 
@@ -36,7 +36,7 @@ Read with these in mind:
 - **Record precision / recall / FPR**: per reading.
 - **eTaPR F1**: enhanced time-series aware precision and recall (Hwang et al., ACM SAC 2022) with the reference implementation's defaults (θp 0.5, θr 0.1, δ 0), and in brackets the share of events it counts as detected. It was not reported for `history`.
 
-All tables are at `DETECTOR=deviation`, `DETECTOR_CONTAMINATION=0.00003`, `CORRELATION_ALPHA=1e-9`, 200,000 training records per model and one layer enough for a finding. Windows are 60 seconds for HAI and SKAB, one hour for Tennessee Eastman and 12 hours for BATADAL. The figures at the default contamination (0.0003) and with Isolation Forest are in DEPLOYMENT.md. Each model trains on the dataset's attack-free split and is tested on its labelled split.
+All tables are at `DETECTOR=deviation`, `DETECTOR_CONTAMINATION=0.00003`, `CORRELATION_ALPHA=1e-9`, 200,000 training records per model and one layer enough for a finding. Windows are 60 seconds for HAI and SKAB, one hour for Tennessee Eastman and 12 hours for BATADAL. The figures at the default contamination (0.0003) and with Isolation Forest are in [EVALUATION.md](EVALUATION.md). Each model trains on the dataset's attack-free split and is tested on its labelled split.
 
 The configurations:
 
@@ -194,7 +194,7 @@ Held out, and it measures nothing here: the training session and the experiments
 
 ## Other results
 
-In DEPLOYMENT.md:
+In [EVALUATION.md](EVALUATION.md):
 
 - **Further datasets**: research runs of the same harness on two more Tennessee Eastman sets, PRONTO, WDSEventDB and SMD, and 599 injected single-tag attacks. `protego-cps evaluate` does not reproduce these.
 - **Evaluation on a site's own records**: `protego-cps evaluate --injected`, which makes labelled events out of a site's attack-free records to choose between configurations.

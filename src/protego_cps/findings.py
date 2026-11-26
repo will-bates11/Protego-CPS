@@ -111,7 +111,7 @@ def finding_severity(finding: dict[str, Any]) -> str:
 def beyond_limits(finding: dict[str, Any]) -> bool:
     """
     Whether a record of the finding has a reading beyond a configured physical
-    limit (see "Physical limits" in DEPLOYMENT.md). The site declared such a
+    limit (see "Physical limits" in docs/DETECTION.md). The site declared such a
     reading impossible, so it is a fault or a manipulation whatever the other
     layers show, and the finding is at least medium (issue #148).
     """

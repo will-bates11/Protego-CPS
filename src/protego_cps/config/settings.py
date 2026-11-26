@@ -264,7 +264,7 @@ def _ingestion(env):
 _DETECTORS = {"isolation_forest", "one_class_svm", "deviation"}
 
 
-# Defaults that depend on the detector (see DEPLOYMENT.md, "Detection models").
+# Defaults that depend on the detector (see docs/DETECTION.md, "Detection models").
 _DEFAULT_CONTAMINATION = {"deviation": 0.0003}
 _DEFAULT_ALPHA = {"deviation": 1e-9}
 
@@ -279,7 +279,7 @@ def _detection(env):
         raise ConfigError("DETECTOR_CONTAMINATION cannot be auto with DETECTOR=deviation")
     if contamination != "auto":
         # Down to 1e-6: with relations and lag features, 0.00003 (about the most
-        # extreme held-out record) is recommended (see DEPLOYMENT.md).
+        # extreme held-out record) is recommended (see docs/EVALUATION.md).
         contamination = _float(env, "DETECTOR_CONTAMINATION", default, 0.000001, 0.5)
     return {
         "detector": detector,
