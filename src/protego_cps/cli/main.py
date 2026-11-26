@@ -1294,8 +1294,13 @@ def _evaluate_injected(args):
 
 
 def _evaluate_dataset(args):
-    from protego_cps.evaluation.dataset_evaluation import CONFIGURATIONS, evaluate_dataset
+    from protego_cps.evaluation.dataset_evaluation import (
+        CONFIGURATIONS,
+        evaluate_dataset,
+        invariant_fields,
+    )
     from protego_cps.evaluation.datasets import DatasetError, loaders
+    from protego_cps.evaluation.invariants import parse as parse_invariants
 
     try:
         dataset = loaders()[args.dataset].load(args.path, args.version, fetch=args.download)
@@ -1304,6 +1309,16 @@ def _evaluate_dataset(args):
         return EXIT_CONFIG
     if dataset.notice:
         print(dataset.notice, file=sys.stderr)
+    invariants = None
+    if args.invariants:
+        try:
+            with open(args.invariants, encoding="utf-8") as f:
+                invariants = json.load(f)
+            # Checked now, not after the configurations have been trained.
+            parse_invariants(invariants, invariant_fields(dataset))
+        except (OSError, ValueError, RecursionError) as e:
+            print(f"Cannot use the invariant file {args.invariants}: {e}", file=sys.stderr)
+            return EXIT_CONFIG
     report = evaluate_dataset(
         dataset,
         DETECTION,
@@ -1314,6 +1329,7 @@ def _evaluate_dataset(args):
         warn_share=SERVICE["training_range_warn_share"],
         # In report order, each once, whatever the order on the command line.
         configurations=tuple(c for c in CONFIGURATIONS if c in (args.config or CONFIGURATIONS)),
+        invariants=invariants,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return EXIT_OK
@@ -1347,6 +1363,9 @@ def cmd_evaluate(args):
         return EXIT_CONFIG
     if args.config and not args.dataset:
         print("--config needs --dataset", file=sys.stderr)
+        return EXIT_CONFIG
+    if args.invariants and not args.dataset:
+        print("--invariants needs --dataset", file=sys.stderr)
         return EXIT_CONFIG
     if args.dataset:
         return _evaluate_dataset(args)

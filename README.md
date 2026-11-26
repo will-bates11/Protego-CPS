@@ -100,6 +100,7 @@ src/protego_cps/
     synthetic.py          # Synthetic data and attack scenarios
     logging_setup.py      # Logging configuration
 scripts/                  # Windows setup scripts, development TLS certificates, compose role check
+examples/                 # Bridge mapping examples; invariant files for the evaluation (experimental)
 tests/                    # Test suite
 Dockerfile                # Container image
 docker-compose.yml        # Kafka, PostgreSQL and the application

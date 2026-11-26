@@ -285,6 +285,49 @@ What this shows:
 - `plant_dynamics`, the best configuration on HAI's real attacks, detected 26% and 5% of the injections on HAI 21.03 and 23.05, against 46% and 39% for per-stage `dynamics`. The cause is the single threshold (#124): on both versions the few most extreme held-out training records all belonged to one tag (`p4_st_po` on 21.03, `p2_manualsd` on 23.05), which put the whole-plant threshold 3 to 8 times above the thresholds of the per-stage models without that tag, while the changed tag's own error was the same size in both. A per-stage model confines such a tag to its stage. Training names such a tag when it stands alone, as on 23.05; on 21.03 other fields reach within a factor of two of the threshold and there is no warning (see "With earlier values (dynamics)" in [DETECTION.md](DETECTION.md)).
 - `dynamics_unchecked` detected the most of every type, with few false alarms on the clean test data except on SKAB (37% of normal readings flagged). It suits plants whose training covers their operation, as above.
 
+### Declared invariants (experimental)
+
+Every model above is learned from records. `--invariants FILE` adds a part to the report that uses none: what relations the site has written down would raise on their own (#158). It is an experiment. The file is read by the evaluation only, no service uses it, and its format may change.
+
+An invariant is a relation that follows from how the plant is built or controlled: a control rule, a pump's head against its flow, a valve's position against its command. The file is a JSON object `{"invariants": [...]}`, each entry with:
+
+- `name`, and optionally `description` (for example where the relation comes from);
+- `when`, optional: the invariant is judged only on records where this condition is true;
+- either `holds`, a condition that must be true, or `residual`, a number that must stay within `tolerance` of zero. Without `tolerance` it is learned from the training split: the largest residual there, widened by `margin` (default 0.25);
+- `for`, optional: how many consecutive readings must break the invariant before it counts (a learned tolerance then covers only what lasted that long in training).
+
+Expressions are arithmetic over the dataset's tags, under the field names the loader gives them: numbers, `+ - * / **`, comparisons, `and`, `or`, `not`, parentheses, and `abs`, `min`, `max`, `prev(x)` (the previous reading) and `delta(x)`. An expression is parsed into a tree of these and nothing else, and is never executed as code; anything outside the list is refused, as are expressions over 500 characters. A reading that lacks a tag the invariant uses, or for which the expression has no finite value, is not judged.
+
+```json
+{"invariants": [
+  {"name": "pu2_off_when_t1_high", "when": "l_t1 > 4.5", "holds": "s_pu2 == 0"},
+  {"name": "pu2_head_curve", "when": "s_pu2 == 1",
+   "residual": "p_j269 - p_j280 - (70 - 0.077308829 * f_pu2 ** 1.356915)", "tolerance": 1.0},
+  {"name": "lcv01_follows_command", "residual": "p1_lcv01z - p1_lcv01d", "for": 10}
+]}
+```
+
+The report's `invariants` part holds `training` (per invariant: its tolerance, the training readings it applied to, and how many of them break it; a declared invariant that training breaks is wrong for the plant), `by_invariant` (for each invariant that was broken: normal and attack readings, and the attacks by number), `normal_broken` and the same event figures as the configurations.
+
+Two files are in `examples/invariants/`, measured at `DETECTOR_CONTAMINATION=0.00003` beside the two best learned configurations:
+
+| Dataset | Invariants | Attacks found | False alarm episodes | `dynamics` | `plant_dynamics` |
+|---|---|---|---|---|---|
+| BATADAL (7 attacks, 174 days) | 49 | 6 | 0 | 6, 1 episode | 7, 1 episode |
+| HAI 22.04 (58 attacks, 4.2 days) | 14 | 10 | 0 | 27, 0.72 a day | 23, 0.48 a day |
+
+- **BATADAL** (`batadal.json`). C-Town's EPANET model is public (`ctown_map.inp` in [epanetCPA](https://github.com/rtaormina/epanetCPA), by one of the competition's organisers), so the invariants are its own equations: the 20 control rules that switch pumps and the valve on tank levels, the head curves of the five pumps with a pressure reading on each side (tolerance 1 m), and no flow through a closed pump or valve. None is broken in the training year or in the normal test readings. The control rules find attacks 3 to 6 and 1, a head curve finds attack 2, and attack 7 breaks none of them. Eleven invariants never applied in training (a pump that never ran, a level never reached), which costs nothing here and is where a learned model has nothing to go on. A rule that turned out wrong was caught by the training count: "between its two levels a pump keeps its state" is broken hundreds of times in the training year, because hourly readings miss the crossings, and is not in the file.
+- **HAI 22.04** (`hai-22.04.json`). The dataset's technical manual describes the control loops and the data points, without equations or parameters. That gives the structure of 14 invariants and no numbers: a valve's position follows its command (six valves), a loop's process value follows its setpoint (pressure, level, outflow, temperature, turbine speed), a pump runs as commanded (three pumps). Every tolerance is learned. Five of the 14 are ever broken, by 10 attacks and by no normal reading. Four of the 10 (attacks 2, 25, 29 and 43, all a level valve that stops following its command) are missed by both learned configurations, so either of them with the invariants finds four more attacks at its own false alarms: 31 with `dynamics`, 27 with `plant_dynamics`. The paired-field check does not find them either: pairing by correlation gives four pairs on this version, and no attack breaks one.
+- **Outside the training range.** 40 of HAI 22.04's 58 attacks have a reading outside its tag's training minimum and maximum, where the learned relations are not judged (see "Outside the training range" in [DETECTION.md](DETECTION.md)). The invariants find 9 of those 40 and 1 of the other 18; `plant_dynamics` finds 13 and 10. On BATADAL every attack has such a reading.
+- **Injected single-field events** (as in `--injected` below, on the last 30% of BATADAL's attack-free year, four seeds): the invariants find 32 of 66 events, 7 to 10 of the 16 or 17 in a run, with no false alarm, against 10 to 15 for one relation model with earlier values. They find none of the 8 events on a tag no invariant names.
+
+What this shows, and what it does not:
+
+- Where the equations are known, a few dozen of them match a model trained on a year of records, with no training, no false alarm, and findings that name the rule that was broken. BATADAL is a simulation, though: its readings obey the model exactly, which no real plant does.
+- Where only the structure is known, as on HAI, the invariants find fewer attacks than the learned models, and their tolerances are learned from the same records. Their value there is the four attacks the models miss and the absence of false alarms.
+- An invariant sees only the tags it names, and someone has to write it: the BATADAL file was generated from the model's control and curve tables, and a site would need its own engineering documents and someone who can read them.
+- One run per dataset, tolerances and durations chosen once and not tuned on the test split. The HAI file was written for 22.04's tags and not run on another version.
+
 ## Evaluation on a site's own records
 
 Which feature definition detects best depends on the plant: across the public datasets, the definition that did best on the others was often far from the best on the one left out (#119). A site has no labelled attacks to tell by, so `protego-cps evaluate --injected` makes labelled events out of the site's own attack-free records and reports what the configured models find (#120):
