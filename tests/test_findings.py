@@ -192,12 +192,9 @@ def test_pruned_findings_can_be_stored_again(storage):
 
 
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 100,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 T0 = datetime(2026, 1, 1, 12, 0, 0)
 

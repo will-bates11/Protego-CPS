@@ -10,14 +10,12 @@ from typing import Any
 
 import pandas as pd
 import sklearn
-from sklearn.ensemble import IsolationForest
 from sklearn.pipeline import Pipeline
-from sklearn.svm import OneClassSVM
 
 from protego_cps.detection import pairs, repeats, stuck
 from protego_cps.device_classes import CLASS_NAME
 from protego_cps.feature_config import DEFAULTS, LayerFeatures
-from protego_cps.layers import LAYERS, check_layer
+from protego_cps.layers import LAYERS, REMOVED_DETECTORS, check_layer
 from protego_cps.model_format import (
     decode_floats,
     dump_pipeline,
@@ -409,6 +407,14 @@ def _summary(names):
 def _check_bundle(path, found, layer, device_class, expected, reason):
     if found.get("format") != BUNDLE_FORMAT:
         raise ModelMismatchError(f"{path} is not a current model bundle; retrain", reason)
+    detection = found.get("detection")
+    trained_with = detection.get("detector") if isinstance(detection, dict) else None
+    if isinstance(trained_with, str) and trained_with in REMOVED_DETECTORS:
+        raise ModelMismatchError(
+            f"{path} was trained with the {trained_with} detector, which was removed; "
+            "retrain with `protego-cps train`",
+            reason,
+        )
     if found.get("layer") != layer:
         raise ModelMismatchError(
             f"{path} holds a {str(found.get('layer'))[:40]} model, not {layer}", reason
@@ -477,11 +483,7 @@ def _valid_range(trained, metadata):
 
 def _check_pipeline(path, pipeline, metadata):
     """The built pipeline must be the one the signed metadata describes."""
-    detectors: dict[str, Any] = {
-        "isolation_forest": IsolationForest,
-        "one_class_svm": OneClassSVM,
-        "deviation": MaxDeviation,
-    }
+    detectors: dict[str, Any] = {"deviation": MaxDeviation}
     try:
         steps: dict[str, Any] = dict(pipeline.named_steps) if isinstance(pipeline, Pipeline) else {}
         features: Any = steps.get("features")

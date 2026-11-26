@@ -22,12 +22,9 @@ from protego_cps.evaluation.datasets import DatasetError, batadal, hai, skab, sw
 from protego_cps.evaluation.datasets.common import attack_events, download, field_names
 
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 30,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 START = pd.Timestamp("2021-01-01 00:00:00")
 

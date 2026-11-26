@@ -35,20 +35,15 @@ ALLOWED_NODES = frozenset(
         ("builtins.str", "TypeNode"),
         ("builtins.tuple", "TupleNode"),
         ("numpy.dtype", "DTypeNode"),
-        ("numpy.float64", "NdArrayNode"),
         ("numpy.ndarray", "NdArrayNode"),
         ("protego_cps.processing.detectors.MaxDeviation", "ObjectNode"),
         ("protego_cps.processing.detectors.RelationResiduals", "ObjectNode"),
         ("protego_cps.processing.detectors.TailScaler", "ObjectNode"),
         ("protego_cps.processing.features.derive_features", "FunctionNode"),
-        ("sklearn.ensemble._iforest.IsolationForest", "ObjectNode"),
         ("sklearn.impute._base.SimpleImputer", "ObjectNode"),
         ("sklearn.pipeline.Pipeline", "ObjectNode"),
         ("sklearn.preprocessing._data.RobustScaler", "ObjectNode"),
         ("sklearn.preprocessing._function_transformer.FunctionTransformer", "ObjectNode"),
-        ("sklearn.svm._classes.OneClassSVM", "ObjectNode"),
-        ("sklearn.tree._classes.ExtraTreeRegressor", "ObjectNode"),
-        ("sklearn.tree._tree.Tree", "TreeNode"),
     }
 )
 ALLOWED_TYPES = sorted({name for name, _ in ALLOWED_NODES})

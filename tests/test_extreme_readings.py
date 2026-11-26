@@ -24,10 +24,7 @@ CORRELATION = {"window_seconds": 60, "min_layers": 1, "alpha": "auto"}
 DETECTION = {
     "detector": "deviation",
     "contamination": 0.001,
-    "n_estimators": 20,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 LARGEST = sys.float_info.max
 # From where a square overflows, to the largest float.
@@ -72,22 +69,6 @@ def test_every_pipeline_scores_extreme_readings(layer, kind):
             # The records before it are judged as without it.
             clean = score_records(pipeline, _records(layer, rows=40, seed=3))
             assert scored["is_anomaly"].iloc[:20].tolist() == clean["is_anomaly"].iloc[:20].tolist()
-
-
-@pytest.mark.parametrize("detector", ["isolation_forest", "one_class_svm"])
-def test_the_other_detectors_score_extreme_readings(detector):
-    detection = {**DETECTION, "detector": detector, "contamination": 0.01}
-    pipeline, _ = fit_layer("sensor", detection, _records("sensor"))
-
-    def score(value):
-        probe = _records("sensor", rows=10, seed=3)
-        probe.loc[5, "sensor_2"] = value
-        return score_records(pipeline, probe)["score"]
-
-    extreme = score(LARGEST)
-    assert np.isfinite(extreme).all()
-    # Judged as any reading far out is (a forest may not flag one field alone).
-    assert extreme.iloc[5] <= score(1e9).iloc[5]
 
 
 def test_features_are_bounded_and_small_values_untouched():

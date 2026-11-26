@@ -4,23 +4,17 @@ import pytest
 
 from protego_cps.processing.features import (
     FEATURE_NAMES,
-    MIN_FP_RATE,
     build_detector,
     build_pipeline,
-    calibrate,
     derive_features,
     score_records,
 )
 
-IFOREST = {
-    "detector": "isolation_forest",
+DETECTION = {
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 100,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
-OCSVM = IFOREST | {"detector": "one_class_svm"}
 
 
 def sensor_frame(n=200, seed=0):
@@ -90,9 +84,8 @@ def test_input_not_modified():
 # pipeline
 
 
-@pytest.mark.parametrize("detection", [IFOREST, OCSVM], ids=["iforest", "ocsvm"])
-def test_pipeline_scores_obvious_outlier_as_anomalous(detection):
-    pipeline = build_pipeline("sensor", detection).fit(sensor_frame())
+def test_pipeline_scores_obvious_outlier_as_anomalous():
+    pipeline = build_pipeline("sensor", DETECTION).fit(sensor_frame())
     typical = sensor_frame(1, seed=7)
     outlier = pd.DataFrame({"sensor_1": [500.0], "sensor_2": [-300.0], "sensor_3": [90.0]})
     scored = score_records(pipeline, pd.concat([typical, outlier], ignore_index=True))
@@ -100,11 +93,10 @@ def test_pipeline_scores_obvious_outlier_as_anomalous(detection):
     assert scored["score"][1] < scored["score"][0]
 
 
-@pytest.mark.parametrize("detection", [IFOREST, OCSVM], ids=["iforest", "ocsvm"])
-def test_scores_equal_the_pipelines_own(detection):
+def test_scores_equal_the_pipelines_own():
     # score_records runs the steps before the detector once (issue #111); the
     # result must be what the pipeline's own methods give.
-    pipeline = build_pipeline("sensor", detection).fit(sensor_frame())
+    pipeline = build_pipeline("sensor", DETECTION).fit(sensor_frame())
     probe = sensor_frame(50, seed=3)
     probe.loc[0, "sensor_1"] = 500.0
     probe.loc[1, "sensor_2"] = np.nan
@@ -116,14 +108,14 @@ def test_scores_equal_the_pipelines_own(detection):
 def test_constant_column_is_finite_and_trainable():
     train = sensor_frame()
     train["sensor_2"] = 7.0
-    pipeline = build_pipeline("sensor", IFOREST).fit(train)
+    pipeline = build_pipeline("sensor", DETECTION).fit(train)
     assert np.isfinite(pipeline[:-1].transform(train)).all()
     assert np.isfinite(score_records(pipeline, train)["score"]).all()
 
 
 def test_single_row_training():
     single = pd.DataFrame({"log_1": [1.0], "log_2": [2.0]})
-    pipeline = build_pipeline("application", IFOREST).fit(single)
+    pipeline = build_pipeline("application", DETECTION).fit(single)
     probe = pd.DataFrame({"log_1": [5.0], "log_2": [0.0]})
     assert np.isfinite(pipeline[:-1].transform(probe)).all()
 
@@ -131,14 +123,14 @@ def test_single_row_training():
 def test_missing_values_are_imputed():
     train = sensor_frame()
     train.loc[:10, "sensor_1"] = np.nan
-    pipeline = build_pipeline("sensor", IFOREST).fit(train)
+    pipeline = build_pipeline("sensor", DETECTION).fit(train)
     probe = pd.DataFrame({"sensor_1": [np.nan], "sensor_2": [50.0], "sensor_3": [50.0]})
     assert np.isfinite(pipeline[:-1].transform(probe)).all()
 
 
 def test_scaling_is_fixed_at_training_time():
     # A record's score must not depend on the other rows scored with it.
-    pipeline = build_pipeline("sensor", IFOREST).fit(sensor_frame())
+    pipeline = build_pipeline("sensor", DETECTION).fit(sensor_frame())
     record = pd.DataFrame({"sensor_1": [51.0], "sensor_2": [49.0], "sensor_3": [50.5]})
     outlier = pd.DataFrame({"sensor_1": [1e6], "sensor_2": [-1e6], "sensor_3": [0.0]})
     batch = pd.concat([record, outlier], ignore_index=True)
@@ -148,74 +140,39 @@ def test_scaling_is_fixed_at_training_time():
 
 
 def test_default_threshold_targets_low_false_positive_rate():
-    pipeline = build_pipeline("sensor", IFOREST).fit(sensor_frame(1000))
+    pipeline = build_pipeline("sensor", DETECTION).fit(sensor_frame(1000))
     share = score_records(pipeline, sensor_frame(1000, seed=1))["is_anomaly"].mean()
-    # The old fixed contamination=0.1 flagged about 10% of normal records.
     assert share < 0.03
 
 
-def test_auto_contamination_is_available():
-    pipeline = build_pipeline("sensor", IFOREST | {"contamination": "auto"}).fit(sensor_frame())
-    assert pipeline[-1].contamination == "auto"
-
-
 def test_fixed_contamination_is_respected():
-    pipeline = build_pipeline("sensor", IFOREST | {"contamination": 0.1}).fit(sensor_frame(500))
+    pipeline = build_pipeline("sensor", DETECTION | {"contamination": 0.1}).fit(sensor_frame(500))
     share = score_records(pipeline, sensor_frame(500))["is_anomaly"].mean()
     assert share == pytest.approx(0.1, abs=0.02)
 
 
 def test_build_detector_rejects_unknown():
     with pytest.raises(ValueError, match="Unknown detector"):
-        build_detector(IFOREST | {"detector": "kmeans"})
+        build_detector(DETECTION | {"detector": "kmeans"})
 
 
 def test_score_records_keeps_id_and_timestamp():
     train = sensor_frame(50)
-    pipeline = build_pipeline("sensor", IFOREST).fit(train)
+    pipeline = build_pipeline("sensor", DETECTION).fit(train)
     scored = score_records(pipeline, train)
     assert list(scored.columns) == ["id", "timestamp", "score", "is_anomaly"]
     assert scored["id"].tolist() == train["id"].tolist()
 
 
 def test_score_records_empty():
-    pipeline = build_pipeline("sensor", IFOREST).fit(sensor_frame(20))
+    pipeline = build_pipeline("sensor", DETECTION).fit(sensor_frame(20))
     scored = score_records(pipeline, sensor_frame(0))
     assert scored.empty
     assert list(scored.columns) == ["id", "timestamp", "score", "is_anomaly"]
 
 
-# calibrate
-
-
-def test_calibration_uses_a_holdout_when_there_is_enough_data():
-    train = sensor_frame(1000)
-    pipeline = build_pipeline("sensor", IFOREST).fit(train)
-    calibration = calibrate("sensor", IFOREST, train, pipeline)
-    assert calibration["holdout_records"] == 200
-    # Never below the configured 1% the threshold targets on fitted data.
-    assert 0.009 <= calibration["fp_rate"] <= 0.05
-    scores = pipeline.decision_function(train)
-    assert calibration["strong_threshold"] <= np.quantile(scores, 0.01)
-
-
-def test_calibration_falls_back_to_fitted_data_when_small():
-    train = sensor_frame(100)
-    pipeline = build_pipeline("sensor", IFOREST).fit(train)
-    assert calibrate("sensor", IFOREST, train, pipeline)["holdout_records"] == 0
-
-
-def test_calibration_fp_rate_has_a_floor():
-    train = sensor_frame(300)
-    detection = IFOREST | {"contamination": "auto"}
-    pipeline = build_pipeline("sensor", detection).fit(train)
-    # Force a model that flags nothing.
-    pipeline[-1].offset_ = -10.0
-    assert calibrate("sensor", detection, train, pipeline)["fp_rate"] >= MIN_FP_RATE
-
-
 def test_score_records_keeps_source_id():
     train = sensor_frame(50)
-    pipeline = build_pipeline("sensor", IFOREST).fit(train)
+    pipeline = build_pipeline("sensor", DETECTION).fit(train)
     probe = train.head(2).assign(source_id=["plc-1", "plc-2"])
     assert score_records(pipeline, probe)["source_id"].tolist() == ["plc-1", "plc-2"]

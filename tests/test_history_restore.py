@@ -17,12 +17,9 @@ from protego_cps.layers import FIELDS, LAYERS
 from protego_cps.storage.mock_database import MockStorage
 
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 50,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 CORRELATION = {"window_seconds": 60, "min_layers": 2, "alpha": "auto", "mode": "tumbling"}
 T0 = datetime(2026, 1, 1, 12, 0, 0)

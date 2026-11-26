@@ -7,6 +7,7 @@ from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps.detection.anomaly_detection import (
     ModelMismatchError,
+    bundle_metadata,
     load_layer_model,
     manifest_path,
     model_path,
@@ -16,12 +17,9 @@ from protego_cps.detection.anomaly_detection import (
 from protego_cps.processing.features import FEATURE_NAMES, score_records
 
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 50,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 
 
@@ -101,12 +99,27 @@ def test_load_rejects_outdated_bundles(tmp_path, records, metadata):
         load_layer_model("sensor", path, trusted_keys=TRUSTED)
 
 
-def test_one_class_svm_bundle(tmp_path, records):
+@pytest.mark.parametrize("detector", ["isolation_forest", "one_class_svm"])
+def test_a_model_from_a_removed_detector_is_refused_with_a_retrain_message(
+    tmp_path, records, detector
+):
     path = str(tmp_path / "sensor_model.skops")
-    detection = DETECTION | {"detector": "one_class_svm"}
-    bundle = train_layer("sensor", records, detection, model_path=path, signer=SIGNER)
-    assert type(bundle["pipeline"][-1]).__name__ == "OneClassSVM"
-    assert (
-        load_layer_model("sensor", path, trusted_keys=TRUSTED)["detection"]["detector"]
-        == "one_class_svm"
-    )
+    bundle = train_layer("sensor", records, DETECTION, model_path=path, signer=SIGNER)
+    metadata = bundle_metadata(bundle)
+    metadata["detection"] = metadata["detection"] | {"detector": detector}
+    save_model(bundle["pipeline"], path, signer=SIGNER, metadata=metadata)
+    with pytest.raises(ModelMismatchError, match=f"{detector} detector, which was removed") as e:
+        load_layer_model("sensor", path, trusted_keys=TRUSTED)
+    assert "retrain with `protego-cps train`" in str(e.value)
+    # Found in the signed metadata, before the model file is built.
+    assert e.value.reason == "metadata_mismatch"
+
+
+def test_malformed_detection_metadata_is_a_mismatch_not_a_crash(tmp_path, records):
+    path = str(tmp_path / "sensor_model.skops")
+    bundle = train_layer("sensor", records, DETECTION, model_path=path, signer=SIGNER)
+    for detection in ("isolation_forest", ["isolation_forest"], {"detector": ["one_class_svm"]}):
+        metadata = bundle_metadata(bundle) | {"detection": detection}
+        save_model(bundle["pipeline"], path, signer=SIGNER, metadata=metadata)
+        with pytest.raises(ModelMismatchError, match="does not match its signed metadata"):
+            load_layer_model("sensor", path, trusted_keys=TRUSTED)

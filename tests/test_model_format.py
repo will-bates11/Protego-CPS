@@ -12,7 +12,9 @@ import pandas as pd
 import pytest
 import skops.io as sio
 from signing_helpers import SIGNER, TRUSTED
+from sklearn.ensemble import IsolationForest
 from sklearn.linear_model import LinearRegression
+from sklearn.svm import OneClassSVM
 
 from protego_cps import model_format, synthetic
 from protego_cps.detection.anomaly_detection import (
@@ -37,12 +39,9 @@ from protego_cps.processing.features import build_pipeline
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "protego_cps"
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 5,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 HISTORY = LayerFeatures(
     fields=("temp", "flow"),
@@ -68,16 +67,15 @@ def _records(layer, rng, custom=False, empty_column=False):
 def _all_pipelines():
     """Every kind of pipeline training can produce."""
     rng = np.random.default_rng(0)
-    for detector in ("isolation_forest", "one_class_svm", "deviation"):
-        for contamination in (0.01, 0.0003) if detector == "deviation" else (0.01, "auto"):
-            detection = DETECTION | {"detector": detector, "contamination": contamination}
-            for layer in LAYERS:
-                yield build_pipeline(layer, detection).fit(_records(layer, rng))
-                yield build_pipeline(layer, detection).fit(_records(layer, rng, empty_column=True))
-            custom = _records("sensor", rng, custom=True)
-            yield build_pipeline("sensor", detection, HISTORY).fit(custom)
-            yield build_pipeline("sensor", detection, RELATIONS).fit(custom)
-            yield build_pipeline("sensor", detection, LAGGED).fit(custom)
+    for contamination in (0.01, 0.0003):
+        detection = DETECTION | {"contamination": contamination}
+        for layer in LAYERS:
+            yield build_pipeline(layer, detection).fit(_records(layer, rng))
+            yield build_pipeline(layer, detection).fit(_records(layer, rng, empty_column=True))
+        custom = _records("sensor", rng, custom=True)
+        yield build_pipeline("sensor", detection, HISTORY).fit(custom)
+        yield build_pipeline("sensor", detection, RELATIONS).fit(custom)
+        yield build_pipeline("sensor", detection, LAGGED).fit(custom)
 
 
 def _schema(data):
@@ -179,6 +177,23 @@ def test_types_skops_trusts_by_default_are_refused_too():
     with pytest.raises(ModelIntegrityError, match="LinearRegression") as info:
         audit(data)
     assert info.value.reason == "untrusted_type"
+
+
+@pytest.mark.parametrize(
+    ("detector", "name"),
+    [
+        (IsolationForest(n_estimators=10, random_state=0), "IsolationForest"),
+        (OneClassSVM(nu=0.1), "OneClassSVM"),
+    ],
+)
+def test_the_removed_detectors_types_are_no_longer_allowed_in_model_files(detector, name):
+    # Allowed until #156; a model file holding one is now refused as untrusted.
+    data = sio.dumps(detector.fit(np.random.default_rng(0).normal(size=(60, 3))))
+    with pytest.raises(ModelIntegrityError, match=name) as info:
+        load_pipeline(data)
+    assert info.value.reason == "untrusted_type"
+    assert not [t for t in model_format.ALLOWED_TYPES if "ensemble" in t or "svm" in t]
+    assert not [t for t in model_format.ALLOWED_TYPES if "tree" in t]
 
 
 def test_an_allowed_type_with_another_node_kind_is_refused():

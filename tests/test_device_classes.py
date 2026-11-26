@@ -34,12 +34,9 @@ from protego_cps.evaluation.synthetic import evaluate_device_classes
 from protego_cps.layers import LAYERS
 
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 100,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 CORRELATION = {"window_seconds": 60, "min_layers": 2, "alpha": "auto"}
 CLASSES = {"pump": ("pump-*",), "boiler": ("boiler-*", "plc-7")}

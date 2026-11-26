@@ -420,12 +420,9 @@ def test_offline_grouping_tolerates_findings_without_ids_or_sources():
 # The detection service
 
 DETECTION = {
-    "detector": "isolation_forest",
+    "detector": "deviation",
     "contamination": 0.01,
-    "n_estimators": 100,
-    "nu": 0.01,
     "random_state": 0,
-    "strong_quantile": 0.0002,
 }
 CORRELATION = {"window_seconds": WINDOW, "min_layers": 2, "alpha": "auto", "mode": "tumbling"}
 

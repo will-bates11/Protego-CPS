@@ -132,7 +132,8 @@ def test_the_findings_of_the_other_sources_are_what_they_would_be_without_it(
     assert [(f["finding_id"], f["severity"], f["layers"]) for f in anomalies] == [
         (f["finding_id"], f["severity"], f["layers"]) for f in expected
     ]
-    assert len(expected) == 2
+    # Both attacks are among them: the comparison above is not of two empty lists.
+    assert {f["source_id"] for f in expected if f["severity"] == "high"} == {"plc-3", "plc-8"}
     assert sorted(f["layers"][0] for f in found if f["kind"] == SCORING_FAILED) == sorted(LAYERS)
 
 

@@ -53,10 +53,7 @@ def test_mock_mode_defaults():
     assert s.detection == {
         "detector": "deviation",
         "contamination": 0.0003,
-        "n_estimators": 200,
-        "nu": 0.01,
         "random_state": 42,
-        "strong_quantile": 0.0002,
     }
 
 
@@ -257,15 +254,31 @@ def test_the_obsolete_signing_secret_is_noted_but_not_kept():
 def test_detection_overrides():
     s = load(
         DB_MOCK="true",
-        DETECTOR="ONE_CLASS_SVM",
-        DETECTOR_CONTAMINATION="auto",
-        DETECTOR_NU="0.2",
-        DETECTOR_N_ESTIMATORS="50",
+        DETECTOR="DEVIATION",
+        DETECTOR_CONTAMINATION="0.002",
+        DETECTOR_RANDOM_STATE="7",
     )
-    assert s.detection["detector"] == "one_class_svm"
-    assert s.detection["contamination"] == "auto"
-    assert s.detection["nu"] == 0.2
-    assert s.detection["n_estimators"] == 50
+    assert s.detection == {"detector": "deviation", "contamination": 0.002, "random_state": 7}
+
+
+@pytest.mark.parametrize("detector", ["isolation_forest", "one_class_svm", "ONE_CLASS_SVM"])
+def test_a_removed_detector_is_refused_and_names_the_replacement(detector):
+    with pytest.raises(ConfigError) as e:
+        load(DB_MOCK="true", DETECTOR=detector)
+    message = str(e.value)
+    assert f"DETECTOR={detector.lower()} was removed" in message
+    assert "the only detector is deviation" in message and "retrain" in message
+
+
+def test_settings_of_the_removed_detectors_are_not_read():
+    # They had no effect on the deviation detector before either.
+    s = load(
+        DB_MOCK="true",
+        DETECTOR_NU="abc",
+        DETECTOR_N_ESTIMATORS="1",
+        DETECTOR_STRONG_QUANTILE="0.5",
+    )
+    assert set(s.detection) == {"detector", "contamination", "random_state"}
 
 
 @pytest.mark.parametrize(
@@ -275,8 +288,6 @@ def test_detection_overrides():
         ("DETECTOR_CONTAMINATION", "0"),
         ("DETECTOR_CONTAMINATION", "0.9"),
         ("DETECTOR_CONTAMINATION", "nan"),
-        ("DETECTOR_NU", "abc"),
-        ("DETECTOR_N_ESTIMATORS", "1"),
         ("INGEST_BATCH_SIZE", "0"),
         ("INGEST_FLUSH_SECONDS", "inf"),
         ("INGEST_MAX_PAST_SKEW_SECONDS", "-1"),
@@ -314,7 +325,6 @@ def test_ingestion_overrides():
         ("CORRELATION_MIN_LAYERS", "4"),
         ("CORRELATION_ALPHA", "0.9"),
         ("CORRELATION_ALPHA", "sometimes"),
-        ("DETECTOR_STRONG_QUANTILE", "0.5"),
     ],
 )
 def test_invalid_correlation_settings_rejected(name, value):
@@ -393,9 +403,7 @@ def test_invalid_status_and_alert_settings(name, value):
         load(DB_MOCK="true", **{name: value})
 
 
-def test_detector_defaults_follow_the_detector():
-    forest = load(DB_MOCK="true", DETECTOR="isolation_forest")
-    assert forest.detection["contamination"] == 0.01 and forest.correlation["alpha"] == "auto"
+def test_detector_defaults():
     deviation = load(DB_MOCK="true", DETECTOR_CONTAMINATION="", CORRELATION_ALPHA="")
     assert deviation.detection["contamination"] == 0.0003
     assert deviation.correlation["alpha"] == 1e-9
@@ -404,8 +412,8 @@ def test_detector_defaults_follow_the_detector():
         load(DB_MOCK="true", DETECTOR_CONTAMINATION="0.0000001")
     explicit = load(DB_MOCK="true", DETECTOR_CONTAMINATION="0.001", CORRELATION_ALPHA="auto")
     assert explicit.detection["contamination"] == 0.001 and explicit.correlation["alpha"] == "auto"
-    with pytest.raises(ConfigError, match="cannot be auto"):
-        load(DB_MOCK="true", DETECTOR="deviation", DETECTOR_CONTAMINATION="auto")
+    with pytest.raises(ConfigError, match="DETECTOR_CONTAMINATION must be a number"):
+        load(DB_MOCK="true", DETECTOR_CONTAMINATION="auto")
 
 
 def test_build_commit():
