@@ -46,7 +46,7 @@ earlier (the offset, 1 to `lookback`), on every field, exactly or within
 change from the one before; records that hold steady add nothing, so a
 source sitting still does not score. The highest score a source's training
 records reach, per offset and either way of matching, is its ceiling; in
-detection a run scoring more than twice it, and at least RUN_MARGIN more,
+detection a run scoring more than twice it, and more than RUN_MARGIN above it,
 is a replay, flagged like a repeat. The margin allows for detection seeing
 far more pairs of records than training did, so chance runs a little
 longer than training's. A

@@ -84,7 +84,7 @@ This starts:
 - The viewer (`protego-cps findings` and `protego-cps incidents`, one-off) as `protego_viewer`, only with `--profile view` (see "Viewing findings and incidents")
 
 Notes:
-- Compose refuses to start if `DB_PASSWORD` is missing from `.env`. `DB_USER` and `DB_PASSWORD` are the database owner's (a superuser in the postgres image) and only `db-init` uses them. Every other service connects as its own login role, with a random password that `db-init` writes into a volume only that service mounts (`db_password_ingest`, `db_password_detect`, `db_password_train`, `db_password_prune`, read-only in the service). To give a service a new password, remove its container, `db-init` and its volume, then start the stack again; `db-init` writes and sets a new one (for the detection service: `docker compose rm -sf protego-cps db-init && docker volume rm protego-cps_db_password_detect && docker compose up -d`).
+- Compose refuses to start if `DB_PASSWORD` is missing from `.env`. `DB_USER` and `DB_PASSWORD` are the database owner's (a superuser in the postgres image) and only `db-init` uses them. Every other service connects as its own login role, with a random password that `db-init` writes into a volume only that service mounts (`db_password_ingest`, `db_password_detect`, `db_password_train`, `db_password_prune`, `db_password_view`, read-only in the service). To give a service a new password, remove its container, `db-init` and its volume, then start the stack again; `db-init` writes and sets a new one (for the detection service: `docker compose rm -sf protego-cps db-init && docker volume rm protego-cps_db_password_detect && docker compose up -d`).
 - Only `db-init` applies migrations; the services run with `DB_AUTO_MIGRATE=false`. After an upgrade that adds migrations, `docker compose up -d` runs `db-init` first, then starts the services.
 - `scripts/check-compose-roles.sh` connects from each service's container with its own login, compares its privileges on every `cps_data` table with the expected ones, and checks what it may and may not do (for example, the detection service cannot add records or create tables, and the trainer cannot write findings). It exits 1 on any difference, including a privilege granted by hand; `db-init` removes such grants at the next start.
 - The private signing key lives in the `signing_key` volume, mounted only by `keygen` and the trainer; the detection service mounts only the public keys (`trusted_keys` volume, read-only) and refuses to start if given a private key. Back up the `signing_key` volume, or keep the key elsewhere and mount it into the trainer instead.
@@ -105,7 +105,7 @@ docker compose --env-file .env --env-file certs/tls.env \
   -f docker-compose.yml -f docker-compose.tls.yml up -d
 ```
 
-Every later compose command needs the same files: `ps`, `logs`, `exec`, `run --rm trainer` and `down` without them use the plain stack, so they report the wrong services or start containers without the TLS settings, which then cannot reach the broker. Rather than repeating the flags, set them once for the shell (`:` separates the compose files, `,` the environment files):
+Every later compose command needs the same files: `ps`, `logs`, `exec`, `run --rm trainer` and `down` without them use the plain stack, so they report the wrong services or start containers without the TLS settings, which then cannot reach the broker. Rather than repeating the flags, set them once for the shell (`:` separates the compose files, `;` on Windows; `,` the environment files):
 
 ```bash
 export COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml
@@ -133,7 +133,7 @@ What holds state, in named volumes that `docker compose down` keeps and `docker 
 | `stix_bundles` | STIX bundles, when `ALERT_STIX_DIR` is set |
 | `prometheus_data` | Prometheus' samples, with the monitoring override |
 
-Kafka keeps messages for its default retention of 7 days, so `kafka_data` does not grow without bound. Before this volume existed the broker's data was in the container itself and was lost whenever the container was removed (`docker compose down`, an image update, `--force-recreate`); an upgrade needs no step, the volume starts empty as the broker did then.
+Kafka keeps messages for its default retention of 7 days, so `kafka_data` does not grow without bound.
 
 PostgreSQL data lives in the `postgres18_data` volume; the name carries the major version so a volume from another major is never mounted by accident. A `postgres_data` volume left from an earlier version of this stack (PostgreSQL 15) is no longer used and can be removed with `docker volume rm protego-cps_postgres_data`.
 
@@ -165,7 +165,7 @@ createdb -U postgres -O cps_user cps_data
 protego-cps migrate
 ```
 
-`protego-cps detect` and `train` also apply pending migrations at startup unless `DB_AUTO_MIGRATE=false`. See "Schema migrations" below for running with a least-privilege database user.
+`protego-cps detect`, `ingest` and `train` also apply pending migrations at startup unless `DB_AUTO_MIGRATE=false`. See "Schema migrations" below for running with a least-privilege database user.
 
 #### 2. Kafka Setup
 
@@ -239,12 +239,17 @@ REM Create the model signing key pair
 protego-cps keygen --out keys --trust keys\trusted_keys.pem
 
 REM Start detection (MODEL_TRUSTED_KEYS_FILE) and the test data generator,
-REM then train once data has arrived, with the private key
+REM then train once data has arrived, with the private key. The first training
+REM needs normal data, so the generator injects no anomalies until then
+set GENERATOR_ANOMALY_RATE=0
 set MODEL_TRUSTED_KEYS_FILE=keys\trusted_keys.pem
 scripts\run_project.bat
 set MODEL_TRUSTED_KEYS_FILE=
 set MODEL_SIGNING_KEY_FILE=keys\model_signing_key.pem
 protego-cps train
+
+REM Then stop the generator in its window, and start it again with anomalies
+protego-cps-generate --anomaly-rate 0.01 --sources 3
 ```
 
 On Windows the private key file's permissions are not checked; restrict it to the training account with the file's security settings.
@@ -264,7 +269,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `DB_PASSWORD` | Database password. Required when `DB_MOCK` is false. Placeholder values such as `secure_password` or `changeme` are rejected. | none |
 | `DB_PASSWORD_FILE` | Path to a file containing the database password, as an alternative to `DB_PASSWORD` | none |
 | `DB_NAME` | Database name | cps_data |
-| `DB_AUTO_MIGRATE` | Apply pending schema migrations when `detect` or `train` starts | true |
+| `DB_AUTO_MIGRATE` | Apply pending schema migrations when `detect`, `ingest` or `train` starts | true |
 | `KAFKA_BOOTSTRAP_SERVERS` | Comma-separated `host:port` list | localhost:9092 |
 | `KAFKA_TOPIC_SENSOR` | Sensor data topic | sensor_data |
 | `KAFKA_TOPIC_NETWORK` | Network data topic | network_data |
@@ -298,7 +303,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `CORRELATION_LOOKBACK_WINDOWS` | Layers significant in a source's findings up to this many windows before or after a finding count towards its correlation and severity (0-100; 0 turns it off); see "Across windows" in [docs/DETECTION.md](docs/DETECTION.md) | 2 |
 | `DETECT_INTERVAL_SECONDS` | Seconds between detection cycles | 30 |
 | `DETECT_MAX_RECORDS` | Records scored per layer per cycle | 10000 |
-| `DETECT_MAX_NEW_SOURCES` | Source ids never seen before that are judged per correlation window, over all layers (0-100000; 0 judges every source). Records of further new ones are counted, not judged, and reported as one `source_flood` finding; see "Floods of new source ids" in [docs/DETECTION.md](docs/DETECTION.md) | 1000 |
+| `DETECT_MAX_NEW_SOURCES` | Source ids never seen before that are judged per correlation window and shard, over all layers (0-100000; 0 judges every source). Records of further new ones are counted, not judged, and reported as one `source_flood` finding; see "Floods of new source ids" in [docs/DETECTION.md](docs/DETECTION.md) | 1000 |
 | `MODEL_VERIFY_INTERVAL_SECONDS` | How often the detection service hashes the files of the models in use again, to notice one changed in place (0-86400; 0 checks only when a file's size or modification time changes); see "Model integrity" in [docs/DETECTION.md](docs/DETECTION.md) | 300 |
 | `DETECT_BACKLOG_MAX_SECONDS` | While catching up on stored records, how long windows may wait for their records to be scored before they close by the clock again; 0 always closes by the clock | 600 |
 | `DETECT_LEASE_SECONDS` | How long a detection instance's leases on its shards last without renewal (3-3600); it renews them every third of that. A dead instance's sources are taken over within this time (see "Several detection instances") | 30 |
@@ -314,7 +319,7 @@ Configuration is validated at startup. Invalid or missing values stop the proces
 | `STUCK_VALUE_FACTOR` | How many times its longest unchanged run in training a field's reading must hold for the detection service to flag it as stuck (1-1000), or 0 to leave the check off. `protego-cps train` learns the runs with every model, so turning it on needs no retraining. See "Stuck values" in [docs/DETECTION.md](docs/DETECTION.md) | 0 |
 | `SILENCE_WINDOWS` | Correlation windows a source must send nothing in a layer, while records keep arriving from other sources or its other layers, to be reported silent (0-1000; 0 turns it off); see "Sources that go silent" in [docs/DETECTION.md](docs/DETECTION.md) | 2 |
 | `FEED_LOSS_WINDOWS` | Correlation windows without any new record of a layer, after it has had some, before the feed of the whole layer is reported lost (0-10000; 0 turns it off); see "Whole layers that stop" in [docs/DETECTION.md](docs/DETECTION.md) | 3 |
-| `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service); 0 keeps everything | 0 |
+| `RETENTION_DAYS` | Delete records and findings older than this many days (hourly, from the detection service; with compose, from the `pruner` service, `--profile retention`); 0 keeps everything | 0 |
 | `STATUS_BIND` | Address for the status endpoints, or `facing:NAME`: the local address the host would use to reach NAME, which is its address on the network it shares with NAME (see "Monitoring") | 127.0.0.1 |
 | `STATUS_PORT` | Port for the status endpoints; 0 disables them | 8000 |
 | `ALERT_TOPIC` | Kafka topic for alerts; empty disables publishing | none (compose: cps_alerts) |
@@ -435,7 +440,7 @@ An anomaly that lasts many windows produces a finding per window. So that an ope
 
 Only a finding that opens an incident, or that raises the incident's severity or makes it correlated, is alerted on, whether it does so when it is stored or in a later revision. The other findings are stored in full, with `alert_revision` empty, and are not alerted on. Incidents are stored in the same transaction as the findings and the checkpoint, so a restart in the middle of an incident continues it without a second alert.
 
-Late findings, from records that arrive late or from catching up on a backlog, join the incident they reach in time, which may then start earlier or end later. A late finding that falls between two incidents joins the earlier one; incidents are never merged, since both may already have been alerted on. An incident has no explicit end: it is over once no finding has joined it for the gap. Findings stored before this version belong to no incident and keep alerting per finding, so an incident running across the upgrade may alert once more. `ALERT_INCIDENT_GAP_WINDOWS=off` restores alerting on every finding.
+Late findings, from records that arrive late or from catching up on a backlog, join the incident they reach in time, which may then start earlier or end later. A late finding that falls between two incidents joins the earlier one; incidents are never merged, since both may already have been alerted on. An incident has no explicit end: it is over once no finding has joined it for the gap. Findings stored before incidents existed belong to no incident and keep alerting per finding, so an incident running across the upgrade may alert once more. `ALERT_INCIDENT_GAP_WINDOWS=off` restores alerting on every finding.
 
 The false alarm episodes reported by `protego-cps evaluate --dataset` are incidents with the default gap, grouped by the same code (`protego_cps.incidents`), so they are the alerts an operator would receive.
 
@@ -494,6 +499,7 @@ Metrics (all prefixed `protego_`):
 | `model_file_altered` | layer | Model files in use that no longer match their signed manifest on disk (see "Model integrity" in [docs/DETECTION.md](docs/DETECTION.md)): alert on it; the next restart would leave the layer without a model |
 | `records_scored_total`, `record_anomalies_total` | layer | Per-record anomaly rate |
 | `sources_outside_training` | layer | Sources warned about for running outside their model's training range now (see "Outside the training range" in [docs/DETECTION.md](docs/DETECTION.md)) |
+| `records_unscored_total` | layer | Records no loaded model can score: their device class has its own fields and no model, or the layer has no shared model |
 | `records_outside_training_total` | layer | Records with a reading outside the range of their model's training data, for every model (see "Outside the training range" in [docs/DETECTION.md](docs/DETECTION.md)); retrain on data that covers the new operation when its share keeps rising |
 | `relation_outside_records_total` | layer | Records with readings outside a relation model's training regime, whose relation errors were reduced by what those readings can explain (see "Outside the training regime" in [docs/DETECTION.md](docs/DETECTION.md)) |
 | `relation_rounded_records_total` | layer | Records that relation models saw reported with fewer decimals than in training (see "Relations between tags" in [docs/DETECTION.md](docs/DETECTION.md)); retrain when it keeps rising |
@@ -557,7 +563,9 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
   "model_runs": {"sensor": "3f6c1e..."},
   "incident_id": "9a40d2...",
   "alert_reason": "opened",
-  "feed_id": null
+  "feed_id": null,
+  "flood": null,
+  "unscored": null
 }
 ```
 
@@ -571,7 +579,7 @@ Alert format (`schema` is `protego-cps.alert.v1`; fields may be added within v1,
 
 Times are UTC. All findings, including those below `ALERT_MIN_SEVERITY` and those not alerted on, are stored in `cps_data.anomalies` with the same fields in `anomaly_details`; incidents are in `cps_data.incidents`.
 
-The same alerts can also go to a SIEM over syslog and to a threat-intelligence platform as STIX 2.1, below. Each destination is a further exporter over the same stored alerts, with its own delivery records (`exporter` `syslog` or `stix`): each gets the at-least-once delivery, ordering, backoff, `ALERT_MAX_AGE_HOURS` expiry and per-exporter metrics described above, and a slow or unreachable destination never holds back another, or detection. `ALERT_MIN_SEVERITY` applies to all of them, and each exports only alertable findings: those that open or escalate an incident, and feed events.
+The same alerts can also go to a SIEM over syslog and to a threat-intelligence platform as STIX 2.1, below. Each destination is a further exporter over the same stored alerts, with its own delivery records (`exporter` `syslog` or `stix`): each gets the at-least-once delivery, ordering, backoff, `ALERT_MAX_AGE_HOURS` expiry and per-exporter metrics described above, and a slow or unreachable destination never holds back another, or detection. `ALERT_MIN_SEVERITY` applies to all of them, and each exports only alertable findings: those that open or escalate an incident, feed events, source floods and records that could not be scored.
 
 ### Viewing findings and incidents
 
@@ -624,7 +632,7 @@ ORDER BY last_window_end DESC
 LIMIT 20;
 ```
 
-`SELECT jsonb_pretty(anomaly_details) FROM cps_data.anomalies WHERE finding_id = '...'` shows one finding in full: the fields of the alert format below, including the per-layer counts and the ids of its anomalous records. Outside compose, connect as a role that can read findings (`protego_detect`'s members can; see "Database roles") and keep the session read-only the same way.
+`SELECT jsonb_pretty(anomaly_details) FROM cps_data.anomalies WHERE finding_id = '...'` shows one finding in full: the fields of the alert format above (see "Alerts"), including the per-layer counts and the ids of its anomalous records. Outside compose, connect as a role that can read findings (`protego_detect`'s members can; see "Database roles") and keep the session read-only the same way.
 
 The alerts published to the alert topic (`ALERT_TOPIC`, `cps_alerts` in compose), from the first one on, keyed by source; it waits for new ones until stopped with Ctrl-C:
 
@@ -657,12 +665,12 @@ CEF is the contract with SIEM content:
 | externalId | `finding_id` |
 | cat | `correlated`, `single-layer`, `feed` for feed events, `flood` for a source flood, or `scoring` for records that could not be scored |
 | cn1 / cn1Label | revision / `revision` |
-| cs1 / cs1Label | `source_id` (empty for feed events) / `sourceId` |
+| cs1 / cs1Label | `source_id` (empty for findings that are not about one source) / `sourceId` |
 | cs2 / cs2Label | layers, comma-separated / `layers` |
 | cs3 / cs3Label | device class, or empty / `deviceClass` |
 | cs4 / cs4Label | correlation mode / `correlationMode` |
 | cs5 / cs5Label | `incident_id` / `incidentId`: group a source's alerts as one episode on it |
-| cs6 / cs6Label | `alert_reason` / `alertReason` (`opened` or `escalated`, or for feed events their kind) |
+| cs6 / cs6Label | `alert_reason` / `alertReason` (`opened` or `escalated`, or, for feed events, source floods and records that could not be scored, their kind) |
 | dvchost | the Protego host (`ALERT_SYSLOG_HOSTNAME`) |
 | msg | one line: severity, source, layers and window; for feed events, since when no records have arrived |
 
@@ -706,7 +714,7 @@ services:
 
 The database schema is defined by numbered SQL migrations shipped with the application (`src/protego_cps/storage/migrations/`). `protego-cps migrate` applies any that are missing and records them in `cps_data.schema_migrations`. One process at a time applies migrations, holding a PostgreSQL advisory lock for the whole run while the others wait for it, so services starting at the same time apply each migration exactly once. Each migration runs in its own transaction, except one whose first line is `-- protego: no-transaction` (0008), which runs statement by statement so that it can build indexes concurrently, without blocking writes; each of its statements can run again if the migration stops part way, and an index left invalid by a failed build is built again. Databases created by the earlier `database_setup.sql` script are adopted: the baseline migration only creates what is missing.
 
-By default `protego-cps detect` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, use the database roles below, set `DB_AUTO_MIGRATE=false` for the services, and run `protego-cps migrate` as the migrator during deployments.
+By default `protego-cps detect`, `ingest` and `train` run the migrations at startup, which needs a user allowed to change the schema. For least privilege, use the database roles below, set `DB_AUTO_MIGRATE=false` for the services, and run `protego-cps migrate` as the migrator during deployments.
 
 ### Database roles
 
@@ -760,7 +768,7 @@ scripts/check-compose-roles.sh
 
 ## Retention
 
-`protego-cps prune --days N` deletes records and findings older than N days. With `RETENTION_DAYS` set, the detection service does the same once an hour. By default data is kept forever.
+`protego-cps prune --days N` deletes records and findings older than N days. With `RETENTION_DAYS` set, the detection service does the same once an hour (with compose, the `pruner` service, `--profile retention`). By default data is kept forever.
 
 ## Ingestion and storage
 
@@ -768,7 +776,7 @@ Each layer's consumer reads messages in batches of up to `INGEST_BATCH_SIZE`, st
 
 Each record's measurements are stored as a JSON object in the `measurements` column (migration 0003 copied existing rows into it; the older fixed columns are no longer written). Reading a configured field that a record lacks, or that is not a number, gives a missing value, which models impute.
 
-Ingestion accepts any finite number. No reading is taken to be larger than 1e30 in magnitude, far beyond any physical quantity or 64-bit counter: models score a reading beyond it as 1e30, so the record is anomalous and its source gets a finding, and `protego-cps train` leaves such records out with a warning naming their sources (verifying a model selects the same records). Before #126 a reading of magnitude 1e155 or more overflowed a feature and stopped the detection service, and every instance that took its sources over, until the record was deleted. Physical limits per field (see "Physical limits" in [docs/DETECTION.md](docs/DETECTION.md)) are the tighter, per-plant bound.
+Ingestion accepts any finite number. No reading is taken to be larger than 1e30 in magnitude, far beyond any physical quantity or 64-bit counter: models score a reading beyond it as 1e30, so the record is anomalous and its source gets a finding, and `protego-cps train` leaves such records out with a warning naming their sources (verifying a model selects the same records). Physical limits per field (see "Physical limits" in [docs/DETECTION.md](docs/DETECTION.md)) are the tighter, per-plant bound.
 
 Records keep the Kafka message timestamp as their event time. Timestamps are set by producers, a wrong clock or an attacker can set any value, so a timestamp more than five minutes after ingestion, or more than `INGEST_MAX_PAST_SKEW_SECONDS` (default one day) before it, is replaced with the ingest time. The record is kept and detected, at the time it arrived: a record stamped a month back would otherwise be correlated in a window a month ago, joining whatever incident was open then instead of raising a current one, and could be pruned by `RETENTION_DAYS` at once. The stored Kafka timestamp keeps the producer's value. `protego_event_times_replaced_total{layer, reason}` counts the replaced times (`past` or `future`), and each batch with any logs one warning with the counts. `protego_records_late_total{layer}` counts the records kept with an event time more than one correlation window before ingestion, which arrive after their window would normally have closed and are correlated as revisions: a share that keeps rising points to a producer holding records back or with a clock running behind. Records held back for less than the limit keep their event time, so an outage of a gateway that buffers its data does not move it, as long as it reconnects within the limit.
 
@@ -984,12 +992,15 @@ All together, with `COMPOSE_FILE` in `.env` so that every compose command uses t
 
 ```bash
 COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml:docker-compose.monitoring.yml:docker-compose.bridge.yml:docker-compose.bridge.tls.yml:docker-compose.bridge.monitoring.yml
-COMPOSE_ENV_FILES=.env,certs/tls.env
+```
+
+and the environment files in the shell, since Compose does not read `COMPOSE_ENV_FILES` from `.env`:
+
+```bash
+export COMPOSE_ENV_FILES=.env,certs/tls.env
 ```
 
 Checked on a running stack against an Eclipse Mosquitto broker with TLS and a password: without the other overrides, five published messages were stored as records of five sources and the bridge was healthy; with the TLS and monitoring overrides together, the records were stored over SASL_SSL and Prometheus scraped the bridge.
-
-Not supported yet: one reading per message (a topic per tag, which needs combining several messages into one record) and Sparkplug B payloads (#117).
 
 ### OPC UA
 
@@ -1009,6 +1020,7 @@ There is no OPC UA bridge yet (#113). The client library it would use, `asyncua`
 The bridge needs no extra and is in the default image. In a container, mount the mapping (and in passive mode Zeek's log directory) read-only:
 
 ```bash
+docker build -t protego-cps .
 docker run -d --name modbus-bridge --read-only --cap-drop ALL --security-opt no-new-privileges \
   -e DB_MOCK=true -e LOG_FILE= -e KAFKA_BOOTSTRAP_SERVERS=kafka.example:9092 -e STATUS_PORT=8080 \
   -v /opt/protego/modbus.json:/app/bridge/mapping.json:ro \
@@ -1036,7 +1048,7 @@ There is no compose override for it: where it runs depends on where Zeek runs, u
 }
 ```
 
-Each entry of `devices` makes the records of one source and layer from one table of one Modbus server (`server`, `port`, default 502) and unit (`unit`, default 1):
+The same mapping is in `examples/modbus-bridge/mapping.json`. Each entry of `devices` makes the records of one source and layer from one table of one Modbus server (`server`, `port`, default 502) and unit (`unit`, default 1):
 
 | `table` | Function code read | Field types |
 |---|---|---|
@@ -1052,7 +1064,7 @@ Each entry of `devices` makes the records of one source and layer from one table
 - `kafka_topic` sends the entry's records to that topic instead of the layer's (see "Binding sources to producers").
 - A source has one entry per layer. An entry's fields must be every field of the layer (ingestion rejects a record with a field missing) and must lie within 125 registers, or 2,000 coils, which is the most one Modbus read returns.
 
-**One record comes from one read.** The bridge never puts values read at different times into one record, and never repeats a register that was not read again: repeating the last value would hide a frozen or silenced device from the stuck-value, replay and silence checks. The cost is the limit above. In passive mode it also means the plant's master must read an entry's registers in one request: a read that holds only part of an entry's block makes no record (and is not an error, since most traffic on the wire is someone else's). If the master reads a device's values in several requests, map each request's block as its own source, or use polling. Combining reads into one record is the same question as one reading per MQTT message (#117) and is not built.
+**One record comes from one read.** The bridge never puts values read at different times into one record, and never repeats a register that was not read again: repeating the last value would hide a frozen or silenced device from the stuck-value, replay and silence checks. The cost is the limit above. In passive mode it also means the plant's master must read an entry's registers in one request: a read that holds only part of an entry's block makes no record (and is not an error, since most traffic on the wire is someone else's). If the master reads a device's values in several requests, map each request's block as its own source, or use polling. The bridge does not combine several reads into one record.
 
 A reading that cannot become a record is counted in `protego_bridge_messages_total{bridge="modbus", outcome}` and logged without its contents. Status endpoints: `/readyz` is ready while the bridge is reading its source (`zeek_log`: the log file is open; or `modbus_servers`: every polled server answered its last read) and its Kafka producer is started. `protego_bridge_connected{bridge="modbus"}`, `protego_bridge_connect_failures_total{bridge="modbus", reason}` and `protego_bridge_last_produced_timestamp_seconds{bridge="modbus"}` are as for the MQTT bridge; alert when the last one gets old, which in passive mode is also what shows that Zeek stopped or the master stopped reading.
 
@@ -1074,7 +1086,7 @@ zeek -i eth1 docs/zeek/protego-modbus.zeek
 {"ts":1795630910.82502,"uid":"CO92aGNXSqFgJJrqj","server":"10.20.0.11","server_port":502,"unit":1,"func":3,"address":100,"quantity":4,"values":[16804,0,235,65535]}
 ```
 
-- `zeek_log` is the absolute path of that file as the bridge sees it. With ZeekControl that is `<logdir>/current/protego_modbus.log`; mount the directory read-only into the bridge's container. `server` in the mapping is the device's IP address as it appears on the monitored network.
+- `zeek_log` is the absolute path of that file as the bridge sees it. With ZeekControl that is `<logdir>/current/protego_modbus.log`; mount the directory read-only into the bridge's container. ZeekControl usually makes `current` a link into its spool directory (`ls -l` shows where): mount that directory too, at the path the link names. `server` in the mapping is the device's IP address as it appears on the monitored network.
 - The bridge starts at the end of the file and follows it, through Zeek's log rotation (the file renamed and a new one started) and truncation; a file that appears after the bridge started is read from its beginning.
 - **Restarts.** With `state_file` (an absolute path outside the log directory, on storage that outlives the container, such as the `modbus_state` volume above) the bridge saves where it is in the log, and a restart goes on from there, so readings logged while it was stopped are not lost. Without it a restart begins at the end of the file.
   - Readings older than `catch_up_seconds` (3600 by default, 1 to 86400) are skipped, counted as `too_old` and reported once in the log. The bound applies only to what was logged while the bridge was stopped. Keep it below `INGEST_MAX_PAST_SKEW_SECONDS`, beyond which ingestion replaces the event time.
@@ -1133,7 +1145,7 @@ Poll a historian, a data concentrator or a gateway that mirrors the registers ra
    | 1000 x 12 | 37,300 | 23,300 | 0.49 s | 1.3 s |
    | 3000 x 5 | 26,400 | 18,000 | 0.84 s | 1.6 s |
 
-   The table was measured again on 2026-11-25, after the changes of #127 and #111 made detection several times faster with many sources; the first measurement (#41) had one service at 19.7 s and one instance at 9.5 s per cycle for 3000 x 5. Each shard's detection pays a fixed cost per cycle (about 20 ms per layer for a shard with records, spread over deriving the features, the checks and counting per window, each a few pandas calls on a small frame), so a single instance spends 0.3 to 0.9 s more per cycle than one service did. When the number of shards was chosen that cost was about twice as high and reached 4 to 8 s per cycle with 64 shards, which is why there are 16 (changing the number is #111). A cycle's time grows with the number of sources more than with the number of records, so many sources sending little cost more than few sources sending much. At the default `DETECT_INTERVAL_SECONDS` of 30, one instance scored 3,000 sources sending 5 records a minute per layer in 1.6 s per 60-second window; larger numbers were not measured. Each further instance takes a share of the shards. Sliding windows cost about 15 to 20% more at 1,000 sources and more (one service), and history features (`delta`, `rolling_mean`, `rolling_std`) and device classes 10% or less; in the smaller cases each varied by up to about 20%, within the noise of cycles under half a second. Peak memory stayed below 0.6 GB. Cycles longer than `DETECT_INTERVAL_SECONDS` delay findings. Source ids never seen before cost more than known ones, and a producer allowed on a layer's topic can send as many as it likes unless `SOURCE_TOPICS_FILE` binds the sources to topics (see "Binding sources to producers"); `DETECT_MAX_NEW_SOURCES` bounds what they cost detection (see "Floods of new source ids" in [docs/DETECTION.md](docs/DETECTION.md)). Measured in memory with `--flood N` (20 sources sending as usual, then N new source ids in one window with one record per layer each, every one anomalous in every layer; one service, at the default limit of 1,000): 30,000 new ids took 0.8 s to pass, 300,000 took 7 s and 1,000,000 took 52 s, each as 1,000 findings for the admitted sources and one `source_flood` finding, with the following windows back to their usual time; what remains is reading and counting the refused records. Detection's resident memory rose by 9, 22 and 36 MB at its peak while doing so (89 MB for 30,000 without the limit). Without the limit (`--max-new-sources 0`) 30,000 took 13 s over two windows and 300,000 about 300 s, one finding per id (about 220 s for 30,000 before #127's changes). What detection remembers is bounded: per source, 10,000 sources per layer and shard for history, replay, silence and range tracking, the longest unseen dropped first; 20,000 known source ids per shard, as 8-byte digests; and during a flood up to 100,000 digests of refused ids, to count them. The figures depend on the host; measure on yours with `DB_MOCK=true python scripts/benchmark_detection.py [--sharded]` (in memory) or with `--postgres` and `TEST_DB_*` set (this drops and recreates the `cps_data` schema of that database, so use a scratch one).
+   The table was measured on 2026-11-25. Each shard's detection pays a fixed cost per cycle (about 20 ms per layer for a shard with records, spread over deriving the features, the checks and counting per window, each a few pandas calls on a small frame), so a single instance spends 0.3 to 0.9 s more per cycle than one service did. That cost grows with the number of shards, which is why there are 16; the number is fixed. A cycle's time grows with the number of sources more than with the number of records, so many sources sending little cost more than few sources sending much. At the default `DETECT_INTERVAL_SECONDS` of 30, one instance scored 3,000 sources sending 5 records a minute per layer in 1.6 s per 60-second window; larger numbers were not measured. Each further instance takes a share of the shards. Sliding windows cost about 15 to 20% more at 1,000 sources and more (one service), and history features (`delta`, `rolling_mean`, `rolling_std`) and device classes 10% or less; in the smaller cases each varied by up to about 20%, within the noise of cycles under half a second. Peak memory stayed below 0.6 GB. Cycles longer than `DETECT_INTERVAL_SECONDS` delay findings. Source ids never seen before cost more than known ones, and a producer allowed on a layer's topic can send as many as it likes unless `SOURCE_TOPICS_FILE` binds the sources to topics (see "Binding sources to producers"); `DETECT_MAX_NEW_SOURCES` bounds what they cost detection (see "Floods of new source ids" in [docs/DETECTION.md](docs/DETECTION.md)). Measured in memory with `--flood N` (20 sources sending as usual, then N new source ids in one window with one record per layer each, every one anomalous in every layer; one service, at the default limit of 1,000): 30,000 new ids took 0.8 s to pass, 300,000 took 7 s and 1,000,000 took 52 s, each as 1,000 findings for the admitted sources and one `source_flood` finding, with the following windows back to their usual time; what remains is reading and counting the refused records. Detection's resident memory rose by 9, 22 and 36 MB at its peak while doing so (89 MB for 30,000 without the limit). Without the limit (`--max-new-sources 0`) 30,000 took 13 s over two windows and 300,000 about 300 s, one finding per id. What detection remembers is bounded: per source, 10,000 sources per layer and shard for history, replay, silence and range tracking, the longest unseen dropped first; 20,000 known source ids per shard, as 8-byte digests; and during a flood up to 100,000 digests of refused ids, to count them. The figures depend on the host; measure on yours with `DB_MOCK=true python scripts/benchmark_detection.py [--sharded]` (in memory) or with `--postgres` and `TEST_DB_*` set (this drops and recreates the `cps_data` schema of that database, so use a scratch one).
 3. **Ingestion throughput**: run ingestion separately from detection. Start the detection instance with `protego-cps detect --no-ingest` and one or more `protego-cps ingest` processes (see "Running ingestion separately"). Ingestion processes share the consumer group, so Kafka divides each topic's partitions between them: give each topic at least as many partitions as processes consuming it, since processes beyond the partition count stay idle. Raising `INGEST_BATCH_SIZE` also increases throughput.
 4. **Kafka**: run at least three brokers with replication for fault tolerance. The consumers use one consumer group, so multiple partitions per topic are consumed correctly.
 5. **PostgreSQL**: use a replicated primary with backups (see "Backup"), and set `RETENTION_DAYS` so tables do not grow without bound.
@@ -1163,7 +1175,7 @@ docker compose logs -f protego-cps
 
 ## Troubleshooting
 
-When reporting a problem, include the version: every command prints it with `--version`, without needing any configuration (`protego-cps --version`, and the same for `protego-cps-health`, `protego-cps-validate`, `protego-cps-generate` and `protego-cps-bridge`). In the image it also names the commit the image was built from, for example `protego-cps 0.1.0 (commit 0123abcd)`.
+When reporting a problem, include the version: every command prints it with `--version`, without needing any configuration (`protego-cps --version`, and the same for `protego-cps-health`, `protego-cps-validate`, `protego-cps-generate` and `protego-cps-bridge`). In an image built with the `PROTEGO_BUILD_COMMIT` build argument, as `make docker` does, it also names the commit, for example `protego-cps 0.1.0 (commit 0123abcd)`.
 
 ### A command exits immediately with "Configuration error"
 
@@ -1181,7 +1193,7 @@ The message names the variable that is missing or invalid (exit status 2). Secre
 
 ### A service restarts over and over with "could not start: cannot use the database"
 
-`Ingestion service could not start: cannot use the database 'cps_data' at postgres:5432 as 'protego_ingest': ...` (or `Detection service ...`) is logged once per attempt, and the service exits with status 1 for its supervisor to restart it: the database was unreachable or refused the login while the service started. The line names the host, port and user, never the password, followed by the driver's reason (connection refused, a host name that does not resolve, authentication failed). The services start by themselves once the database accepts them, and records waiting in Kafka are stored then. When the database is lost while a service is running, the line is `Ingestion service failed: OperationalError: ...` instead, with the same exit and restart.
+`Ingestion service could not start: cannot use the database 'cps_data' at postgres:5432 as 'protego_ingester': ...` (or `Detection service ...`) is logged once per attempt, and the service exits with status 1 for its supervisor to restart it: the database was unreachable or refused the login while the service started. The line names the host, port and user, never the password, followed by the driver's reason (connection refused, a host name that does not resolve, authentication failed). The services start by themselves once the database accepts them, and records waiting in Kafka are stored then. When the database is lost while a service is running, the line is `Ingestion service failed: OperationalError: ...` instead, with the same exit and restart.
 
 ### Training fails with "Not enough records"
 
@@ -1199,7 +1211,7 @@ Check the per-layer false positive rate (`protego_record_anomalies_total` divide
 
 ### High memory usage
 
-Lower `DETECT_MAX_RECORDS` and `INGEST_BATCH_SIZE`, or `TRAIN_MAX_RECORDS` for training. In mock mode, lower `MOCK_MAX_ROWS`.
+Lower `DETECT_MAX_RECORDS` and `INGEST_BATCH_SIZE`, or `TRAIN_MAX_RECORDS` for training. With compose, set them in a `docker-compose.override.yml`; the stack does not pass them from `.env`. In mock mode, lower `MOCK_MAX_ROWS`.
 
 ## Maintenance
 
@@ -1223,18 +1235,20 @@ docker run --rm -v protego-cps_signing_key:/keys:ro -v "$PWD":/backup alpine:3 \
 A new major version cannot start on a data directory written by an older one, and Dependabot is configured not to propose major upgrades for this reason. The schema is recreated by the application's migrations on a new volume, so only the data needs to move:
 
 ```bash
-# 1. Dump the application data from the running database
-docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --data-only --schema=cps_data --exclude-table-data=cps_data.schema_migrations' > cps_data_backup.sql
+# 1. Dump the application data from the running database, without what the
+#    migrations and the running detection instances write themselves
+docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --data-only --schema=cps_data --exclude-table-data=cps_data.schema_migrations --exclude-table-data=cps_data.detection_leases --exclude-table-data=cps_data.detection_instances' > cps_data_backup.sql
 
 # 2. Stop the stack, then in docker-compose.yml pin the new image (version and
 #    digest) and rename the volume, for example postgres18_data -> postgres19_data
 docker compose down
 
-# 3. Start PostgreSQL alone and create the schema on the new volume
+# 3. Start PostgreSQL alone; db-init waits until it is healthy, then creates
+#    the schema, the roles and the service logins on the new volume
 docker compose up -d postgres
-docker compose run --rm --no-deps protego-cps protego-cps migrate
+docker compose run --rm db-init
 
-# 4. Once it reports healthy, load the data
+# 4. Load the data
 docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < cps_data_backup.sql
 
 # 5. Check row counts, then start the rest of the stack. Keep the old volume
@@ -1255,7 +1269,7 @@ git pull origin main
 # Update dependencies (manual install); the image uses requirements.txt
 pip install --upgrade .
 # To move the image's pinned dependencies forward, run `make lock-upgrade`,
-# then the full gate (`make ci`), and commit requirements.txt
+# then the full gate (`make ci`), and commit requirements.txt and requirements-mqtt.txt
 
 # Restart services (Docker)
 docker compose down

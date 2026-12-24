@@ -17,8 +17,8 @@ Within a window a layer is significant when either:
   false positives is at most alpha. The default of 1e-9 needs a deviation
   that persists over several records. With alpha "auto" (alpha = p) the
   count must be at least as surprising as a single false positive, so one
-  anomalous record in a sparse window is significant while a busy window
-  of 60 records needs about four; or
+  anomalous record is significant in a window that holds no other, while a
+  window of 5 to 60 records needs two at the default rate; or
 - one of its records scores at or below the layer's strong-anomaly
   threshold, so a single severe anomaly is not lost in a busy window.
 

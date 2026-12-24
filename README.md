@@ -21,7 +21,7 @@ Measured detection on public datasets, with false alarm rates and what is missed
 2. **Training** (`protego-cps train`): fits one scikit-learn pipeline per layer (feature derivation, imputation, optional relations between tags, robust scaling, detector) on recent records and saves it as a signed model.
 3. **Detection** (`protego-cps detect`): continuously scores newly stored records with the current models. The sources are divided into 16 shards; each running instance detects the shards it holds leases on, and the instances divide them between themselves as they start and stop.
 4. **Correlation**: groups each source's anomalies into time windows (fixed by default, or sliding). A layer counts in a window when it has more anomalies than its false positive rate explains, or one very strong anomaly; findings are graded by how many layers count and stored in `cps_data.anomalies`. A source's findings close together in time form one incident, which is alerted on when it opens and when it escalates, rather than once per window; alerts are optionally published to Kafka, sent to a SIEM over syslog (CEF), or exported as STIX 2.1 incidents.
-5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios, on public CPS datasets (HAI, BATADAL, SKAB, Tennessee Eastman, InTaSet, SWaT, WADI), and under attacks on the detector and the pipeline themselves (`--adversarial`: poisoned training, replay, manipulated timestamps, spoofed sources, spread or weak attacks, a silenced layer, duplicated and reordered messages).
+5. **Evaluation** (`protego-cps evaluate`): measures detection quality on synthetic labelled attack scenarios, on public CPS datasets (HAI, BATADAL, SKAB, Tennessee Eastman, InTaSet, SWaT, WADI), and under attacks on the detector and the pipeline themselves (`--adversarial`: poisoned training, replay, manipulated timestamps, spoofed sources, spread or weak attacks, a silenced layer, duplicated and reordered messages, extreme readings, floods of invented sources).
 
 ## Quick Start
 
@@ -70,13 +70,13 @@ docker compose up -d
 docker compose logs -f protego-cps
 ```
 
-Then train once enough data has been ingested: `docker compose --profile train run --rm trainer`. The detection service picks up the models automatically. `docker compose --profile view run --rm view findings` shows what it finds (read-only; see "Viewing findings and incidents" in DEPLOYMENT.md, with the queries and an alert topic consumer).
+Then train once enough data has been ingested: `docker compose --profile train run --rm trainer`. The detection service picks up the models automatically. `docker compose --profile view run --rm view findings` shows what it finds (read-only; see "Viewing findings and incidents" in [DEPLOYMENT.md](DEPLOYMENT.md), with the queries and an alert topic consumer).
 
 For a first run on synthetic data, from a clone to a first finding, follow [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md). **See [DEPLOYMENT.md](DEPLOYMENT.md) for comprehensive production deployment instructions**, [docs/DETECTION.md](docs/DETECTION.md) for the models and checks, and [docs/EVALUATION.md](docs/EVALUATION.md) for how detection is measured.
 
 ## Directory Structure
 ```
-.github/                  # CI workflow and Dependabot configuration
+.github/                  # CI and image scan workflows, Dependabot configuration
 src/protego_cps/
     config/               # Configuration from environment variables
     ingestion/            # Kafka consumers and message validation
@@ -90,16 +90,21 @@ src/protego_cps/
     layers.py             # Layer names and fields
     feature_config.py     # FEATURES_FILE parsing and validation
     device_classes.py     # DEVICE_CLASSES_FILE parsing and source matching
+    source_topics.py      # SOURCE_TOPICS_FILE: which topics may carry which sources
     findings.py           # Finding identity and merging of revisions
     incidents.py          # Grouping findings into incidents
     model_format.py       # skops model files and the allowed types
     model_signing.py      # Ed25519 manifest signing and verification
+    provenance.py         # Which data, code and configuration produced a model
     kafka_client.py       # Kafka consumer and producer construction (TLS, SASL)
+    kafka_log.py          # Log levels of the Kafka client's missing-topic messages
     metrics.py            # Prometheus metrics
     status_server.py      # /healthz, /readyz and /metrics
     synthetic.py          # Synthetic data and attack scenarios
     logging_setup.py      # Logging configuration
 scripts/                  # Windows setup scripts, development TLS certificates, compose role check, evaluation inputs
+monitoring/               # Prometheus configuration for the monitoring override
+security/                 # Accepted image scan findings, each with a reason and an expiry date
 examples/                 # Bridge mapping examples; invariant files for the evaluation (experimental)
 tests/                    # Test suite
 Dockerfile                # Container image
@@ -107,13 +112,21 @@ Dockerfile.dev            # Development image for `make check-container`
 docker-compose.yml        # Kafka, PostgreSQL and the application
 docker-compose.tls.yml    # Override enabling Kafka TLS and SCRAM authentication
 docker-compose.direct.yml # Override for a single site without Kafka
+docker-compose.monitoring.yml # Override adding Prometheus
+docker-compose.bridge*.yml # Overrides adding the MQTT bridge, also with TLS, monitoring or without Kafka
 requirements.txt          # Hash-pinned lock used by the image (generated)
+requirements-mqtt.txt     # The same with the MQTT bridge's extra, for the bridge image (generated)
 Makefile                  # Local validation gate
 DEPLOYMENT.md             # Deployment and operations guide
 docs/GETTING_STARTED.md   # From a clone to a first finding
 docs/DETECTION.md         # Models, features, device classes, correlation, model signing
 docs/EVALUATION.md        # How detection is measured: public datasets, own records, adversarial
 docs/RESULTS.md           # Detection results on public datasets
+docs/stix/                # Schemas of the STIX extensions in exported incidents
+docs/zeek/                # Zeek script that writes the log the Modbus bridge reads
+CONTRIBUTING.md           # Development workflow
+SECURITY.md               # Reporting vulnerabilities, supported versions, security notes
+CHANGELOG.md              # Notable changes per release
 ```
 
 ## Commands
@@ -132,19 +145,19 @@ Installing the package from its repository, as in "Quick Start", provides the co
 | `protego-cps findings` | Show the latest findings, read-only, as a table or in the alert format (`--json`); `--limit`, `--since`, `--min-severity`, `--source` and `--kind` filter them |
 | `protego-cps incidents` | Show the latest incidents, read-only; same filters but `--kind` |
 | `protego-cps demo` | Self-contained demonstration on synthetic data (`DB_MOCK=true`) |
-| `protego-cps evaluate` | Measure detection quality on synthetic labelled data, or on a public dataset, and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features, `--adversarial` runs scenarios in which an attacker targets the detector or the pipeline (`--scenario` selects them), `--dataset hai\|batadal\|skab\|tep\|intaset\|swat\|wadi` evaluates on a public CPS dataset (`--config` runs only some of its configurations) |
+| `protego-cps evaluate` | Measure detection quality on synthetic labelled data, or on a public dataset, and print a JSON report; `--device-classes` compares shared and per-class models, `--windowing` compares tumbling and sliding windows, `--history` compares per-record and history features, `--adversarial` runs scenarios in which an attacker targets the detector or the pipeline (`--scenario` selects them), `--dataset hai\|batadal\|skab\|tep\|intaset\|swat\|wadi` evaluates on a public CPS dataset (`--config` runs only some of its configurations), `--injected` evaluates the configured models on a site's own attack-free records with labelled changes |
 | `protego-cps keygen --out DIR` | Create an Ed25519 key pair for signing models; `--trust FILE` also adds the public key to a trusted keys file |
 | `protego-cps-health` | Check database, Kafka connectivity and directories; `--service` checks the running detection or ingestion service's readiness |
 | `protego-cps-validate` | Validate configuration, create runtime directories, check the model keys, and report whether `train` and `detect` would start |
-| `protego-cps-bridge mqtt --mapping FILE` | Subscribe to an MQTT broker and produce its readings as records to the Kafka topics; needs `pip install '.[mqtt]'` (see "Bridges from OT sources" in DEPLOYMENT.md) |
-| `protego-cps-bridge modbus --mapping FILE` | Read Modbus/TCP register values, passively from a Zeek log or by read-only polling, and produce them as records to the Kafka topics (see "Bridges from OT sources" in DEPLOYMENT.md) |
+| `protego-cps-bridge mqtt --mapping FILE` | Subscribe to an MQTT broker and produce its readings as records to the Kafka topics; needs `pip install '.[mqtt]'` (see "Bridges from OT sources" in [DEPLOYMENT.md](DEPLOYMENT.md)) |
+| `protego-cps-bridge modbus --mapping FILE` | Read Modbus/TCP register values, passively from a Zeek log or by read-only polling, and produce them as records to the Kafka topics (see "Bridges from OT sources" in [DEPLOYMENT.md](DEPLOYMENT.md)) |
 | `protego-cps-generate` | Send synthetic data to the Kafka topics (requires Kafka); `--anomaly-rate 0.01` injects labelled anomalies, `--sources N` simulates N devices with `source_id`s; `--interval`, `--seed` and `--rounds` control pacing |
 
 Each command can also be run as a module, for example `python -m protego_cps.cli.main detect`.
 
 ## Dependencies
 
-Runtime and development dependencies are declared in `pyproject.toml`. Python 3.11 or newer is required. `requirements.txt` is generated from it (`make lock`) and pins every runtime and build dependency with hashes for the container image; `make lock-check` fails when the two drift apart.
+Runtime and development dependencies are declared in `pyproject.toml`. Python 3.11 or newer is required. `requirements.txt`, and `requirements-mqtt.txt` for the MQTT bridge's image, are generated from it (`make lock`) and pin every runtime and build dependency with hashes; `make lock-check` fails when they drift apart.
 
 ## Development and Testing
 
@@ -152,7 +165,7 @@ Runtime and development dependencies are declared in `pyproject.toml`. Python 3.
 pip install -e ".[dev]"
 
 # Run the full local validation gate (format, lint, type check, tests, dependency audit).
-# The tests include the PostgreSQL tests, against a throwaway container (needs Docker)
+# The tests include the PostgreSQL and MQTT tests, against throwaway containers (needs Docker)
 make check
 
 # Everything CI runs, including the Docker image checks.
@@ -168,7 +181,7 @@ make ci-container
 make image-scan
 
 # After changing dependencies in pyproject.toml, regenerate the hash-pinned
-# lock used by the image (needs Docker); `make lock-upgrade` moves every pin
+# locks used by the images (needs Docker); `make lock-upgrade` moves every pin
 # to the newest allowed version
 make lock
 
@@ -190,7 +203,7 @@ protego-cps-generate   # requires Kafka
 
 ## Message Format
 
-Each Kafka message value must be a UTF-8 JSON object with numeric fields for its layer, and may name the device, host or service that produced it. Other fields are ignored. The required fields below are the built-in ones; `FEATURES_FILE` can define others per layer (see "Measurement fields and features" in [docs/DETECTION.md](docs/DETECTION.md)), and `DEVICE_CLASSES_FILE` others for the sources of a device class (see "Classes with their own fields").
+Each Kafka message value must be a UTF-8 JSON object with numeric fields for its layer, and may name the device, host or service that produced it. Other fields are ignored. The required fields below are the built-in ones; `FEATURES_FILE` can define others per layer (see "Measurement fields and features" in [docs/DETECTION.md](docs/DETECTION.md)), and `DEVICE_CLASSES_FILE` others for the sources of a device class (see "Classes with their own fields" there).
 
 | Topic (default) | Required fields (built-in) |
 |-----------------|-----------------|
@@ -228,9 +241,11 @@ Experimental:
 
 - The Windows batch and PowerShell scripts in `scripts/`. `setup_kafka.ps1` has been exercised with PowerShell 7 on Linux; the `.bat` files have not been run on Windows by the maintainers.
 - Running the services directly on Windows ("Windows without Docker" in [DEPLOYMENT.md](DEPLOYMENT.md)). They are developed for Linux and the validation gate tests them on it only. On Windows, files that hold secrets are not protected by their mode, and Ctrl+C is the only clean stop. Docker Desktop or WSL is the recommended way.
+- Declared invariants (`protego-cps evaluate --dataset NAME --invariants FILE`): read by the evaluation only, in a format that may change (see "Declared invariants (experimental)" in [docs/EVALUATION.md](docs/EVALUATION.md)).
 
 Known limitations:
 
+- **Many sources per model**: `protego-cps train` keeps some values per source with each model, and the detection service refuses a model whose manifest exceeds 64 KiB. Models trained on more than about 175 sources with three fields each, or about 20 sources with 30 fields, are therefore not loaded (#170).
 - **Features are chosen by hand**: each layer uses its configured fields, the built-in derived values (built-in fields only) and any history features listed in `FEATURES_FILE`. Without history features, slow drifts and frozen sensors that keep each record plausible are not detected (see `protego-cps evaluate --history`). The test data generator and demo only produce the built-in fields.
 - **Device classes are configured by hand**: without `DEVICE_CLASSES_FILE`, all devices share one model per layer, and a device can behave like another kind of device without being noticed. Classes are assigned by `source_id` pattern; they are not learned from the data.
 - **Window boundaries**: with the default fixed (tumbling) windows, an attack that straddles a window boundary is split across two windows and reported as two weaker findings. `CORRELATION_MODE=sliding` avoids this at the cost of a few correlated false alarms in busy windows (see "Cross-layer correlation" in [docs/DETECTION.md](docs/DETECTION.md)).
@@ -238,8 +253,8 @@ Known limitations:
 - **Relations between tags**: by default each feature is judged on its own. `"relations": "linear"` in `FEATURES_FILE` judges each tag by what the others imply, now and (with `lag` features) a few records earlier (see "Relations between tags" in [docs/DETECTION.md](docs/DETECTION.md)). The relations are linear and fixed at training; a reading outside the training regime excuses the part of each tag's error that it can explain, which keeps relation models from failing when the plant moves to a regime training did not cover, at the cost of some detection where an attack moves a tag out of its range.
 - **Detection instances**: at most 16 instances share the work (one per shard), and each shard has a fixed cost per cycle beyond its records' (see "Availability and Scaling" in [DEPLOYMENT.md](DEPLOYMENT.md)). Upgrading from a single detection service needs it stopped first; new instances refuse to start while it still runs.
 - **Training assumes normal data**: training on a period that contains an attack teaches the model that the attack is normal. A few attack records are enough: on the synthetic plant, 10 among 2,000 training records hid every later instance of the attack. Retraining is guarded: the model in service screens the new training records, and a model whose threshold jumps is refused (see "Training" in [DEPLOYMENT.md](DEPLOYMENT.md)); the first training is not, so train it on data known to be clean. It reports what stands out in its window instead (sources the new model flags far more often than the rest, long gaps, frozen fields), as warnings and in the model's signed provenance, and optional physical limits per field keep impossible readings out of every training and flag them at detection.
-- **Attacks on the pipeline**: `protego-cps evaluate --adversarial` measures them (see "Adversarial evaluation" in [docs/EVALUATION.md](docs/EVALUATION.md)). Late, duplicated and reordered records are handled, and an attack whose layers fall in different windows up to `CORRELATION_LOOKBACK_WINDOWS` (default 2) apart is correlated (#81), and `source_id` can be bound to the producers allowed to send it, with `SOURCE_TOPICS_FILE` and Kafka ACLs (#83). A source that stops sending in a layer is reported (#84), and so is a layer whose records stop arriving altogether, with an alert when they come back (#98). So is a reading that repeats one of its source's earlier readings, from its last 600 or, sampled, its last day, also when altered below the readings' resolution (#82, #87), as is a copied stretch of records, of a source whose readings repeat by nature or moved by a few resolution steps (#88). Event times more than `INGEST_MAX_PAST_SKEW_SECONDS` (default one day) before ingestion are replaced with the ingest time (#85). A flood of invented source ids is limited to `DETECT_MAX_NEW_SOURCES` (default 1000) newly judged sources per window and reported as one `source_flood` finding (#127).
-- **Real plant data**: on public datasets (tables in [docs/RESULTS.md](docs/RESULTS.md); method and every setting under "Evaluation on public datasets" in [docs/EVALUATION.md](docs/EVALUATION.md)), one model with relations and lag features over all of HAI's tags detects 74%, 57%, 48% and 76% of the attacks in HAI 21.03, 22.04, 23.05 and 20.07 at no more than 1.2 false alarm episodes a day (per-stage models: 90%, 57%, 31% and 82% at 0.72 to 2.4 a day), and, on held-out data, every Tennessee Eastman fault except the three known to be nearly invisible, with no false alarm in 44 days. Many attacks are still missed, and by eTaPR, the metric of HAI's benchmark, the models flag too few readings within most attacks. These are testbeds and a simulation; no model trained on one operating setup can judge another (SKAB), so train on data that covers how the plant runs; `protego_records_outside_training_total` counts the records outside the training range of their model, and the service warns about a source that keeps running outside it. For fields whose training does cover their operation, an optional range alert per field makes a reading outside the training range an alert of its own (see "Range alerts" in [docs/DETECTION.md](docs/DETECTION.md)): with one on every tag, 48 instead of 37 of HAI 21.03's 50 attacks are found. A frozen reading stays within every range; an optional stuck-value check (`STUCK_VALUE_FACTOR`, see "Stuck values") flags a field that holds one value for longer than it ever did in training, and needs several days of training to stay quiet. Stages with different tags share one deployment as device classes with their own fields (see "Device classes" in [docs/DETECTION.md](docs/DETECTION.md)).
+- **Attacks on the pipeline**: `protego-cps evaluate --adversarial` measures them (see "Adversarial evaluation" in [docs/EVALUATION.md](docs/EVALUATION.md)). Late, duplicated and reordered records are handled, an attack whose layers fall in different windows up to `CORRELATION_LOOKBACK_WINDOWS` (default 2) apart is correlated (#81), and `source_id` can be bound to the producers allowed to send it, with `SOURCE_TOPICS_FILE` and Kafka ACLs (#83). A source that stops sending in a layer is reported (#84), and so is a layer whose records stop arriving altogether, with an alert when they come back (#98). So is a reading that repeats one of its source's earlier readings, from its last 600 or, sampled, its last day, also when altered below the readings' resolution (#82, #87), as is a copied stretch of records, of a source whose readings repeat by nature or moved by a few resolution steps (#88). Event times more than `INGEST_MAX_PAST_SKEW_SECONDS` (default one day) before ingestion are replaced with the ingest time (#85). A flood of invented source ids is limited to `DETECT_MAX_NEW_SOURCES` (default 1000) newly judged sources per window and shard, and reported as one `source_flood` finding per shard (#127).
+- **Real plant data**: on public datasets (tables in [docs/RESULTS.md](docs/RESULTS.md); method and every setting under "Evaluation on public datasets" in [docs/EVALUATION.md](docs/EVALUATION.md)), one model with relations and lag features over all of HAI's tags detects 74%, 57%, 48% and 76% of the attacks in HAI 21.03, 22.04, 23.05 and 20.07 at no more than 1.2 false alarm episodes a day (per-stage models: 90%, 57%, 31% and 82% at 0.72 to 2.4 a day), and, on held-out data, every Tennessee Eastman fault except the three known to be nearly invisible, with no false alarm in 44 days. Many attacks are still missed, and by eTaPR, the metric of HAI's benchmark, the models flag too few readings within most attacks. These are testbeds and a simulation; no model trained on one operating setup can judge another (SKAB), so train on data that covers how the plant runs; `protego_records_outside_training_total` counts the records outside the training range of their model, and the service warns about a source that keeps running outside it. For fields whose training does cover their operation, an optional range alert per field makes a reading outside the training range an alert of its own (see "Range alerts" in [docs/DETECTION.md](docs/DETECTION.md)): with one on every tag, 48 instead of 37 of HAI 21.03's 50 attacks are found. A frozen reading stays within every range; an optional stuck-value check (`STUCK_VALUE_FACTOR`, see "Stuck values" there) flags a field that holds one value for longer than it ever did in training, and needs several days of training to stay quiet. Stages with different tags share one deployment as device classes with their own fields (see "Device classes" in [docs/DETECTION.md](docs/DETECTION.md)).
 - **Choosing a configuration**: which feature definition detects best differs from plant to plant, and a site has no labelled attacks to tell by. `protego-cps evaluate --injected` changes single fields of the site's own attack-free records in labelled ways and reports what the configured models find (see "Evaluation on a site's own records" in [docs/EVALUATION.md](docs/EVALUATION.md)); it ranks definitions on comparable events and does not predict how many real attacks would be found.
 
 ## Planned

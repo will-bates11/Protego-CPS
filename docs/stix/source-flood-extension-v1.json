@@ -49,7 +49,7 @@
     "max_new_sources": {
       "type": "integer",
       "minimum": 1,
-      "description": "New source ids admitted per window (DETECT_MAX_NEW_SOURCES)."
+      "description": "New source ids admitted per window and shard of the sources (DETECT_MAX_NEW_SOURCES)."
     },
     "records": {
       "type": "integer",

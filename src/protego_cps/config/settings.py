@@ -170,7 +170,7 @@ def _database(env):
         "password": _secret(env, "DB_PASSWORD"),
         "db_name": _get(env, "DB_NAME", "cps_data"),
         "mock": mock,
-        # Apply pending schema migrations when detect or train starts. Turn off
+        # Apply pending schema migrations when detect, ingest or train starts. Turn off
         # when the runtime user has no DDL rights and `protego-cps migrate`
         # runs separately as a privileged user.
         "auto_migrate": _bool(env, "DB_AUTO_MIGRATE", True),

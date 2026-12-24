@@ -23,7 +23,7 @@ Read with these in mind:
 - **Detections are brief.** By eTaPR, the metric of HAI's benchmark, the models flag too few readings within most attacks: enough for a finding, often not for 10% of the attack.
 - **These are testbeds and simulations, not plants.**
 - **Only one layer is measured.** The datasets hold process readings only, so cross-layer correlation, which distinguishes this project, is not measured by them; the synthetic evaluation is the only measure of it.
-- **HAI 21.03 is not independent.** The detector's threshold and window significance were chosen on its test split, and the relation models were developed on HAI 21.03 and 22.04. Tennessee Eastman and SKAB were held out and run once.
+- **HAI and BATADAL are not independent.** The detector's threshold and window significance were chosen on HAI 21.03's test split, the relation models were developed on HAI 21.03 and 22.04, and the check of the training regime on all four HAI versions and BATADAL. Tennessee Eastman and SKAB were held out: no setting was chosen on them.
 - **The relation rows were measured again on 2026-11-26**, when readings outside the training regime stopped hiding a record's other tags (#159; see "Outside the training regime" in [DETECTION.md](DETECTION.md)). The whole-plant model went from 115 to 124 of the four HAI versions' 198 attacks, with fewer false alarm episodes on HAI 21.03 and the same on the others; it lost three attacks on HAI 21.03 and two on HAI 23.05.
 - **SKAB's row is a failure, shown as one.** Its detections are chance (see its table).
 - **No configuration is best on every plant**, and a choice made on other plants does not carry over (see "Further datasets" in [EVALUATION.md](EVALUATION.md)). `protego-cps evaluate --injected` ranks configurations on a site's own records.
@@ -35,9 +35,9 @@ Read with these in mind:
 - **Median time to detection**: from an event's start to the end of the window with its first finding, when the finding can be stored.
 - **False alarm episodes**: a source's false findings in consecutive windows, or with one quiet window between them, count once. This is the service's incident rule, so each episode is one alert an operator would see.
 - **Record precision / recall / FPR**: per reading.
-- **eTaPR F1**: enhanced time-series aware precision and recall (Hwang et al., ACM SAC 2022) with the reference implementation's defaults (θp 0.5, θr 0.1, δ 0), and in brackets the share of events it counts as detected. It was not reported for `history`.
+- **eTaPR F1**: enhanced time-series aware precision and recall (Hwang et al., ACM SAC 2022) with the reference implementation's defaults (θp 0.5, θr 0.1, δ 0), and in brackets the share of events it counts as detected. It was not reported for `history`, except on HAIEnd 23.05, whose table leaves out the share in brackets.
 
-All tables are at `DETECTOR=deviation`, `DETECTOR_CONTAMINATION=0.00003`, `CORRELATION_ALPHA=1e-9`, 200,000 training records per model and one layer enough for a finding. Windows are 60 seconds for HAI and SKAB, one hour for Tennessee Eastman and 12 hours for BATADAL. The figures at the default contamination (0.0003) and with Isolation Forest are in [EVALUATION.md](EVALUATION.md). Each model trains on the dataset's attack-free split and is tested on its labelled split.
+All tables are at `DETECTOR=deviation`, `DETECTOR_CONTAMINATION=0.00003`, `CORRELATION_ALPHA=1e-9`, 200,000 training records per model and one layer enough for a finding. Windows are 60 seconds for HAI and SKAB, one hour for Tennessee Eastman and 12 hours for BATADAL. The command above each table gives its figures with `DETECTOR_CONTAMINATION=0.00003` and `DB_MOCK=true` in the environment (see "Reproducing"). The figures at the default contamination (0.0003) and with Isolation Forest are in [EVALUATION.md](EVALUATION.md). Each model trains on the dataset's attack-free split and is tested on its labelled split.
 
 The configurations:
 
@@ -99,7 +99,7 @@ The settings were chosen on this version's test split, so its figures are the le
 | dynamics_unchecked | 34, 16, 7, 11 | 64% (37) | 0.5% | 53 s | 0.72 a day | 0.91 / 0.21 / 0.08% | 0.56 (57%) |
 | **plant_dynamics** | 68 | 57% (33) | 0.4% | 53 s | 0.48 a day | 0.98 / 0.24 / 0.02% | 0.48 (48%) |
 
-Values alone (`per_record`) detect nothing here; the attacks show only in how the tags relate.
+One model of values alone (`per_record`) detects nothing here, and models per stage 21%; most of the attacks that are found show in how the tags relate.
 
 ## HAI 23.05: 52 attacks, 3.3 test days
 
@@ -169,7 +169,7 @@ Hourly readings and 12-hour windows, so detection takes hours, not seconds. Seve
 | dynamics_unchecked | 52 | 86% (18) | 0.0% | 1 h | 0 in 44 days | 1.00 / 0.79 / 0.72% | 0.88 (86%) |
 | **plant_dynamics** | 52 | 86% (18) | 0.0% | 1 h | 0 in 44 days | 1.00 / 0.64 / 1.06% | 0.84 (86%) |
 
-Held out: run once after the configurations were chosen. Faults are disturbances and failures, not attacks. The three faults the relation models miss (3, 9 and 15) are the ones known to be nearly invisible; the values-only rows reach 21 of 21 only with false alarms that would hit almost every fault by chance.
+Held out: no setting was chosen on it. Faults are disturbances and failures, not attacks. The three faults the models with earlier values miss (3, 9 and 15) are the ones known to be nearly invisible; the values-only rows reach 21 of 21 only with false alarms that would hit almost every fault by chance.
 
 ## SKAB (held out): 34 anomalies, 0.5 test days
 
@@ -206,6 +206,7 @@ In [EVALUATION.md](EVALUATION.md):
 
 ```bash
 pip install -e .
+export DB_MOCK=true   # no database is needed; without this the command asks for one
 DETECTOR_CONTAMINATION=0.00003 protego-cps evaluate --dataset hai --version 21.03 --download --config plant_dynamics
 ```
 

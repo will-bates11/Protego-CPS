@@ -2,7 +2,7 @@
 
 From a clone to a first finding with docker compose, on synthetic data. The steps below were run as written on 2026-11-26; the times are from that run on a four-core machine. Everything else (every setting, running without Docker, production practice) is in [DEPLOYMENT.md](../DEPLOYMENT.md).
 
-You need Docker with the Compose plugin.
+You need Docker with the Compose plugin. The commands are for a POSIX shell (on Windows, Git Bash or WSL).
 
 ## 1. Start the stack
 
@@ -53,7 +53,7 @@ WINDOW START         SOURCE    KIND     SEVERITY  CORRELATED  LAYERS            
 2026-11-26T02:28:00  device-3  anomaly  high      yes         sensor,network,application  1    52b1dd22f6d3
 ```
 
-The first finding was stored about three minutes after the anomalies began: a finding is stored when its 60-second window has closed. `view incidents` groups the findings of one source into incidents. Findings of medium severity and above are also published to the Kafka topic `cps_alerts`.
+The first finding was stored about three minutes after the anomalies began: a finding is stored once its 60-second window and one more window of grace have passed. `view incidents` groups the findings of one source into incidents. Findings of medium severity and above that open or escalate an incident are also published to the Kafka topic `cps_alerts`.
 
 To stop and delete everything, including the stored records, the models and the signing key:
 

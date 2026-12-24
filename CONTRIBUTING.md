@@ -2,7 +2,7 @@
 
 ## Setup
 
-Python 3.11 to 3.15 is supported. Docker is needed for the tests (they start a throwaway PostgreSQL container), the image checks and the dependency lock. The tests need Linux: on Windows, see "On Windows" below.
+Python 3.11 to 3.15 is supported. Docker is needed for the tests (they start throwaway PostgreSQL and MQTT broker containers), the image checks and the dependency lock. The tests need Linux: on Windows, see "On Windows" below.
 
 ```bash
 python -m venv .venv
@@ -19,12 +19,12 @@ The Makefile is the source of truth; CI runs the same targets.
 | Target | What it runs |
 |--------|--------------|
 | `make check` | Format check, lint, type check, tests with coverage, dependency audit |
-| `make test` | Every test, including the PostgreSQL tests against a throwaway container on `127.0.0.1:55432`, with coverage. A skipped test fails the run |
+| `make test` | Every test, including the PostgreSQL and MQTT tests against throwaway containers on `127.0.0.1` (ports 55432, 51883, 58883 and 58884), with coverage. A skipped test fails the run |
 | `make integration` | Only the PostgreSQL tests, for quick iteration on storage code |
-| `make unit` | The tests without Docker; the PostgreSQL tests are skipped. Only for machines without Docker; it does not replace `make test` |
+| `make unit` | The tests without Docker; the PostgreSQL and MQTT broker tests are skipped. Only for machines without Docker; it does not replace `make test` |
 | `make docker` | Builds the image and checks it runs unprivileged, contains only runtime files and passes the validate, health and evaluate commands |
-| `make lock-check` | Fails if `requirements.txt` no longer matches `pyproject.toml` |
-| `make ci` | All of the above |
+| `make lock-check` | Fails if `requirements.txt` or `requirements-mqtt.txt` no longer matches `pyproject.toml` |
+| `make ci` | `make check`, `make lock-check` and `make docker`: everything CI runs except the image scan |
 | `make check-container` | `make check` inside a Linux container, with only Docker needed on the host (see "On Windows") |
 | `make ci-container` | `make ci` with `make check-container` in place of `make check` |
 | `make image-scan` | After `make docker`: lists the image's packages with Syft and checks them with Grype against its vulnerability database (downloaded from `grype.anchore.io`); fails on a fixable high or critical vulnerability. Not part of `make ci`, since it needs that host; CI runs it on every push and weekly |
@@ -50,9 +50,9 @@ Fork the repository, make the change on a branch and open a pull request against
 
 ## Dependencies
 
-Runtime and development dependencies are declared in `pyproject.toml`. The container image installs from `requirements.txt`, a hash-pinned lock generated inside the Python 3.15 image:
+Runtime and development dependencies are declared in `pyproject.toml`. The container image installs from `requirements.txt`, a hash-pinned lock generated inside the Python 3.15 image, and the MQTT bridge's image from `requirements-mqtt.txt`, generated the same way:
 
-- After changing dependencies in `pyproject.toml`, run `make lock` and commit `requirements.txt`.
+- After changing dependencies in `pyproject.toml`, run `make lock` and commit both locks.
 - `make lock-upgrade` moves every pin to the newest allowed version; run `make ci` afterwards.
 - Add a dependency only when the standard library or an existing dependency cannot reasonably do the job.
 - The image scanners (`SYFT_IMAGE`, `GRYPE_IMAGE` in the Makefile) are pinned by digest, and Dependabot does not see them. To update them, take a release at least two weeks old, pin its digest, check that Grype's bundled Syft version matches the Syft pin (`docker run --rm <grype image> version`), and run `make docker image-scan`.
