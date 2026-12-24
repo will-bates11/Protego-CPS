@@ -20,8 +20,6 @@ GENERATOR_ANOMALY_RATE=0 docker compose --profile testdata up -d
 
 This builds the image and starts Kafka, PostgreSQL, ingestion, the detection service and a generator that sends normal readings for three simulated devices, one round a second. It also creates the model signing key pair and the database roles. After the build, the start took about 20 seconds.
 
-In the first seconds the generator logs `Topic sensor_data not found in cluster metadata` (and the same for the other topics). The broker creates the topics on first use, and the messages stop.
-
 The detection service now logs that it is waiting for models. That is expected: there is nothing to detect with until the first training.
 
 ## 2. Train

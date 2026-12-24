@@ -28,6 +28,7 @@ from protego_cps.device_classes import DeviceClassifier
 from protego_cps.feature_config import LayerFeatures, model_features
 from protego_cps.ingestion.direct import SinkFailed, direct_needs_database, direct_sink
 from protego_cps.kafka_client import create_producer
+from protego_cps.kafka_log import FirstMissingTopic
 from protego_cps.layers import DEFAULT_SOURCE_ID, FIELDS, LAYERS
 from protego_cps.logging_setup import configure_logging
 
@@ -112,31 +113,32 @@ async def send_test_data(interval=1.0, anomaly_rate=0.0, seed=None, rounds=None,
     """
     rng = np.random.default_rng(seed)
     producer = direct_sink() if INGESTION["transport"] == "direct" else create_producer()
-    try:
-        await producer.start()
-        logger.info(
-            "Sending test data to %s (interval=%ss, anomaly_rate=%s)",
-            "the database" if INGESTION["transport"] == "direct" else "Kafka topics",
-            interval,
-            anomaly_rate,
-        )
-        sent = 0
-        while rounds is None or sent < rounds:
-            for source_id in source_ids(sources):
-                for layer, payload in build_round(rng, anomaly_rate, source_id).items():
-                    await producer.send(KAFKA["topics"][layer], payload)
-                    if payload["scenario"] != "normal":
-                        logger.info(
-                            "Injected %s anomaly into %s (source %s)",
-                            payload["scenario"],
-                            layer,
-                            source_id or "unknown",
-                        )
-            sent += 1
-            await asyncio.sleep(interval)
-        await producer.flush()
-    finally:
-        await producer.stop()
+    with FirstMissingTopic(KAFKA["topics"].values()):
+        try:
+            await producer.start()
+            logger.info(
+                "Sending test data to %s (interval=%ss, anomaly_rate=%s)",
+                "the database" if INGESTION["transport"] == "direct" else "Kafka topics",
+                interval,
+                anomaly_rate,
+            )
+            sent = 0
+            while rounds is None or sent < rounds:
+                for source_id in source_ids(sources):
+                    for layer, payload in build_round(rng, anomaly_rate, source_id).items():
+                        await producer.send(KAFKA["topics"][layer], payload)
+                        if payload["scenario"] != "normal":
+                            logger.info(
+                                "Injected %s anomaly into %s (source %s)",
+                                payload["scenario"],
+                                layer,
+                                source_id or "unknown",
+                            )
+                sent += 1
+                await asyncio.sleep(interval)
+            await producer.flush()
+        finally:
+            await producer.stop()
 
 
 def main(argv=None):

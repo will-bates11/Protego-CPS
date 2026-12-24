@@ -74,6 +74,7 @@ Notable changes to this project are recorded here. The format follows [Keep a Ch
 ### Fixed
 
 - The MQTT bridge reports a subscription the broker refuses. Before, a broker whose access rules did not let the bridge's user subscribe accepted the connection, delivered nothing, and the bridge said nothing and reported itself ready. It now logs an error naming the refused topic filters, and `/readyz` has a `mqtt_subscribed` check that is true only once the broker has accepted every subscription of the current connection. The bridge's integration tests wait for that acknowledgement before publishing; they published as soon as the bridge was connected and failed now and then when the subscription had not reached the broker yet (#144).
+- On a broker that creates topics on first use, the test data generator and the bridges no longer log an error for each topic at the first start of a new deployment (#157). As for alerts, the first line about a missing topic is logged at INFO; later ones stay errors.
 - The STIX directory output failed on Windows after writing each file, so its alerts stayed pending and were written again (#169).
 - A saved new-source state (part of the detection checkpoint) in which a time is missing is ignored with a warning, like any other malformed state. Before, `NaT` was restored as a time (#168).
 - `protego-cps verify-model` given a path with no model file reported `not found: None`; it names the path (#146).

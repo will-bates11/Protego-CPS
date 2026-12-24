@@ -11,6 +11,7 @@ import asyncio
 import logging
 import signal
 import sys
+from collections.abc import Iterable
 
 from protego_cps.bridge import modbus_mapping
 from protego_cps.bridge.mqtt_mapping import MappingError, load_mapping
@@ -24,6 +25,7 @@ from protego_cps.config.settings import (
     STATUS,
 )
 from protego_cps.ingestion.direct import SinkFailed, direct_needs_database
+from protego_cps.kafka_log import FirstMissingTopic
 from protego_cps.logging_setup import configure_logging
 from protego_cps.status_server import start_status_server
 
@@ -60,10 +62,16 @@ def record_sink():
     return create_producer()
 
 
-async def _run(name: str, make) -> int:
+def _topics(entries) -> set[str]:
+    """The Kafka topics a mapping's entries can produce to: the layers', and entries' own."""
+    return {*KAFKA["topics"].values(), *(e.kafka_topic for e in entries if e.kafka_topic)}
+
+
+async def _run(name: str, make, topics: Iterable[str] = ()) -> int:
     """
     Run a bridge until it is stopped or fails.
     :param make: Given the producer, returns (the bridge, its status class).
+    :param topics: The Kafka topics it can produce to (see FirstMissingTopic).
     """
     try:
         producer = record_sink()
@@ -73,6 +81,7 @@ async def _run(name: str, make) -> int:
         logger.error("%s bridge could not start: %s", name, e)
         return EXIT_FAILURE
     bridge, status_class = make(producer)
+    missing_topics = FirstMissingTopic(topics)
     started = False
     status = status_class(bridge, lambda: started)
     server = start_status_server(status, STATUS["bind"], STATUS["port"]) if STATUS["port"] else None
@@ -85,6 +94,7 @@ async def _run(name: str, make) -> int:
             loop.add_signal_handler(sig, task.cancel)
         except NotImplementedError:
             break
+    missing_topics.install()
     try:
         await producer.start()
         started = True
@@ -97,7 +107,10 @@ async def _run(name: str, make) -> int:
         return EXIT_FAILURE
     finally:
         started = False
-        await producer.stop()
+        try:
+            await producer.stop()
+        finally:
+            missing_topics.remove()
         if server is not None:
             server.shutdown()
             server.server_close()
@@ -111,7 +124,7 @@ async def _run_mqtt(mapping) -> int:
         bridge = MqttBridge(mapping, producer, KAFKA["topics"], KAFKA["max_message_bytes"])
         return bridge, BridgeStatus
 
-    return await _run("MQTT", make)
+    return await _run("MQTT", make, _topics(mapping.subscriptions))
 
 
 async def _run_modbus(mapping) -> int:
@@ -121,7 +134,7 @@ async def _run_modbus(mapping) -> int:
         bridge = ModbusBridge(mapping, producer, KAFKA["topics"], KAFKA["max_message_bytes"])
         return bridge, ModbusStatus
 
-    return await _run("Modbus", make)
+    return await _run("Modbus", make, _topics(mapping.devices))
 
 
 def _modbus(args) -> int:
