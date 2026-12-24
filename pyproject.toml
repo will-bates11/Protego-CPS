@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "protego-cps"
-version = "0.2.0.dev0"
+version = "0.2.0"
 description = "Cross-layer anomaly detection for cyber-physical systems"
 readme = "README.md"
 license = "MIT"

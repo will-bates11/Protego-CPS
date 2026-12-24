@@ -4,9 +4,10 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.1.x | Yes |
+| 0.2.x | Yes |
+| 0.1.x | No |
 
-Security fixes are made on `main` and released as 0.1.x patch releases until the next minor release.
+Security fixes are made on `main` and released as 0.2.x patch releases until the next minor release.
 
 ## Reporting a vulnerability
 
