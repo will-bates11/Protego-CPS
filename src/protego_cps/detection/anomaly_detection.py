@@ -12,7 +12,7 @@ import pandas as pd
 import sklearn
 from sklearn.pipeline import Pipeline
 
-from protego_cps.detection import pairs, repeats, stuck
+from protego_cps.detection import crosscheck, pairs, repeats, stuck
 from protego_cps.device_classes import CLASS_NAME
 from protego_cps.feature_config import DEFAULTS, LayerFeatures
 from protego_cps.layers import LAYERS, REMOVED_DETECTORS, check_layer
@@ -249,7 +249,8 @@ class ModelMismatchError(Exception):
 # readings are flagged (see protego_cps.detection.repeats); without it none are.
 # And "training_extent" (see training_extent), which range alerts need, and
 # "stuck", the stuck-value check (see protego_cps.detection.stuck), and
-# "pairs", the paired-field check (see protego_cps.detection.pairs).
+# "pairs", the paired-field check (see protego_cps.detection.pairs), and
+# "cross_check" (see protego_cps.detection.crosscheck).
 BUNDLE_FORMAT = 3
 MODEL_SUFFIX = ".skops"
 
@@ -410,6 +411,10 @@ def fit_bundle(
     if features.pair_check is not None:
         named, correlation, _ = features.pair_check
         bundle["pairs"] = pairs.learn(records, list(features.fields), named, correlation)
+    if features.cross_check is not None:
+        learned = crosscheck.learn(records, list(features.fields))
+        if learned is not None:
+            bundle["cross_check"] = learned
     if provenance is not None:
         bundle["provenance"] = provenance
     return bundle
@@ -454,6 +459,8 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
         raise ModelMismatchError(f"{path} has a malformed stuck-value check; retrain", reason)
     if "pairs" in found and not _valid_pairs(found):
         raise ModelMismatchError(f"{path} has a malformed paired-field check; retrain", reason)
+    if "cross_check" in found and not _valid_cross_check(found):
+        raise ModelMismatchError(f"{path} has a malformed cross-check; retrain", reason)
     trained = found.get("feature_names")
     if trained != expected:
         raise ModelMismatchError(
@@ -494,6 +501,12 @@ def _valid_pairs(metadata):
     spec = metadata.get("features")
     fields = spec.get("fields") if isinstance(spec, dict) else None
     return isinstance(fields, list) and pairs.valid(metadata["pairs"], fields)
+
+
+def _valid_cross_check(metadata):
+    spec = metadata.get("features")
+    fields = spec.get("fields") if isinstance(spec, dict) else None
+    return isinstance(fields, list) and crosscheck.valid(metadata["cross_check"], len(fields))
 
 
 def _valid_stuck(metadata):

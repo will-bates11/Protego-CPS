@@ -238,6 +238,11 @@ RECORDS_DISAGREEING = counter(
     "Records in which two paired fields disagree by more than they ever did in training.",
     ["layer"],
 )
+RECORDS_UNEXPLAINED = counter(
+    "protego_records_unexplained_total",
+    "Records with a reading that the other fields do not explain (see cross_check).",
+    ["layer"],
+)
 SOURCES_SILENT = gauge(
     "protego_sources_silent",
     "Sources sending nothing in the layer while records keep arriving from elsewhere.",

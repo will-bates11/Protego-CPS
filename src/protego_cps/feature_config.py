@@ -64,6 +64,13 @@ training regime excuses what it can explain of each field's error, unless
   every two fields correlating at least that strongly in training. One of
   the two is required. The pairs are learned at training and saved with the
   model, so changing them needs retraining; the margin in force now applies.
+- "cross_check": {"except": [...], "margin": 0} judges each field by what the
+  other fields say about it (see protego_cps.detection.crosscheck): a record
+  is flagged, as a strong anomaly, when a field's reading is further from
+  that than its limit, learned at training and widened by "margin" (0 to 100,
+  0 when omitted). {} turns it on for every field; "except" names fields
+  left out. Turning it on needs retraining; the exceptions and the margin in
+  force now apply.
 
 Layers not in the file keep their defaults. Field names are lowercase letters,
 digits and "_", starting with a letter, at most 63 characters.
@@ -115,6 +122,9 @@ MIN_PAIR_CORRELATION = 0.9
 MAX_FIELD_PAIRS = 256
 # (named pairs, correlation or None, margin)
 PairCheck = tuple[tuple[tuple[str, str], ...], float | None, float]
+MAX_CROSS_MARGIN = 100.0
+# (fields left out, margin)
+CrossCheck = tuple[tuple[str, ...], float]
 
 
 @dataclass(frozen=True)
@@ -137,6 +147,9 @@ class LayerFeatures:
     stuck_except: tuple[str, ...] = ()
     # Fields checked against each other (see protego_cps.detection.pairs); not part of as_dict.
     pair_check: PairCheck | None = None
+    # Whether each field is checked against what the others say about it (see
+    # protego_cps.detection.crosscheck); not part of as_dict.
+    cross_check: CrossCheck | None = None
 
     def history_names(self) -> tuple[str, ...]:
         names: list[str] = []
@@ -225,6 +238,7 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
         "range_alert",
         "stuck_check",
         "pair_check",
+        "cross_check",
     }
     if unknown:
         raise ValueError(f"{layer} has unknown keys: {', '.join(sorted(unknown))}")
@@ -297,6 +311,7 @@ def layer_definition(layer: str, data: Any) -> LayerFeatures:
         range_alert=parse_range_alert(f"{layer}.range_alert", data.get("range_alert"), fields),
         stuck_except=parse_stuck_check(f"{layer}.stuck_check", data.get("stuck_check"), fields),
         pair_check=parse_pair_check(f"{layer}.pair_check", data.get("pair_check"), fields),
+        cross_check=parse_cross_check(f"{layer}.cross_check", data.get("cross_check"), fields),
     )
     names = features.feature_names(layer)
     if len(set(names)) != len(names):
@@ -450,6 +465,34 @@ def parse_pair_check(name: str, data: Any, fields: tuple[str, ...]) -> PairCheck
     ):
         raise ValueError(f"{name}.margin must be a number from 0 to {MAX_PAIR_MARGIN:g}")
     return tuple(named), None if correlation is None else float(correlation), float(margin)
+
+
+def parse_cross_check(name: str, data: Any, fields: tuple[str, ...]) -> CrossCheck | None:
+    """
+    Validate a cross-check, {"except": [...], "margin": number}.
+    :param fields: The layer's fields.
+    :return: (the fields left out, in field order; the margin), or None when not set.
+    :raises ValueError: Saying why it is invalid.
+    """
+    if data is None:
+        return None
+    if not isinstance(data, dict) or set(data) - {"except", "margin"}:
+        raise ValueError(f'{name} must be an object with "except" and "margin", both optional')
+    if len(fields) < 2:
+        raise ValueError(f"{name} needs a layer of at least two fields")
+    excepted: set[str] = set()
+    if "except" in data:
+        excepted = set(_field_list(f"{name}.except", data["except"], fields))
+        if len(excepted) == len(fields):
+            raise ValueError(f"{name}.except leaves no field")
+    margin = data.get("margin", 0.0)
+    if (
+        isinstance(margin, bool)
+        or not isinstance(margin, int | float)
+        or not 0 <= margin <= MAX_CROSS_MARGIN
+    ):
+        raise ValueError(f"{name}.margin must be a number from 0 to {MAX_CROSS_MARGIN:g}")
+    return tuple(field for field in fields if field in excepted), float(margin)
 
 
 def limits_as_dict(limits: tuple[Limit, ...]) -> dict[str, dict[str, float]]:

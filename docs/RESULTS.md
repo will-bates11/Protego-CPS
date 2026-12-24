@@ -200,6 +200,7 @@ In [EVALUATION.md](EVALUATION.md):
 
 - **Further datasets**: research runs of the same harness on two more Tennessee Eastman sets, PRONTO, WDSEventDB and SMD, and 599 injected single-tag attacks. `protego-cps evaluate` does not reproduce these.
 - **Declared invariants (experimental)**: relations known from how a plant is built, written down and checked without a model, on BATADAL, HAI, Tennessee Eastman and InTaSet (a laboratory tank rig with sensor faults, too small a test to rank configurations by, so it has no table here).
+- **The cross-check (optional, off by default)**: each tag judged by what the other tags alone say about it, beside the whole-plant model. It finds more of HAI's attacks, for more false alarms, and does not suit slow processes; the figures per dataset are under "Cross-check" in [DETECTION.md](DETECTION.md).
 - **Evaluation on a site's own records**: `protego-cps evaluate --injected`, which makes labelled events out of a site's attack-free records to choose between configurations.
 - **Adversarial evaluation**: `protego-cps evaluate --adversarial`, which measures attacks on the detector and the pipeline themselves (poisoned training, replay, manipulated timestamps, spoofed sources, spread or weak attacks, a silenced layer, floods of invented sources), with what is defended and what is not.
 

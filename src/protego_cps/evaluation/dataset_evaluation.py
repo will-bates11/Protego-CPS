@@ -32,7 +32,7 @@ Eight configurations are compared:
 - plant_dynamics: dynamics with one model over every stage's tags, so each
   tag is also predicted from the other stages' tags. It is also reported
   together with each optional check (range alert, stuck values, paired
-  fields) on every tag, with the paired-field check on the pairs the dataset
+  fields, cross-check) on every tag, with the paired-field check on the pairs the dataset
   names, if it names any, and with the declared invariants when a file is
   given, as "with_checks".
 
@@ -57,6 +57,8 @@ import pandas as pd
 
 from protego_cps import incidents
 from protego_cps.detection.correlation import correlate
+from protego_cps.detection.crosscheck import CrossCheckTracker
+from protego_cps.detection.crosscheck import learn as learn_cross_check
 from protego_cps.detection.outside_share import BUCKETS, OutsideShare
 from protego_cps.detection.pairs import disagreeing
 from protego_cps.detection.pairs import learn as learn_pairs
@@ -752,10 +754,76 @@ def evaluate_pair_check(
     return report
 
 
+# The margins the cross-check is reported at (see protego_cps.detection.crosscheck).
+CROSS_MARGINS = (0.0, 0.5)
+
+
+def _cross_flags(
+    dataset: Dataset, margins: tuple[float, ...]
+) -> tuple[bool, dict[float, CheckFlags]]:
+    """Whether a check was learned, and per margin the test records with an unexplained tag."""
+    features = _all_tags(dataset)
+    fields = list(features.fields)
+    learned = learn_cross_check(_records(dataset.train, "plant", features), fields)
+    records = _records(dataset.test.reset_index(drop=True), "plant-test", features)
+    return learned is not None, {
+        margin: CheckFlags(
+            margin,
+            "unexplained",
+            np.asarray(
+                CrossCheckTracker().check(LAYER, records, fields, learned, margin).any(axis=1),
+                dtype=bool,
+            ),
+        )
+        for margin in margins
+    }
+
+
+def evaluate_cross_check(
+    dataset: Dataset, window_seconds: int, margins: tuple[float, ...] = CROSS_MARGINS
+) -> dict[str, Any]:
+    """
+    What the cross-check alone would raise, without a model: a finding for
+    each window with a tag that the other tags do not explain.
+    :return: {"tags": count, "learned": whether training allowed a check,
+        "margins": {margin: event metrics, with "normal_unexplained", the
+        share of normal readings with an unexplained tag}}.
+    """
+    learned, flags = _cross_flags(dataset, margins)
+    test = dataset.test.reset_index(drop=True)
+    features = _all_tags(dataset)
+    records = _records(test, "plant", features)
+    normal = ~test["attack"].to_numpy(dtype=bool)
+    events = attack_events(test)
+    days = _test_days(test, dataset.interval_seconds)
+    scored = records[["id", "timestamp", "source_id"]].assign(score=0.0)
+    # Only the check makes a window significant: no score is strong.
+    calibration = {"fp_rate": MIN_FP_RATE, "strong_threshold": -np.inf}
+    report: dict[str, Any] = {"tags": len(features.fields), "learned": learned, "margins": {}}
+    for margin in margins:
+        odd = flags[margin].flagged
+        scored["is_anomaly"] = odd
+        scored["unexplained"] = odd
+        findings = correlate(
+            {LAYER: scored},
+            window_seconds,
+            1,
+            calibration={LAYER: calibration},
+            alpha=0.0,
+            hop_seconds=window_seconds,
+        )
+        report["margins"][str(margin)] = {
+            "normal_unexplained": _share(odd[normal]),
+            **event_metrics(findings, events, window_seconds, days),
+        }
+    return report
+
+
 # The settings the whole-plant model is reported with each check at.
 COMBINED_RANGE_MARGIN = 0.25
 COMBINED_STUCK_FACTOR = 2.0
 COMBINED_PAIR_MARGIN = 0.5
+COMBINED_CROSS_MARGIN = 0.0
 
 
 def optional_checks(dataset: Dataset) -> dict[str, CheckFlags]:
@@ -763,10 +831,12 @@ def optional_checks(dataset: Dataset) -> dict[str, CheckFlags]:
     ranged = _range_alert_flags(dataset, (COMBINED_RANGE_MARGIN,))
     held = _stuck_flags(dataset, (COMBINED_STUCK_FACTOR,))
     _, apart = _pair_flags(dataset, PAIR_CORRELATION, (COMBINED_PAIR_MARGIN,))
+    _, odd = _cross_flags(dataset, (COMBINED_CROSS_MARGIN,))
     checks = {
         "range_alert": ranged[COMBINED_RANGE_MARGIN],
         "stuck_values": held[COMBINED_STUCK_FACTOR],
         "pair_check": apart[COMBINED_PAIR_MARGIN],
+        "cross_check": odd[COMBINED_CROSS_MARGIN],
     }
     if dataset.pairs:
         # The paired-field check as a site would set it up, by naming the pairs.
@@ -948,6 +1018,7 @@ def evaluate_dataset(
     report["range_alert"] = evaluate_range_alert(dataset, window)
     report["stuck_values"] = evaluate_stuck_values(dataset, window)
     report["pair_check"] = evaluate_pair_check(dataset, window)
+    report["cross_check"] = evaluate_cross_check(dataset, window)
     if invariants is not None:
         report["invariants"] = evaluate_invariants(dataset, window, invariants)
     return report

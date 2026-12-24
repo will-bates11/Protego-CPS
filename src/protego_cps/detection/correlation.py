@@ -101,7 +101,7 @@ def _bucket_stats(anomalies, keys):
     frame per bucket costs about a millisecond, which a flood of source ids
     multiplies (#127).
     :return: {(source, start): (count, repeated, beyond_limits, min_score, ids,
-        outside_range, stuck, disagreeing)},
+        outside_range, stuck, disagreeing, unexplained)},
         ids being the bucket's record ids in the frame's order, or None.
     """
     grouped = anomalies.groupby(keys)
@@ -119,7 +119,7 @@ def _bucket_stats(anomalies, keys):
 
     repeated, beyond = summed("repeated"), summed("beyond_limits")
     ranged, held = summed("outside_range"), summed("stuck")
-    split = summed("disagreeing")
+    split, odd = summed("disagreeing"), summed("unexplained")
     ids = anomalies["id"].to_numpy()[order] if "id" in anomalies else None
     # The lowest score of each bucket, missing scores aside.
     lowest = np.fmin.reduceat(scores, starts[:-1])
@@ -133,6 +133,7 @@ def _bucket_stats(anomalies, keys):
             int(ranged[i]) if ranged is not None else 0,
             int(held[i]) if held is not None else 0,
             int(split[i]) if split is not None else 0,
+            int(odd[i]) if odd is not None else 0,
         )
         for i, (source, start) in enumerate(index)
     }
@@ -146,6 +147,7 @@ def _layer_window(parts, total, calibration, alpha, tails):
     ranged = sum(part[5] for part in parts)
     held = sum(part[6] for part in parts)
     split = sum(part[7] for part in parts)
+    odd = sum(part[8] for part in parts)
     min_score = float(np.fmin.reduce([part[3] for part in parts]))
     total = max(int(total), count)
     if calibration is None:
@@ -163,9 +165,10 @@ def _layer_window(parts, total, calibration, alpha, tails):
             p_value = tails[key] = float(binom.sf(count - 1, total, fp_rate))
         # A replayed reading (see protego_cps.detection.repeats), one beyond its
         # field's physical limits, one outside the training range of a field
-        # with a range alert, a stuck one (see protego_cps.detection.stuck), or
-        # one that disagrees with its paired field (see
-        # protego_cps.detection.pairs) counts as strong.
+        # with a range alert, a stuck one (see protego_cps.detection.stuck), one
+        # that disagrees with its paired field (see protego_cps.detection.pairs),
+        # or one that the other fields do not explain (see
+        # protego_cps.detection.crosscheck) counts as strong.
         strong = (
             min_score <= calibration["strong_threshold"]
             or repeated > 0
@@ -173,6 +176,7 @@ def _layer_window(parts, total, calibration, alpha, tails):
             or ranged > 0
             or held > 0
             or split > 0
+            or odd > 0
         )
         # Small tolerance: with one record the tail probability equals fp_rate exactly.
         significant = strong or p_value <= level * (1 + 1e-9)
@@ -192,6 +196,7 @@ def _layer_window(parts, total, calibration, alpha, tails):
         "outside_range": ranged,
         "stuck": held,
         "disagreeing": split,
+        "unexplained": odd,
         "record_ids": ids,
     }
 

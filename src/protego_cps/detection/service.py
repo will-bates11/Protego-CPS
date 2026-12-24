@@ -46,7 +46,7 @@ import numpy as np
 import pandas as pd
 
 from protego_cps import metrics
-from protego_cps.detection import pairs
+from protego_cps.detection import crosscheck, pairs
 from protego_cps.detection.correlation import (
     FindingLinker,
     FindingMerger,
@@ -90,7 +90,8 @@ from protego_cps.processing.features import (
 logger = logging.getLogger(__name__)
 
 # Records per layer read back after a restart to refill the replay check's
-# long memory (see protego_cps.detection.repeats).
+# long memory (see protego_cps.detection.repeats), and likewise the
+# cross-check's (see protego_cps.detection.crosscheck).
 REPEAT_REBUILD_RECORDS = 1_000_000
 
 # A source is learned over this many windows before its silences are judged
@@ -308,6 +309,7 @@ class DetectionService:
         # (layer, device class) whose model has no training extent for a range alert.
         self._range_warned: set[tuple[str, str | None]] = set()
         self._pairs_warned: set[tuple[str, str | None]] = set()
+        self._cross_warned: set[tuple[str, str | None]] = set()
         # Per layer, which sources keep running outside the training range.
         self._outside_share = {
             layer: OutsideShare(training_range_warn_minutes * 60.0, training_range_warn_share)
@@ -317,6 +319,7 @@ class DetectionService:
         self._repeats = RepeatTracker()
         self._stuck = StuckTracker()
         self.stuck_factor = stuck_factor
+        self._cross = crosscheck.CrossCheckTracker()
         # Sources that stop sending in a layer; None when SILENCE_WINDOWS is 0.
         self._silence = (
             SilenceTracker(
@@ -471,6 +474,7 @@ class DetectionService:
                 self._mark_outside_range(layer, part, subset, bundle, device_class)
                 self._mark_stuck(layer, part, subset, bundle, device_class)
                 self._mark_disagreeing(layer, part, subset, bundle, device_class)
+                self._mark_unexplained(layer, part, subset, bundle, device_class)
                 parts.append(part)
         except Exception as e:
             raise ScoringError(e, retry=False) from e
@@ -483,6 +487,7 @@ class DetectionService:
             self._mark_outside_range(layer, empty, records.iloc[:0], {}, None)
             self._mark_stuck(layer, empty, records.iloc[:0], {}, None)
             self._mark_disagreeing(layer, empty, records.iloc[:0], {}, None)
+            self._mark_unexplained(layer, empty, records.iloc[:0], {}, None)
             return empty
         return pd.concat(parts).sort_index()
 
@@ -701,6 +706,7 @@ class DetectionService:
             self._report_outside_range(layer, scored)
             self._report_stuck(layer, scored)
             self._report_disagreeing(layer, scored)
+            self._report_unexplained(layer, scored)
             self._report_rounding(layer, scored)
             self._report_outside(layer, scored)
         # Only counted; correlation and the checkpoint never see them.
@@ -712,6 +718,7 @@ class DetectionService:
                 "range_fields",
                 "stuck_fields",
                 "pair_fields",
+                "unexplained_fields",
             ],
             errors="ignore",
         )
@@ -910,6 +917,64 @@ class DetectionService:
         scored["disagreeing"] = flagged
         scored["pair_fields"] = fields
         scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | flagged
+
+    def _mark_unexplained(self, layer, scored, records, bundle, device_class):
+        """
+        Add "unexplained" (a field whose readings the other fields do not
+        explain; see protego_cps.detection.crosscheck) and
+        "unexplained_fields" (those fields) to scored records. Such a record
+        is anomalous whatever its score, and a strong anomaly in correlation.
+        Follows the records, so each is to be passed once. The limits are the
+        model's; the exceptions and the margin configured now apply.
+        """
+        check = model_features(self.features, self.class_features, layer, device_class).cross_check
+        fields: list[tuple[str, ...]] = [()] * len(scored)
+        scored["unexplained"] = False
+        scored["unexplained_fields"] = fields
+        if check is None or scored.empty:
+            return
+        saved = bundle.get("cross_check")
+        if saved is None:
+            if (layer, device_class) not in self._cross_warned:
+                logger.warning(
+                    "%s has a cross-check configured, but its model%s was trained without "
+                    "one; retrain it for the check to apply",
+                    layer,
+                    f" for class {device_class}" if device_class else "",
+                )
+                self._cross_warned.add((layer, device_class))
+            return
+        names = self._model_fields(layer, bundle)
+        excepted, margin = check
+        odd = self._cross.check(layer, records, names, saved, margin, excepted)
+        flagged = odd.any(axis=1)
+        labels = np.array(names, dtype=object)
+        for i in np.flatnonzero(flagged):
+            fields[i] = tuple(labels[odd[i]])
+        scored["unexplained"] = flagged
+        scored["unexplained_fields"] = fields
+        scored["is_anomaly"] = scored["is_anomaly"].to_numpy(dtype=bool) | flagged
+
+    def _report_unexplained(self, layer, scored):
+        if "unexplained" not in scored:
+            return
+        odd = scored[scored["unexplained"].eq(True)]
+        if odd.empty:
+            return
+        metrics.RECORDS_UNEXPLAINED.inc(len(odd), layer=layer)
+        fields = sorted({field for names in odd["unexplained_fields"] for field in names})
+        sources = (
+            sorted(set(odd["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)))
+            if "source_id" in odd
+            else []
+        )
+        logger.warning(
+            "%d %s records have readings that the other fields do not explain (fields: %s)%s",
+            len(odd),
+            layer,
+            ", ".join(fields[:10]),
+            f"; sources: {', '.join(sources[:10])}" if sources else "",
+        )
 
     def _report_disagreeing(self, layer, scored):
         if "disagreeing" not in scored:
@@ -1266,6 +1331,7 @@ class DetectionService:
         if since is not None:
             self._rebuild_history(since)
             self._rebuild_repeats(since)
+            self._rebuild_cross_check(since)
         rebuilt = 0
         for layer in LAYERS:
             after = self._trained_until[layer]
@@ -1366,7 +1432,7 @@ class DetectionService:
                 continue
             if long_hours:
                 batches = self._records_since(
-                    layer, before - pd.Timedelta(hours=long_hours), before
+                    layer, before - pd.Timedelta(hours=long_hours), before, "replay check"
                 )
             else:
                 batches = [
@@ -1392,8 +1458,45 @@ class DetectionService:
                 time.monotonic() - started,
             )
 
-    def _records_since(self, layer, since, before):
-        """A layer's scored records from `since` until `before`, in id order, in batches."""
+    def _rebuild_cross_check(self, before):
+        """
+        Restore what the cross-check knows of each source after a restart (see
+        protego_cps.detection.crosscheck), as for the replay check: otherwise a
+        lasting shift it had forgiven would be reported again.
+        """
+        started = time.monotonic()
+        restored = []
+        for layer in LAYERS:
+            bundles = {None: self.bundles.get(layer)} | {
+                name: bundle for (lyr, name), bundle in self.class_bundles.items() if lyr == layer
+            }
+            reach = [
+                crosscheck.history_seconds(bundle["cross_check"])
+                for name, bundle in bundles.items()
+                if bundle
+                and "cross_check" in bundle
+                and model_features(self.features, self.class_features, layer, name).cross_check
+            ]
+            if not reach:
+                continue
+            since = before - pd.Timedelta(seconds=max(reach))
+            count = 0
+            for records in self._records_since(layer, since, before, "cross-check"):
+                count += len(records)
+                self._follow_cross_check(layer, records)
+            restored.append(f"{layer}: {count} records")
+        if restored:
+            self._note(
+                "Restored cross-check memory (%s) in %.2fs",
+                "; ".join(restored),
+                time.monotonic() - started,
+            )
+
+    def _records_since(self, layer, since, before, check):
+        """
+        A layer's scored records from `since` until `before`, in id order, in
+        batches, to refill the memory of `check` (its name, for the log).
+        """
         after = self._trained_until[layer]
         fetched = 0
         while fetched < REPEAT_REBUILD_RECORDS:
@@ -1412,14 +1515,29 @@ class DetectionService:
             fetched += len(records)
             yield records
         logger.warning(
-            "%s: replay check memory restored from the first %d records of the window; "
+            "%s: %s memory restored from the first %d records of the window; "
             "later ones are compared only from now on",
             layer,
+            check,
             REPEAT_REBUILD_RECORDS,
         )
 
     def _follow_repeats(self, layer, records):
         """Add records to the repeat check's memory, per the model that scores each source."""
+        for _, bundle, rows in self._per_model(layer, records):
+            fields = self._model_fields(layer, bundle)
+            self._repeats.check(layer, rows, fields, bundle.get("repeats"))
+
+    def _follow_cross_check(self, layer, records):
+        """The same for the cross-check's memory, where it is configured."""
+        for device_class, bundle, rows in self._per_model(layer, records):
+            features = model_features(self.features, self.class_features, layer, device_class)
+            if features.cross_check is not None:
+                fields = self._model_fields(layer, bundle)
+                self._cross.check(layer, rows, fields, bundle.get("cross_check"))
+
+    def _per_model(self, layer, records):
+        """(device class, model, the records it scores) for each model that scores any."""
         if records.empty:
             return
         sources = records["source_id"].fillna(DEFAULT_SOURCE_ID).astype(str)
@@ -1433,8 +1551,7 @@ class DetectionService:
                 if device_class is None
                 else self.class_bundles[(layer, device_class)]
             )
-            fields = self._model_fields(layer, bundle)
-            self._repeats.check(layer, records[rows.to_numpy()], fields, bundle.get("repeats"))
+            yield device_class, bundle, records[rows.to_numpy()]
 
     def _rebuild_history(self, before):
         """

@@ -574,16 +574,16 @@ def reproduce(
 
     The comparison scores the training records (a probe set fixed by the
     provenance) with both pipelines, and compares the calibration, training
-    range and extent, and the repeat, stuck-value and paired-field checks. Identical results
-    need the same
-    records, code and library versions; the report lists the versions that differ.
+    range and extent, and the repeat, stuck-value, paired-field and cross-checks.
+    Identical results need the same records, code and library versions; the
+    report lists the versions that differ.
     :param bundle: The model, as load_signed_bundle returns it.
     :param training_data: A training data export to use instead of the database
         (see check_training_data).
     :return: A report with "status": "identical", "different", or the data
         check's "changed" or "unavailable".
     """
-    from protego_cps.detection import pairs, repeats, stuck
+    from protego_cps.detection import crosscheck, pairs, repeats, stuck
     from protego_cps.feature_config import LayerFeatures
     from protego_cps.processing.features import fit_layer, training_extent, training_range
 
@@ -633,6 +633,9 @@ def reproduce(
         )
         == saved_pairs
     )
+    same_cross_check = "cross_check" not in bundle or (
+        crosscheck.learn(records, list(features.fields)) == bundle["cross_check"]
+    )
     report.update(
         {
             "records": int(len(records)),
@@ -643,6 +646,7 @@ def reproduce(
             "repeats_identical": same_repeats,
             "stuck_identical": same_stuck,
             "pairs_identical": same_pairs,
+            "cross_check_identical": same_cross_check,
         }
     )
     identical = (
@@ -652,6 +656,7 @@ def reproduce(
         and same_repeats
         and same_stuck
         and same_pairs
+        and same_cross_check
     )
     report["status"] = "identical" if identical else "different"
     return report

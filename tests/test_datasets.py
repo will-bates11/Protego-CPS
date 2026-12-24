@@ -793,6 +793,28 @@ def test_harness_detects_the_injected_attacks(hai_fixture):
     for margin, events in paired["margins"].items():
         assert events["attacks_detected"] == 0 and events["false_alarms"] == 0, margin
         assert events["normal_disagreeing"] == 0.0, margin
+    # The cross-check, without a model: the attacks move single tags.
+    cross = report["cross_check"]
+    assert cross["tags"] == 3 and cross["learned"]
+    assert list(cross["margins"]) == ["0.0", "0.5"]
+    assert cross["margins"]["0.0"]["attacks_detected"] == 3
+    # What an attack changed is an input for 30 records after it, and in the
+    # ten-second average: those readings may be flagged, within its grace.
+    after = 3 * (30 + 10) / int((~dataset.test["attack"]).sum())
+    for margin, events in cross["margins"].items():
+        assert events["attacks"] == 3 and events["false_alarms"] == 0, margin
+        assert events["normal_unexplained"] <= after, margin
+
+
+def test_the_cross_check_report_says_when_nothing_could_be_learned(hai_fixture):
+    from protego_cps.evaluation.dataset_evaluation import evaluate_cross_check
+
+    dataset = hai.load(str(hai_fixture))
+    short = dataclasses.replace(dataset, train=dataset.train.iloc[:200])
+    cross = evaluate_cross_check(short, dataset.window_seconds)
+    assert not cross["learned"]
+    for events in cross["margins"].values():
+        assert events["attacks_detected"] == 0 and events["false_alarms"] == 0
 
 
 def test_the_pair_check_report_finds_a_copy_that_stops_following(hai_fixture):
@@ -849,11 +871,13 @@ def test_the_whole_plant_model_is_reported_with_each_optional_check(hai_fixture)
         "range_alert": 0.25,
         "stuck_values": 2.0,
         "pair_check": 0.5,
+        "cross_check": 0.0,
     }
     alone = {
         "range_alert": report["range_alert"]["margins"]["0.25"],
         "stuck_values": report["stuck_values"]["factors"]["2.0"],
         "pair_check": report["pair_check"]["margins"]["0.5"],
+        "cross_check": report["cross_check"]["margins"]["0.0"],
     }
     found = set(model["events"]["attacks_found"])
     for name, part in combined.items():

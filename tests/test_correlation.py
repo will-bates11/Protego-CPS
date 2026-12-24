@@ -58,6 +58,7 @@ def test_all_three_layers_in_one_window_is_high_severity():
         "outside_range": 0,
         "stuck": 0,
         "disagreeing": 0,
+        "unexplained": 0,
         "record_ids": [21, 22],
     }
 
