@@ -236,6 +236,24 @@ def test_a_malformed_state_is_ignored(state):
     assert gate.knows(["a"]).all()
 
 
+@pytest.mark.parametrize("value", ["NaT", None])
+@pytest.mark.parametrize("key", ["since", "last"])
+def test_a_flood_without_a_time_is_ignored(key, value):
+    gate = NewSourceGate(1, 60)
+    gate.admit("sensor", ids("a", 2), at(0))
+    state = json.loads(json.dumps(gate.state()))
+    state["flood"][key] = value
+    assert not NewSourceGate(1, 60).restore(state)
+
+
+def test_a_window_that_is_not_a_time_is_ignored():
+    gate = NewSourceGate(1, 60)
+    gate.admit("sensor", ids("a", 1), at(0))
+    state = json.loads(json.dumps(gate.state()))
+    state["window"] = "NaT"
+    assert not NewSourceGate(1, 60).restore(state)
+
+
 def test_the_limit_must_be_positive():
     with pytest.raises(ValueError):
         NewSourceGate(0, 60)

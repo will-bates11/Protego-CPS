@@ -232,6 +232,13 @@ def test_upgrade_without_checkpoint_resumes_after_stored_findings(storage, train
     assert len(storage.anomalies) == 1
 
 
+def test_a_stored_window_that_is_not_a_time_is_refused(storage):
+    # As PostgreSQL refuses to cast it to a timestamp.
+    storage.insert_anomalies([{"layer": "sensor", "details": {"window_start": "NaT"}}])
+    with pytest.raises(ValueError, match="NaT"):
+        storage.detection_progress()
+
+
 def test_fresh_database_starts_from_training(storage, trained_dir):
     assert storage.detection_progress() == {
         "latest_window_start": None,

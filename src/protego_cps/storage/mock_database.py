@@ -438,7 +438,7 @@ class MockStorage:
         """See PostgresStorage.detection_progress."""
         with self._lock:
             starts = [
-                pd.Timestamp(a["anomaly_details"]["window_start"])
+                datetime.fromisoformat(a["anomaly_details"]["window_start"])
                 for a in self.anomalies
                 if isinstance(a["anomaly_details"], dict)
                 and a["anomaly_details"].get("window_start")

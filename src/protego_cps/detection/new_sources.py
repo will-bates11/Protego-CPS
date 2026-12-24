@@ -69,6 +69,18 @@ def _digest(source: str) -> str:
     return hashlib.blake2b(source.encode("utf-8", "backslashreplace"), digest_size=8).hexdigest()
 
 
+def _saved_time(value: Any) -> pd.Timestamp:
+    """
+    A time from a saved state. pandas reads "NaT" and None as a time that is
+    missing, which compares false with every other, instead of refusing them.
+    :raises ValueError: If the value is not a time.
+    """
+    stamp = pd.Timestamp(value)
+    if not isinstance(stamp, pd.Timestamp):
+        raise ValueError("not a time")
+    return stamp
+
+
 def flood_id(scope: str, since: str) -> str:
     """The finding_id of a flood: per detection scope and first refusal."""
     return hashlib.sha256(f"{FLOOD_ID_DOMAIN}|{scope}|{since}".encode()).hexdigest()
@@ -313,14 +325,14 @@ class NewSourceGate:
             if not isinstance(state, Mapping) or state.get("version") != STATE_VERSION:
                 raise ValueError("unknown version")
             known = [str(source) for source in list(state["known"])]
-            window = pd.Timestamp(state["window"]) if state.get("window") else None
+            window = _saved_time(state["window"]) if state.get("window") else None
             admitted = int(state["admitted"])
             flood = None
             saved = state["flood"]
             if saved is not None:
                 flood = Flood(
-                    since=pd.Timestamp(saved["since"]),
-                    last=pd.Timestamp(saved["last"]),
+                    since=_saved_time(saved["since"]),
+                    last=_saved_time(saved["last"]),
                     records={
                         str(layer): int(n)
                         for layer, n in dict(saved["records"]).items()
