@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -197,13 +198,21 @@ def test_replays_and_restarts_write_the_same_versions(storage, tmp_path):
     assert {n: (directory / n).read_bytes() for n in files(directory)} == written
 
 
-def test_directory_output_is_private_and_atomic(storage, tmp_path):
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_directory_output_is_private(storage, tmp_path):
     directory = tmp_path / "stix"
     store(storage, finding("f1"))
     asyncio.run(StixExporter(StixDirectory(str(directory)), "low").deliver(storage))
     (name,) = files(directory)
     assert (directory / name).stat().st_mode & 0o777 == 0o600
     assert directory.stat().st_mode & 0o777 == 0o700
+
+
+def test_directory_output_is_atomic(storage, tmp_path):
+    directory = tmp_path / "stix"
+    store(storage, finding("f1"))
+    asyncio.run(StixExporter(StixDirectory(str(directory)), "low").deliver(storage))
+    (name,) = files(directory)
     assert not list(directory.glob("*.tmp"))
     assert name.startswith("incident--") and ":" not in name
 

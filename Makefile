@@ -3,12 +3,24 @@
 
 PYTHON ?= python
 
-.PHONY: check ci format-check lint typecheck test unit integration audit docker image-scan lock lock-upgrade lock-check format
+# On Windows, Git's shell would rewrite container paths such as /app to
+# Windows ones in the arguments of docker. No effect elsewhere.
+export MSYS_NO_PATHCONV = 1
+
+.PHONY: check ci check-container ci-container format-check lint typecheck test unit integration audit docker image-scan lock lock-upgrade lock-check format
 
 check: format-check lint typecheck test audit
 
 # Everything CI runs for the current interpreter, including the image build.
 ci: check lock-check docker
+
+# The same gate with the Python checks in a Linux container, for machines the
+# tests do not run on directly (Windows). Needs only Docker, a POSIX shell and
+# make on the host.
+ci-container: check-container lock-check docker
+
+check-container:
+	PG_IMAGE=$(PG_IMAGE) MQTT_IMAGE=$(MQTT_IMAGE) sh scripts/check-container.sh
 
 format-check:
 	$(PYTHON) -m ruff format --check .
@@ -88,6 +100,8 @@ audit:
 # image (Linux, Python 3.15). It is generated inside that image so the pins
 # match it on any development platform. DOCKER_LOCK_ARGS passes extra
 # `docker run` options, for example a proxy.
+# Only what the build reads is copied: a virtual environment in the repository
+# takes minutes to copy from a Windows host.
 LOCK_IMAGE ?= python:3.15.2-slim@sha256:63bb298d2b7b88f176f51b5189f54ce6535c997682ea70885d2132f5d473a8a5
 PIP_TOOLS_VERSION ?= 7.6.1
 DOCKER_LOCK_ARGS ?=
@@ -98,7 +112,8 @@ LOCK_COMPILE = pip-compile --quiet --generate-hashes --allow-unsafe --all-build-
 define run_lock
 docker run --rm $(DOCKER_LOCK_ARGS) -v "$(CURDIR)":/src:ro $(LOCK_IMAGE) sh -c \
 	'pip install --quiet --root-user-action=ignore --disable-pip-version-check pip-tools==$(PIP_TOOLS_VERSION) >/dev/null \
-	 && cp -r /src /work && cd /work && rm -rf src/*.egg-info \
+	 && mkdir /work && cd /src && cp -r pyproject.toml README.md LICENSE requirements*.txt src /work \
+	 && cd /work && rm -rf src/*.egg-info \
 	 && { [ -f $(2) ] || cp requirements.txt $(2); } \
 	 && $(LOCK_COMPILE) $(1) --output-file $(2) pyproject.toml >&2 && cat $(2)'
 endef
@@ -151,7 +166,7 @@ docker:
 		-f docker-compose.bridge.tls.yml -f docker-compose.bridge.monitoring.yml config > /dev/null
 	# The detection image has no bridge dependencies; the bridge variant has them.
 	# The Modbus bridge needs none and runs from the detection image.
-	! docker run --rm protego-cps:ci python -c 'import paho'
+	if docker run --rm protego-cps:ci python -c 'import paho'; then exit 1; fi
 	docker run --rm -e DB_MOCK=true protego-cps:ci protego-cps-bridge modbus --help > /dev/null
 	docker build --build-arg REQUIREMENTS=requirements-mqtt.txt -t protego-cps-bridge:ci .
 	test "$$(docker run --rm protego-cps-bridge:ci id -u)" != "0"

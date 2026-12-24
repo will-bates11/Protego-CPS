@@ -2,7 +2,7 @@
 
 ## Setup
 
-Python 3.11 to 3.15 is supported. Docker is needed for the tests (they start a throwaway PostgreSQL container), the image checks and the dependency lock.
+Python 3.11 to 3.15 is supported. Docker is needed for the tests (they start a throwaway PostgreSQL container), the image checks and the dependency lock. The tests need Linux: on Windows, see "On Windows" below.
 
 ```bash
 python -m venv .venv
@@ -23,10 +23,24 @@ The Makefile is the source of truth; CI runs the same targets.
 | `make docker` | Builds the image and checks it runs unprivileged, contains only runtime files and passes the validate, health and evaluate commands |
 | `make lock-check` | Fails if `requirements.txt` no longer matches `pyproject.toml` |
 | `make ci` | All of the above |
+| `make check-container` | `make check` inside a Linux container, with only Docker needed on the host (see "On Windows") |
+| `make ci-container` | `make ci` with `make check-container` in place of `make check` |
 | `make image-scan` | After `make docker`: lists the image's packages with Syft and checks them with Grype against its vulnerability database (downloaded from `grype.anchore.io`); fails on a fixable high or critical vulnerability. Not part of `make ci`, since it needs that host; CI runs it on every push and weekly |
 | `make format` | Applies the formatter |
 
-Run `make ci` before pushing. Do not skip, disable or weaken a test or a security check to get a change through; fix the cause, or open an issue explaining why it cannot be fixed yet.
+Run `make ci` before pushing (on Windows, `make ci-container`). Do not skip, disable or weaken a test or a security check to get a change through; fix the cause, or open an issue explaining why it cannot be fixed yet.
+
+### On Windows
+
+The tests do not all pass when they run directly on Windows: some use Unix paths, file modes, signals or modules, and a skipped test fails the run. Run the gate in a Linux container instead, from Git Bash with Docker Desktop running:
+
+```bash
+mingw32-make ci-container
+```
+
+`mingw32-make` is GNU Make as MinGW-w64 installs it; any GNU Make works. Python is not needed on the host. The first run builds the development image from `Dockerfile.dev`. Later runs reuse the dependencies installed then until `pyproject.toml` changes; run `docker build --no-cache -f Dockerfile.dev -t protego-cps-dev:ci .` to install the newest allowed versions, as CI does on every run.
+
+A virtual environment on Windows is still useful for an editor, `make format`, `make lint`, `make typecheck` and single test files.
 
 ## Dependencies
 

@@ -1,0 +1,31 @@
+# What Dockerfile.dev copies: the files the gate checks. This file keeps
+# everything else, including secrets, out of the build context.
+**
+!.env.example
+!.dockerignore
+!.gitattributes
+!.gitignore
+!.github/
+!CHANGELOG.md
+!CONTRIBUTING.md
+!DEPLOYMENT.md
+!Dockerfile
+!Dockerfile.dev
+!LICENSE
+!Makefile
+!README.md
+!SECURITY.md
+!docker-compose*.yml
+!docs/
+!examples/
+!monitoring/
+!pyproject.toml
+!requirements.txt
+!requirements-mqtt.txt
+!scripts/
+!security/
+!src/
+!tests/
+**/__pycache__
+**/*.egg-info
+**/.env

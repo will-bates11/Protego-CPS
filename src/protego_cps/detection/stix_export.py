@@ -498,6 +498,10 @@ class StixDirectory:
             except FileNotFoundError:
                 pass
             raise
+        if os.name == "nt":
+            # Windows does not open directories as files, so the rename cannot
+            # be flushed: a power failure right after it may lose the file.
+            return
         directory = os.open(self.path, os.O_RDONLY)
         try:
             os.fsync(directory)

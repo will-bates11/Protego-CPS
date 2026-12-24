@@ -216,6 +216,8 @@ MODEL_SIGNING_KEY_FILE=/etc/protego/signing/model_signing_key.pem protego-cps tr
 
 ### Option 3: Windows without Docker
 
+Experimental: the validation gate tests the services on Linux only (see "Status and Known Limitations" in the README).
+
 Requires Python 3.11+, Java 17+ on `PATH`, Windows 10 1803 or later (for `tar`), and a PostgreSQL server.
 
 ```bat
@@ -683,7 +685,7 @@ Each bundle holds the `identity` of the Protego project and the `extension-defin
 Ids are derived from the incident (UUIDv5 under the project's namespace), so re-deliveries, replays and restarts never create new objects. STIX says object ids SHOULD be UUIDv4; that is the one recommendation not followed, on purpose. The tests run every generated bundle through the OASIS `stix2-validator` in strict mode, with only that check disabled.
 
 - **TAXII**: the objects are posted to `<ALERT_TAXII_URL>objects/` with the TAXII 2.1 media type, with a bearer token or basic authentication, over TLS verified against `ALERT_TAXII_CAFILE`. A 2xx response is delivery. A 400, 413, 415 or 422, or a status reporting failed objects, is a rejection: the alert is counted as failed and not sent again. Anything else (an outage, a timeout, 401, 403, 5xx) is retried. Redirects are not followed, so credentials never go to another address. The standard `HTTPS_PROXY` and `NO_PROXY` variables apply.
-- **Directory**: each incident version is written to `ALERT_STIX_DIR` as `<incident id>--<modified>.json`, readable by the service's user only (the directory is created with mode 0700), written to a temporary file, fsynced and renamed, so a reader never sees half a file. Writing the same version again gives the same file. Move the files to the other network and import them there as STIX 2.1 bundles.
+- **Directory**: each incident version is written to `ALERT_STIX_DIR` as `<incident id>--<modified>.json`, readable by the service's user only (the directory is created with mode 0700), written to a temporary file, fsynced and renamed, so a reader never sees half a file. (On Windows the modes do not apply, so restrict the directory with its security settings, and the rename is not flushed: a power failure right after it can lose the file.) Writing the same version again gives the same file. Move the files to the other network and import them there as STIX 2.1 bundles.
 
 On the platform, create a TAXII 2.1 collection that accepts writes, with a dedicated account allowed to write to that collection only, and set `ALERT_TAXII_URL` to the collection's URL (`https://<server>/<api root>/collections/<id>/`) and `ALERT_TAXII_TOKEN_FILE` (or `ALERT_TAXII_USER` and `ALERT_TAXII_PASSWORD_FILE`) to that account's credentials. Platforms that only read from TAXII servers, rather than accept posts, need the directory output and their file import instead. The exporter was tested against a minimal TAXII 2.1 endpoint, not against a particular platform.
 

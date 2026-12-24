@@ -103,6 +103,7 @@ scripts/                  # Windows setup scripts, development TLS certificates,
 examples/                 # Bridge mapping examples; invariant files for the evaluation (experimental)
 tests/                    # Test suite
 Dockerfile                # Container image
+Dockerfile.dev            # Development image for `make check-container`
 docker-compose.yml        # Kafka, PostgreSQL and the application
 docker-compose.tls.yml    # Override enabling Kafka TLS and SCRAM authentication
 docker-compose.direct.yml # Override for a single site without Kafka
@@ -157,6 +158,10 @@ make check
 # Everything CI runs, including the Docker image checks.
 # CI mirrors this target; run it locally before pushing
 make ci
+
+# The same with the Python checks in a Linux container. Use this on Windows,
+# where the tests do not all run directly (see CONTRIBUTING.md)
+make ci-container
 
 # After make docker: scan the image's packages for known vulnerabilities
 # (Syft and Grype; downloads Grype's database from grype.anchore.io)
@@ -222,6 +227,7 @@ Implemented: everything described above, in [DEPLOYMENT.md](DEPLOYMENT.md) and i
 Experimental:
 
 - The Windows batch and PowerShell scripts in `scripts/`. `setup_kafka.ps1` has been exercised with PowerShell 7 on Linux; the `.bat` files have not been run on Windows by the maintainers.
+- Running the services directly on Windows ("Windows without Docker" in [DEPLOYMENT.md](DEPLOYMENT.md)). They are developed for Linux and the validation gate tests them on it only. On Windows, files that hold secrets are not protected by their mode, and Ctrl+C is the only clean stop. Docker Desktop or WSL is the recommended way.
 
 Known limitations:
 

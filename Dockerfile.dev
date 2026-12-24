@@ -1,0 +1,25 @@
+# Development image for `make check-container`: the repository with its
+# development dependencies, so that the gate runs on Linux from any machine
+# with Docker. Not a deployment image; that is Dockerfile.
+FROM python:3.15.2-slim@sha256:63bb298d2b7b88f176f51b5189f54ce6535c997682ea70885d2132f5d473a8a5
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends make \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home dev \
+    && install -d -o dev -g dev /work
+
+# Not root: tests rely on file permissions being enforced.
+USER dev
+WORKDIR /work
+RUN python -m venv /home/dev/venv
+ENV PATH=/home/dev/venv/bin:$PATH
+
+# The dependencies depend on pyproject.toml only, so a change to the code does
+# not install them again.
+COPY --chown=dev:dev pyproject.toml README.md LICENSE ./
+RUN mkdir -p src/protego_cps \
+    && touch src/protego_cps/__init__.py \
+    && pip install --no-cache-dir --disable-pip-version-check -e ".[dev]"
+
+COPY --chown=dev:dev . .
