@@ -7,8 +7,10 @@ monitoring port (SPAN or TAP): one JSON line per read response seen on the
 wire. The bridge opens that file for reading and never opens a connection to
 the control network. A line whose values hold every field of a mapped device
 becomes that device's record, with the time Zeek saw the response as its
-event time. The bridge starts at the end of the file: what was logged while
-it was not running is not read.
+event time. The bridge starts at the end of the file, or with a "state_file"
+in the mapping where it stopped (see log_position): then the lines logged
+meanwhile are read, up to "catch_up_seconds" old. Of a log rotated meanwhile
+only the new file is read.
 
 Polling mode reads the devices itself, for sites without a monitoring port.
 The only requests it can build are the four read function codes (1 to 4, see
@@ -33,11 +35,11 @@ import struct
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, BinaryIO
 
 from protego_cps import metrics
-from protego_cps.bridge import sink_check
+from protego_cps.bridge import log_position, sink_check
 from protego_cps.bridge.modbus_mapping import (
     ADDRESSES,
     BIT_FUNCTIONS,
@@ -59,6 +61,9 @@ BRIDGE = "modbus"
 FOLLOW_SECONDS = 0.5
 MAX_LINE_BYTES = 64 * 1024
 READ_BYTES = 1024 * 1024
+# How often the position in the log is saved while lines arrive: after a crash
+# (not a stop), the lines of at most this long are read again.
+SAVE_SECONDS = 1.0
 # While the same problem lasts, it is logged this often.
 PROBLEM_LOG_SECONDS = 300.0
 # Polling mode: waits between attempts to reach a server that fails.
@@ -246,6 +251,9 @@ class ModbusBridge:
         # Passive: the log file is open. Polling: per server, whether the
         # last read of it was answered.
         self.log_open = False
+        # Passive: the offset after the last line dealt with, and the last saved.
+        self._done = 0
+        self._saved: tuple[int | None, float] = (None, 0.0)
         self.answering: dict[tuple[str, int], bool] = {}
         self._by_endpoint: dict[tuple[str, int, int, int], list[Device]] = {}
         for device in mapping.devices:
@@ -299,19 +307,35 @@ class ModbusBridge:
 
     # Passive mode
 
-    async def _lines(self, lines: list[bytes]) -> None:
+    async def _lines(
+        self, handle: BinaryIO, lines: list[tuple[bytes, int]], oldest: datetime | None = None
+    ) -> int:
+        """
+        Produce the records of complete lines, moving self._done past each.
+        :param handle: The log, to save the position on the way.
+        :param lines: Each line, and the offset in the log after it.
+        :param oldest: Readings from before this are skipped.
+        :return: How many were.
+        """
+        skipped = 0
         rejected: Counter[str] = Counter()
         first: dict[str, str] = {}
-        for line in lines:
+        for line, end in lines:
+            self._save_position(handle)
             try:
                 server, port, unit, function, start, values, when = parse_log_line(line)
             except Rejected as e:
                 rejected[str(e)] += 1
                 first.setdefault(str(e), "a line of the Zeek log")
+                self._done = end
                 continue
+            devices = self._by_endpoint.get((server, port, unit, function), ())
+            if devices and oldest is not None and when < oldest:
+                skipped += 1
+                devices = ()
             # A read that holds none of a device's blocks is someone else's
             # traffic, not a fault.
-            for device in self._by_endpoint.get((server, port, unit, function), ()):
+            for device in devices:
                 try:
                     await self._produce(device, start, values, when)
                 except Rejected as e:
@@ -319,11 +343,78 @@ class ModbusBridge:
                         continue
                     rejected[str(e)] += 1
                     first.setdefault(str(e), f"source {device.source_id}")
+            self._done = end
         self._dropped(rejected, first)
+        if skipped:
+            metrics.BRIDGE_MESSAGES.inc(skipped, bridge=BRIDGE, outcome="too_old")
+        return skipped
+
+    def _load_position(self, path: str) -> log_position.Position | None:
+        """Where an earlier run stopped, or None to start at the end of the log."""
+        state_file = self.mapping.state_file
+        if state_file is None:
+            return None
+        try:
+            saved = log_position.load(state_file)
+            if saved is not None and saved.log != path:
+                raise log_position.Unusable("it is about another log")
+        except log_position.Unusable as e:
+            logger.warning(
+                "Cannot use the state file %s (%s): starting at the end of the Zeek log",
+                state_file,
+                e,
+            )
+            return None
+        if saved is None:
+            logger.info("No saved position in %s: starting at the end of the Zeek log", state_file)
+        return saved
+
+    def _resume(self, handle: BinaryIO, saved: log_position.Position, size: int) -> None:
+        """Go to where an earlier run stopped, or to the start of a log begun since."""
+        if saved.offset <= size and saved == log_position.position_at(
+            handle, saved.log, saved.offset
+        ):
+            handle.seek(saved.offset)
+            return
+        logger.warning(
+            "The Zeek log %s was rotated or replaced while the bridge was stopped: reading the "
+            "new file from its start; what else was logged to the old one is not read",
+            saved.log,
+        )
+
+    def _save_position(self, handle: BinaryIO, now: bool = False) -> None:
+        """Save self._done if it moved: at most every SAVE_SECONDS, or `now`."""
+        state_file = self.mapping.state_file
+        offset, at = self._saved
+        if state_file is None or self._done == offset:
+            return
+        if not now and time.monotonic() - at < SAVE_SECONDS:
+            return
+        self._saved = (offset, time.monotonic())
+        try:
+            log_position.save(
+                state_file,
+                log_position.position_at(handle, self.mapping.zeek_log or "", self._done),
+            )
+        except OSError as e:
+            self._problems.warn(
+                "state",
+                "Cannot save the position in the Zeek log to %s: %s; after a restart, lines may "
+                "be read again or missed",
+                state_file,
+                e.strerror or type(e).__name__,
+            )
+            return
+        self._saved = (self._done, time.monotonic())
+        self._problems.clear("state")
 
     async def _follow(self) -> None:
         path = self.mapping.zeek_log or ""
-        handle = None
+        saved = self._load_position(path)
+        # Up to here the lines were logged while the bridge was stopped.
+        catch_up_end = 0
+        skipped = 0
+        handle: BinaryIO | None = None
         identity = None
         pending = b""
         skipping = False
@@ -349,17 +440,30 @@ class ModbusBridge:
                         continue
                     status = os.fstat(handle.fileno())
                     identity = (status.st_dev, status.st_ino)
-                    if first_open:
+                    catch_up_end = skipped = 0
+                    if saved is not None:
+                        self._resume(handle, saved, status.st_size)
+                        saved = None
+                        catch_up_end = status.st_size
+                    elif first_open:
                         # The file was there when the bridge started: only what
                         # Zeek logs from now on; see the module docstring.
                         handle.seek(0, os.SEEK_END)
-                        first_open = False
+                    first_open = False
                     pending, skipping = b"", False
+                    self._done = handle.tell()
+                    self._saved = (None, 0.0)
+                    self._save_position(handle, now=True)
                     self.log_open = True
                     metrics.BRIDGE_CONNECTED.set(1, bridge=BRIDGE)
                     self._problems.clear("log")
                     logger.info("Following the Zeek log %s", path)
-                chunk = handle.read(READ_BYTES)
+                behind = catch_up_end - handle.tell()
+                oldest = None
+                if behind > 0:
+                    oldest = self.clock() - timedelta(seconds=self.mapping.catch_up_seconds)
+                start = handle.tell() - len(pending)
+                chunk = handle.read(min(behind, READ_BYTES) if behind > 0 else READ_BYTES)
                 if chunk:
                     lines, pending, skipping, dropped = _split(pending + chunk, skipping)
                     if dropped:
@@ -369,8 +473,25 @@ class ModbusBridge:
                             dropped,
                             MAX_LINE_BYTES,
                         )
-                    await self._lines(lines)
+                    skipped += await self._lines(
+                        handle, [(line, start + end) for line, end in lines], oldest
+                    )
+                    if not skipping:
+                        self._done = handle.tell() - len(pending)
+                    self._save_position(handle)
+                    if behind > 0 and handle.tell() >= catch_up_end:
+                        logger.info("Read what was logged to %s while the bridge was stopped", path)
+                        if skipped:
+                            logger.warning(
+                                "Skipped %d reading(s) logged while the bridge was stopped: older "
+                                "than %g s (catch_up_seconds)",
+                                skipped,
+                                self.mapping.catch_up_seconds,
+                            )
+                    # A long backlog must not keep the bridge from being stopped.
+                    await asyncio.sleep(0)
                     continue
+                self._save_position(handle)
                 # Nothing new: has Zeek rotated the log (a new file under the
                 # same name), or was it truncated?
                 try:
@@ -386,6 +507,7 @@ class ModbusBridge:
                 await asyncio.sleep(FOLLOW_SECONDS)
         finally:
             if handle is not None:
+                self._save_position(handle, now=True)
                 handle.close()
             self.log_open = False
             metrics.BRIDGE_CONNECTED.set(0, bridge=BRIDGE)
@@ -500,25 +622,28 @@ class ModbusBridge:
             metrics.BRIDGE_CONNECTED.set(0, bridge=BRIDGE)
 
 
-def _split(data: bytes, skipping: bool) -> tuple[list[bytes], bytes, bool, int]:
+def _split(data: bytes, skipping: bool) -> tuple[list[tuple[bytes, int]], bytes, bool, int]:
     """
     Complete lines of the data read so far.
     :param skipping: Whether the data starts inside a line that was too long.
-    :return: (lines, the unfinished rest, whether the rest is inside a line
-        that is too long, lines dropped for their length)
+    :return: (lines, each with where the next one starts in the data; the
+        unfinished rest; whether the rest is inside a line that is too long;
+        lines dropped for their length)
     """
     lines = []
     dropped = 0
+    end = 0
     parts = data.split(b"\n")
     rest = parts.pop()
     for part in parts:
+        end += len(part) + 1
         if skipping:
             skipping = False
             dropped += 1
         elif len(part) > MAX_LINE_BYTES:
             dropped += 1
         elif part.strip():
-            lines.append(part)
+            lines.append((part, end))
     if skipping:
         rest = b""
     elif len(rest) > MAX_LINE_BYTES:

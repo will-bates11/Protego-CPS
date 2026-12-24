@@ -37,13 +37,13 @@ WORKDIR /app
 COPY --from=build /opt/venv /opt/venv
 # keys/ holds mount points for the model key volumes and the database password
 # volumes (keys/db/<service>), and stix/ the mount point for STIX bundle files
-# (ALERT_STIX_DIR); a new named volume takes the ownership and mode of the
-# directory it is mounted on, so these start out usable by the application
-# user only.
-RUN mkdir -p logs models stix keys/signing keys/trusted \
+# (ALERT_STIX_DIR), and state/ the one for the Modbus bridge's state file; a
+# new named volume takes the ownership and mode of the directory it is mounted
+# on, so these start out usable by the application user only.
+RUN mkdir -p logs models state stix keys/signing keys/trusted \
         keys/db/ingest keys/db/detect keys/db/train keys/db/prune keys/db/view \
-    && chown -R protego:protego logs models stix keys \
-    && chmod 700 stix keys/signing keys/db/ingest keys/db/detect keys/db/train keys/db/prune \
+    && chown -R protego:protego logs models state stix keys \
+    && chmod 700 state stix keys/signing keys/db/ingest keys/db/detect keys/db/train keys/db/prune \
         keys/db/view
 
 USER 10001:10001

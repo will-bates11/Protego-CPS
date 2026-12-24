@@ -24,6 +24,11 @@ devices itself). Polling needs "polling_approved_by", naming who approved
 sending requests to these devices, and takes "interval_seconds" (default 5,
 at least 1) and "timeout_seconds" (default 3).
 
+In passive mode "state_file", an absolute path the bridge can write, makes a
+restart resume the log where the bridge stopped, for lines at most
+"catch_up_seconds" old (default 3600). Without it a restart begins at the end
+of the log.
+
 Each entry of "devices" makes the records of one source and layer from one
 table of one Modbus server and unit: "holding" (function code 3), "input"
 (4), "coil" (1) or "discrete" (2). Addresses are the protocol's, from 0 (the
@@ -80,6 +85,10 @@ DEFAULT_INTERVAL_SECONDS = 5.0
 MIN_INTERVAL_SECONDS = 1.0
 MAX_INTERVAL_SECONDS = 3600.0
 DEFAULT_TIMEOUT_SECONDS = 3.0
+DEFAULT_CATCH_UP_SECONDS = 3600.0
+# Ingestion's default bound on past event times (INGEST_MAX_PAST_SKEW_SECONDS):
+# older readings would be stored as if they were new.
+MAX_CATCH_UP_SECONDS = 86400.0
 
 _FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _SOURCE_ID = re.compile(SOURCE_ID_PATTERN)
@@ -88,6 +97,8 @@ _KAFKA_TOPIC = re.compile(r"[A-Za-z0-9._-]{1,249}")
 _TOP_KEYS = {
     "mode",
     "zeek_log",
+    "state_file",
+    "catch_up_seconds",
     "polling_approved_by",
     "interval_seconds",
     "timeout_seconds",
@@ -141,6 +152,8 @@ class ModbusMapping:
     polling_approved_by: str | None
     interval_seconds: float
     timeout_seconds: float
+    state_file: str | None = None
+    catch_up_seconds: float = DEFAULT_CATCH_UP_SECONDS
 
 
 def _only(data: Mapping[str, Any], allowed: set[str], where: str) -> None:
@@ -283,6 +296,20 @@ def _device(data: Any, index: int, fields_of: Mapping[str, set[str]], passive: b
     )
 
 
+def _state_file(data: Mapping[str, Any], zeek_log: str) -> str | None:
+    if "state_file" not in data:
+        if "catch_up_seconds" in data:
+            raise MappingError("catch_up_seconds needs state_file")
+        return None
+    path = data["state_file"]
+    if not isinstance(path, str) or not os.path.isabs(path) or "\x00" in path:
+        raise MappingError("state_file must be an absolute path")
+    if os.path.normpath(path) == os.path.normpath(zeek_log):
+        # The bridge replaces its state file.
+        raise MappingError("state_file must not be the Zeek log")
+    return path
+
+
 def parse_mapping(text: str, fields_of: Mapping[str, set[str]]) -> ModbusMapping:
     """
     Parse and validate a mapping.
@@ -300,7 +327,7 @@ def parse_mapping(text: str, fields_of: Mapping[str, set[str]]) -> ModbusMapping
     if mode not in MODES:
         raise MappingError('mode must be "passive" or "polling"')
     passive = mode == "passive"
-    zeek_log = approved = None
+    zeek_log = state_file = approved = None
     if passive:
         for key in ("polling_approved_by", "interval_seconds", "timeout_seconds"):
             if key in data:
@@ -310,9 +337,11 @@ def parse_mapping(text: str, fields_of: Mapping[str, set[str]]) -> ModbusMapping
             raise MappingError(
                 "zeek_log must be the absolute path of the log written by protego-modbus.zeek"
             )
+        state_file = _state_file(data, zeek_log)
     else:
-        if "zeek_log" in data:
-            raise MappingError("zeek_log applies to passive mode only")
+        for key in ("zeek_log", "state_file", "catch_up_seconds"):
+            if key in data:
+                raise MappingError(f"{key} applies to passive mode only")
         approved = data.get("polling_approved_by")
         if not isinstance(approved, str) or not 3 <= len(approved.strip()) <= 200:
             # Polling sends requests to control devices; someone answerable for
@@ -352,6 +381,15 @@ def parse_mapping(text: str, fields_of: Mapping[str, set[str]]) -> ModbusMapping
         ),
         timeout_seconds=_number(
             data, "timeout_seconds", "the mapping", DEFAULT_TIMEOUT_SECONDS, 0.1, 60.0
+        ),
+        state_file=state_file,
+        catch_up_seconds=_number(
+            data,
+            "catch_up_seconds",
+            "the mapping",
+            DEFAULT_CATCH_UP_SECONDS,
+            1.0,
+            MAX_CATCH_UP_SECONDS,
         ),
     )
 

@@ -993,7 +993,7 @@ Not supported yet: one reading per message (a topic per tag, which needs combini
 
 ### OPC UA
 
-There is no OPC UA bridge yet (#113). The client library it would use, `asyncua`, is LGPL-3.0 and its current release (2.1.0) does not declare support for the Python versions this project runs on; the bridge waits for a release that does. Until then an OPC UA server's values reach the system through a gateway that subscribes to the server and publishes to MQTT, with the MQTT bridge reading the broker:
+There is no OPC UA bridge yet (#113). The client library it would use, `asyncua`, is LGPL-3.0, so it would go into a separate optional image. Its releases declare the Python versions this project runs on since 2.2.0 (December 2026), but 3.0, two weeks later, changed its API; the bridge waits for that to settle. Until then an OPC UA server's values reach the system through a gateway that subscribes to the server and publishes to MQTT, with the MQTT bridge reading the broker:
 
 - Have the gateway publish a whole record of a device per message where it can (the `fields` form), with the server's source timestamp in the payload and mapped as `timestamp`, so that event times are the server's and not the bridge's receive times.
 - If it can only publish a topic per node, have it publish every node of a device on each cycle and use "One reading per message". A gateway that publishes on data change only does not fit (see the limits there).
@@ -1013,6 +1013,7 @@ docker run -d --name modbus-bridge --read-only --cap-drop ALL --security-opt no-
   -e DB_MOCK=true -e LOG_FILE= -e KAFKA_BOOTSTRAP_SERVERS=kafka.example:9092 -e STATUS_PORT=8080 \
   -v /opt/protego/modbus.json:/app/bridge/mapping.json:ro \
   -v /opt/zeek/logs:/zeek/logs:ro \
+  -v modbus_state:/app/state \
   protego-cps protego-cps-bridge modbus --mapping /app/bridge/mapping.json
 ```
 
@@ -1022,6 +1023,7 @@ There is no compose override for it: where it runs depends on where Zeek runs, u
 {
   "mode": "passive",
   "zeek_log": "/zeek/logs/current/protego_modbus.log",
+  "state_file": "/app/state/modbus.json",
   "devices": [
     {"server": "10.20.0.11", "port": 502, "unit": 1,
      "source_id": "pump-1", "layer": "sensor", "table": "holding",
@@ -1073,7 +1075,12 @@ zeek -i eth1 docs/zeek/protego-modbus.zeek
 ```
 
 - `zeek_log` is the absolute path of that file as the bridge sees it. With ZeekControl that is `<logdir>/current/protego_modbus.log`; mount the directory read-only into the bridge's container. `server` in the mapping is the device's IP address as it appears on the monitored network.
-- The bridge starts at the end of the file and follows it, through Zeek's log rotation (the file renamed and a new one started) and truncation; a file that appears after the bridge started is read from its beginning. Readings logged while the bridge was not running are not read: there is no replay after a restart.
+- The bridge starts at the end of the file and follows it, through Zeek's log rotation (the file renamed and a new one started) and truncation; a file that appears after the bridge started is read from its beginning.
+- **Restarts.** With `state_file` (an absolute path outside the log directory, on storage that outlives the container, such as the `modbus_state` volume above) the bridge saves where it is in the log, and a restart goes on from there, so readings logged while it was stopped are not lost. Without it a restart begins at the end of the file.
+  - Readings older than `catch_up_seconds` (3600 by default, 1 to 86400) are skipped, counted as `too_old` and reported once in the log. The bound applies only to what was logged while the bridge was stopped. Keep it below `INGEST_MAX_PAST_SKEW_SECONDS`, beyond which ingestion replaces the event time.
+  - If Zeek rotated the log meanwhile, the bridge says so and reads the new file from its start. The rest of the old file is not read: a restart that spans a rotation loses the readings between the stop and the rotation.
+  - Delivery is at least once. After a clean stop nothing that Kafka took is sent again, apart from a record being sent at that moment; after a crash about the last second is. Such a copy has the same source, event time and values, which the replay check does not count as a replay, but the Kafka consumers store it again (with `INGEST_TRANSPORT=direct` it is stored once).
+  - A state file that is missing, damaged or about another log does not stop the bridge: it starts at the end of the file and says so. If the file cannot be written, the bridge goes on and warns.
 - Zeek writes its log with a short delay: with Zeek 9.0.1 on a live interface, a record was produced about 0.7 s after the response was on the wire.
 - The event time of a record is the time Zeek saw the response.
 - While the file cannot be opened the bridge is not ready, says why once (`Cannot open the Zeek log ...: No such file or directory; retrying`), and keeps trying. Zeek creates the file with the first read response it sees, so a bridge started before any Modbus traffic waits there.

@@ -1,6 +1,7 @@
 {
   "mode": "passive",
   "zeek_log": "/zeek/logs/current/protego_modbus.log",
+  "state_file": "/app/state/modbus.json",
   "devices": [
     {
       "server": "10.20.0.11",
