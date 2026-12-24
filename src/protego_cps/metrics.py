@@ -159,6 +159,11 @@ CLASS_MODEL_LOADED = gauge(
     "1 when a verified model for a device class is in use.",
     ["layer", "device_class", "key_id"],
 )
+LAYER_READY = gauge(
+    "protego_layer_ready",
+    "1 while a verified model is in use that makes the layer ready for detection.",
+    ["layer"],
+)
 MODEL_TRAINED = gauge(
     "protego_model_trained_timestamp_seconds",
     "Unix time the model in use was trained.",

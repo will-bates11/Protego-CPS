@@ -296,7 +296,7 @@ def test_readiness_is_degraded_while_a_feed_is_lost():
     status = ServiceStatus(10, ingest=False, clock=lambda: 1000.0)
     metrics.LAST_CYCLE.set(1000.0)
     for layer in LAYERS:
-        metrics.MODEL_LOADED.set(1, layer=layer, key_id="k1")
+        metrics.LAYER_READY.set(1, layer=layer)
     assert status.ready() and status.feed_lost() == []
     metrics.FEED_LOST.set(1, layer="network")
     assert status.ready() and status.feed_lost() == ["network"]

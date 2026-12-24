@@ -470,6 +470,60 @@ def test_lagged_relation_models_are_checked(tmp_path):
     assert info.value.reason == "bundle_mismatch"
 
 
+UNRELATED = LayerFeatures(fields=("valve", "flow", "pressure"))
+LINEAR = replace(UNRELATED, relations="linear")
+UNCHECKED = replace(LINEAR, relation_envelope=False)
+
+
+@pytest.mark.parametrize("trained", [UNRELATED, LINEAR, UNCHECKED])
+def test_a_model_trained_with_other_relations_is_refused(tmp_path, trained):
+    """Issue #171: the old model stayed in use without a word."""
+    path = str(tmp_path / "sensor_model.skops")
+    train_layer(
+        "sensor", _process(400, 1), DETECTION, model_path=path, signer=SIGNER, features=trained
+    )
+    for configured in (UNRELATED, LINEAR, UNCHECKED):
+        if configured == trained:
+            assert load_layer_model("sensor", path, trusted_keys=TRUSTED, features=configured)
+            continue
+        with pytest.raises(ModelMismatchError, match="retrain") as info:
+            load_layer_model("sensor", path, trusted_keys=TRUSTED, features=configured)
+        assert info.value.reason == "metadata_mismatch"
+
+
+def test_settings_that_apply_without_retraining_do_not_refuse_the_model(tmp_path):
+    """Issue #171: only what the model was fitted with counts."""
+    path = str(tmp_path / "sensor_model.skops")
+    train_layer(
+        "sensor", _process(400, 1), DETECTION, model_path=path, signer=SIGNER, features=LINEAR
+    )
+    configured = parse_features(
+        """{"sensor": {"fields": ["valve", "flow", "pressure"], "relations": "linear",
+            "limits": {"valve": {"low": -1000, "high": 1000}},
+            "range_alert": {"fields": ["valve"]},
+            "stuck_check": {"except": ["flow"]},
+            "pair_check": {"pairs": [["valve", "flow"]]}}}"""
+    )["sensor"]
+    assert configured.limits and configured.range_alert and configured.stuck_except
+    assert configured.pair_check
+    assert load_layer_model("sensor", path, trusted_keys=TRUSTED, features=configured)
+
+
+def test_a_malformed_feature_definition_in_a_manifest_is_refused(tmp_path):
+    path = str(tmp_path / "sensor_model.skops")
+    bundle = train_layer(
+        "sensor", _process(400, 1), DETECTION, model_path=path, signer=SIGNER, features=LINEAR
+    )
+    metadata = {
+        k: v
+        for k, v in bundle_metadata(bundle).items()
+        if k not in ("training_range", "training_extent", "stuck")
+    }
+    save_model(bundle["pipeline"], path, signer=SIGNER, metadata={**metadata, "features": "linear"})
+    with pytest.raises(ModelMismatchError):
+        load_layer_model("sensor", path, trusted_keys=TRUSTED, features=LINEAR)
+
+
 # The training regime (issue #59)
 
 

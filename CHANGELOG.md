@@ -53,6 +53,7 @@ Notable changes to this project are recorded here. The format follows [Keep a Ch
 
 ### Changed
 
+- **Upgrading:** the detection service refuses a model trained with other `relations` or `relation_envelope` settings than the configured ones, as it does for other `fields` or `history`. Before, it kept scoring with the old model and said nothing. If you changed either setting in `FEATURES_FILE` or a device class and did not retrain, run `protego-cps train` before restarting detection, or the layer has no model until you do (#171).
 - PostgreSQL moves from 18.6 to 18.7 in the compose stack and the tests. It fixes about 50 vulnerabilities and opens an 18.6 database as it is: no dump and restore, and none of the index rebuilds its release notes ask for applies to this schema. Take a new full backup if you keep incremental ones.
 - Builds of `main` report version `0.2.0.dev0` instead of `0.1.0`, in `--version`, CEF alerts and model provenance (#104). CONTRIBUTING.md describes how a release is made.
 - The container image and the dependency locks move to `python:3.15.3-slim`, whose Debian packages fix 12 high-severity vulnerabilities, 11 of them in OpenSSL or libc. In the locks, cryptography moves from 50.0.2 to 51.0.1, pandas from 3.0.6 to 3.1.2 and narwhals from 2.28.0 to 2.31.0. Existing models load and score as before. The monitoring stack's Prometheus moves from 3.15.1 to 3.17.0.
@@ -75,6 +76,7 @@ Notable changes to this project are recorded here. The format follows [Keep a Ch
 
 ### Fixed
 
+- `/readyz`, and with it the image's health check, is ready for a layer that has only models of device classes with their own fields, as detection already treated it. Before, it answered 503 for as long as the service ran. The new metric `protego_layer_ready` shows it per layer (#172).
 - A model trained on more than about 175 sources with three fields each, or about 20 with 30 fields, is no longer refused by the detection service: its signed manifest, which holds values per source, was larger than the 64 KiB the service read. The limit is now 16 MiB, above what 1,000 sources with 128 fields need, and `protego-cps train` refuses to write a model whose manifest is over it, leaving the one in service. Models that were refused load after the upgrade without retraining (#170).
 - The documented upgrade to a new PostgreSQL major version did not work: it created the schema through the detection service, whose login the new volume does not have, and its dump held rows the migrations insert, so loading it stopped with a duplicate key. The steps in DEPLOYMENT.md now use `db-init` and leave those rows out.
 - `scripts/run_project.bat` takes the share of injected anomalies from `GENERATOR_ANOMALY_RATE` (default 0.01, as before), so that the first training on Windows can be given normal data, as on the other paths.

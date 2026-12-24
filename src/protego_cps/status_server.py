@@ -4,14 +4,15 @@ HTTP status endpoints for the detection and ingestion services.
 - /healthz: liveness. For the detection service, 200 while the detection
   loop has completed a cycle recently, 503 otherwise. An ingestion-only
   service is live while it serves; it exits when a consumer fails.
-- /readyz: readiness. 200 when live, every layer has a verified model
-  (detection only) and every consumer it runs is up; the JSON body lists
-  each check. A detection service that has stopped receiving any record of a
-  layer (see protego_cps.detection.feed) stays ready, since it still works,
-  but reports status "degraded" and the layers under "feed_lost". With
-  leases (sharded detection), it is ready only while its leases were renewed
-  within the lease period, and the body gives the shards it detects and how
-  many no instance has held for two lease periods ("shards").
+- /readyz: readiness. 200 when live, every layer has a verified model it can
+  be scored with (detection only; see ModelSet.layer_ready) and every consumer
+  it runs is up; the JSON body lists each check. A detection service that has
+  stopped receiving any record of a layer (see protego_cps.detection.feed)
+  stays ready, since it still works, but reports status "degraded" and the
+  layers under "feed_lost". With leases (sharded detection), it is ready only
+  while its leases were renewed within the lease period, and the body gives
+  the shards it detects and how many no instance has held for two lease
+  periods ("shards").
 - /metrics: Prometheus text format.
 
 The listener has no authentication and serves no record content. It binds
@@ -72,7 +73,7 @@ class ServiceStatus:
         if self.detect:
             checks["detection_loop"] = self.live()
             for layer in LAYERS:
-                checks[f"model_{layer}"] = 1 in metrics.MODEL_LOADED.matching(layer=layer)
+                checks[f"model_{layer}"] = metrics.LAYER_READY.value(layer=layer) == 1
             if self.lease_seconds:
                 renewed = metrics.LAST_LEASE_RENEWAL.value()
                 checks["leases"] = self.clock() - renewed <= self.lease_seconds

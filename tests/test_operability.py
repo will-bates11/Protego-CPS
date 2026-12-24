@@ -52,7 +52,7 @@ class Clock:
 def _all_ready(ingest=True):
     metrics.LAST_CYCLE.set(1000.0)
     for layer in LAYERS:
-        metrics.MODEL_LOADED.set(1, layer=layer, key_id="k1")
+        metrics.LAYER_READY.set(1, layer=layer)
         if ingest:
             metrics.CONSUMER_UP.set(1, layer=layer)
 

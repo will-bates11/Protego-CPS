@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from signing_helpers import SIGNER, TRUSTED
 
 from protego_cps import metrics, provenance, synthetic
@@ -20,6 +22,7 @@ from protego_cps.detection.anomaly_detection import (
     model_path,
     remove_model,
 )
+from protego_cps.detection.model_set import ModelSet
 from protego_cps.detection.service import DetectionService
 from protego_cps.device_classes import (
     DeviceClassifier,
@@ -29,6 +32,8 @@ from protego_cps.device_classes import (
 from protego_cps.feature_config import DEFAULTS, model_features, separate_classes, stored_fields
 from protego_cps.ingestion import consumer
 from protego_cps.layers import LAYERS
+from protego_cps.model_signing import Signer, TrustedKeys
+from protego_cps.status_server import ServiceStatus
 from protego_cps.storage import set_storage
 from protego_cps.storage.mock_database import MockStorage
 
@@ -402,6 +407,60 @@ def test_a_class_model_with_other_fields_is_refused(classes):
             device_class="boiler",
             features=class_features["turbine"]["sensor"],
         )
+
+
+def _public_pem(private_key):
+    return private_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+
+
+def _model_checks():
+    checks = ServiceStatus(10, ingest=False).checks()
+    return {layer: checks[f"model_{layer}"] for layer in LAYERS}
+
+
+def test_a_layer_with_only_class_models_is_ready(classes, tmp_path):
+    """Issue #172: detection scored the layer while /readyz said it had no model."""
+    store, patterns, class_features = classes
+    history(store, ["boiler-1", "turbine-1"])
+    key = Ed25519PrivateKey.generate()
+    main.train_models(store, Signer.from_private_key(key), now=NOW)
+    assert not os.path.exists(model_path(main.MODEL_DIR, "sensor"))
+    trusted_file = tmp_path / "trusted.pem"
+    trusted_file.write_bytes(_public_pem(key))
+    models = ModelSet(
+        main.MODEL_DIR,
+        TrustedKeys(str(trusted_file)),
+        DeviceClassifier(patterns),
+        class_features=class_features,
+    )
+    assert _model_checks() == dict.fromkeys(LAYERS, False)
+    assert models.load()
+    assert _model_checks() == dict.fromkeys(LAYERS, True)
+    # One class model is enough; without any, the layer cannot be scored.
+    remove_model(model_path(main.MODEL_DIR, "sensor", "boiler"))
+    assert models.load() and _model_checks()["sensor"]
+    # The key that signed the last one is revoked.
+    trusted_file.write_bytes(_public_pem(Ed25519PrivateKey.generate()))
+    os.utime(trusted_file, ns=(1, 1))
+    assert not models.load()
+    assert _model_checks() == dict.fromkeys(LAYERS, False)
+
+
+def test_a_class_model_sharing_the_layers_fields_does_not_make_it_ready(classes, monkeypatch):
+    """Issue #172: the other sources of the layer would have no model."""
+    store, _, _ = classes
+    history(store, ["plc-1", "plc-2"])
+    patterns = {"plc": ("plc-1",)}
+    monkeypatch.setattr(main, "DEVICE_CLASSES", patterns)
+    monkeypatch.setattr(main, "CLASS_FEATURES", {})
+    main.train_models(store, SIGNER, now=NOW)
+    remove_model(model_path(main.MODEL_DIR, "sensor"))
+    models = ModelSet(main.MODEL_DIR, TRUSTED, DeviceClassifier(patterns))
+    assert not models.load()
+    assert ("sensor", "plc") in models.class_bundles
+    assert _model_checks() == {"sensor": False, "network": True, "application": True}
 
 
 def test_the_shared_model_leaves_out_classes_with_their_own_fields(classes):

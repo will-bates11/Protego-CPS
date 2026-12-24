@@ -463,6 +463,33 @@ def _check_bundle(path, found, layer, device_class, expected, reason):
         )
 
 
+def _relation_settings(definition: LayerFeatures) -> str:
+    if definition.relations is None:
+        return "no relations"
+    return f"{definition.relations} relations" + (
+        "" if definition.relation_envelope else " without the training regime check"
+    )
+
+
+def _check_relations(path, found, configured):
+    """
+    Relations are fitted with the model but are not in its feature names, so a
+    changed setting would not take effect until the next training (#171).
+    """
+    try:
+        trained = LayerFeatures.from_dict(found["features"])
+    except (KeyError, TypeError, ValueError):
+        raise ModelMismatchError(f"{path} has a malformed feature definition; retrain") from None
+    if (trained.relations, trained.relation_envelope) != (
+        configured.relations,
+        configured.relation_envelope,
+    ):
+        raise ModelMismatchError(
+            f"{path} was trained with {_relation_settings(trained)} but the configured "
+            f"definition has {_relation_settings(configured)}; retrain with `protego-cps train`"
+        )
+
+
 def _valid_pairs(metadata):
     spec = metadata.get("features")
     fields = spec.get("fields") if isinstance(spec, dict) else None
@@ -562,8 +589,10 @@ def load_layer_model(
         raise ModelMismatchError(f"{model_path} has malformed signed metadata: {e}") from None
     if not isinstance(metadata, dict):
         raise ModelMismatchError(f"{model_path} has no signed bundle metadata; retrain")
-    expected = list((features or DEFAULTS[layer]).feature_names(layer))
+    configured = features or DEFAULTS[layer]
+    expected = list(configured.feature_names(layer))
     _check_bundle(model_path, metadata, layer, device_class, expected, "metadata_mismatch")
+    _check_relations(model_path, metadata, configured)
     logger.info("Loading model from %s", model_path)
     pipeline = load_pipeline(data)
     _check_pipeline(model_path, pipeline, metadata)

@@ -148,6 +148,8 @@ class ModelSet:
                 self._load_class_model(layer, device_class)
         self._check_files()
         missing = [layer for layer in LAYERS if not self.layer_ready(layer)]
+        for layer in LAYERS:
+            metrics.LAYER_READY.set(int(layer not in missing), layer=layer)
         ready = not missing
         if not ready and not self._waiting_logged:
             logger.warning(
