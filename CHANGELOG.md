@@ -75,6 +75,7 @@ Notable changes to this project are recorded here. The format follows [Keep a Ch
 
 ### Fixed
 
+- A model trained on more than about 175 sources with three fields each, or about 20 with 30 fields, is no longer refused by the detection service: its signed manifest, which holds values per source, was larger than the 64 KiB the service read. The limit is now 16 MiB, above what 1,000 sources with 128 fields need, and `protego-cps train` refuses to write a model whose manifest is over it, leaving the one in service. Models that were refused load after the upgrade without retraining (#170).
 - The documented upgrade to a new PostgreSQL major version did not work: it created the schema through the detection service, whose login the new volume does not have, and its dump held rows the migrations insert, so loading it stopped with a duplicate key. The steps in DEPLOYMENT.md now use `db-init` and leave those rows out.
 - `scripts/run_project.bat` takes the share of injected anomalies from `GENERATOR_ANOMALY_RATE` (default 0.01, as before), so that the first training on Windows can be given normal data, as on the other paths.
 - The documentation and the MQTT bridge's message about its missing extra said `pip install 'protego-cps[mqtt]'`, which asks PyPI for a package this project does not publish there and would install whatever someone else put under the name. They now say `pip install '.[mqtt]'`, from the repository.

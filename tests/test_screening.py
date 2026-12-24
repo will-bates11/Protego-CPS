@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -216,6 +217,25 @@ def test_train_command_options(storage, model_dir, trainer_keys, monkeypatch, ca
 
     monkeypatch.setattr(main, "train_models", refuse)
     assert main.main(["train"]) == 1
+
+
+@pytest.mark.usefixtures("restore_root_logging")
+def test_train_command_refuses_a_model_detection_could_not_read(
+    storage, model_dir, trainer_keys, monkeypatch, capsys
+):
+    """Issue #170: one clear error and exit 1, and nothing written."""
+    from protego_cps.detection import anomaly_detection
+
+    def oversized(*args, **kwargs):
+        path = model_path(str(model_dir), "sensor")
+        monkeypatch.setattr(anomaly_detection, "MAX_MANIFEST_BYTES", 10)
+        anomaly_detection.save_model("pipeline", path, signer=main.trainer_signer())
+
+    monkeypatch.setattr(main, "train_models", oversized)
+    assert main.main(["train"]) == 1
+    printed = capsys.readouterr()
+    assert "fewer sources" in printed.out + printed.err
+    assert not os.path.exists(model_path(str(model_dir), "sensor"))
 
 
 @pytest.mark.usefixtures("restore_root_logging")

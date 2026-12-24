@@ -245,7 +245,6 @@ Experimental:
 
 Known limitations:
 
-- **Many sources per model**: `protego-cps train` keeps some values per source with each model, and the detection service refuses a model whose manifest exceeds 64 KiB. Models trained on more than about 175 sources with three fields each, or about 20 sources with 30 fields, are therefore not loaded (#170).
 - **Features are chosen by hand**: each layer uses its configured fields, the built-in derived values (built-in fields only) and any history features listed in `FEATURES_FILE`. Without history features, slow drifts and frozen sensors that keep each record plausible are not detected (see `protego-cps evaluate --history`). The test data generator and demo only produce the built-in fields.
 - **Device classes are configured by hand**: without `DEVICE_CLASSES_FILE`, all devices share one model per layer, and a device can behave like another kind of device without being noticed. Classes are assigned by `source_id` pattern; they are not learned from the data.
 - **Window boundaries**: with the default fixed (tumbling) windows, an attack that straddles a window boundary is split across two windows and reported as two weaker findings. `CORRELATION_MODE=sliding` avoids this at the cost of a few correlated false alarms in busy windows (see "Cross-layer correlation" in [docs/DETECTION.md](docs/DETECTION.md)).

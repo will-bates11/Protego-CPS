@@ -52,8 +52,10 @@ logger = logging.getLogger(__name__)
 # does not hold the private key cannot swap in a model that never flags
 # anything.
 MANIFEST_SUFFIX = ".manifest.json"
-MAX_MANIFEST_BYTES = 64 * 1024
-# Bound the bytes read before verification.
+# Bound the bytes read before verification. A manifest holds values per source
+# (see stuck.learn and repeats.learn): at their limits, with 128 fields and the
+# longest source ids, it is about 13 MiB. Saving applies the same limit.
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_MODEL_BYTES = 512 * 1024 * 1024
 
 
@@ -74,8 +76,10 @@ def _atomic_write(path, data):
         raise
 
 
-def write_manifest(model_path: str, data: bytes, signer: Signer, metadata: dict[str, Any]) -> None:
-    """Write the signed manifest for model bytes already at model_path."""
+def _signed_manifest(
+    model_path: str, data: bytes, signer: Signer, metadata: dict[str, Any]
+) -> bytes:
+    """:raises ModelIntegrityError: If read_manifest would refuse it for its size."""
     manifest = signer.sign(
         {
             "model_file": os.path.basename(model_path),
@@ -84,7 +88,19 @@ def write_manifest(model_path: str, data: bytes, signer: Signer, metadata: dict[
             "sklearn_version": sklearn.__version__,
         }
     )
-    _atomic_write(manifest_path(model_path), json.dumps(manifest, indent=2).encode("utf-8"))
+    encoded = json.dumps(manifest, indent=2).encode("utf-8")
+    if len(encoded) > MAX_MANIFEST_BYTES:
+        raise ModelIntegrityError(
+            f"Not writing {model_path}: its manifest would be {len(encoded)} bytes, over the "
+            f"limit of {MAX_MANIFEST_BYTES} that detection reads; train on fewer sources or fields",
+            "manifest_size",
+        )
+    return encoded
+
+
+def write_manifest(model_path: str, data: bytes, signer: Signer, metadata: dict[str, Any]) -> None:
+    """Write the signed manifest for model bytes already at model_path."""
+    _atomic_write(manifest_path(model_path), _signed_manifest(model_path, data, signer, metadata))
 
 
 def save_model(
@@ -102,7 +118,8 @@ def save_model(
     :param metadata: Everything else about the model; signed with the manifest
         and checked before the pipeline is built. Floats are encoded exactly.
     :raises ModelIntegrityError: Without a signer, or if the pipeline holds types
-        outside the allowed list.
+        outside the allowed list, or if the manifest would be too large to load;
+        nothing is written.
     :raises ValueError: If the metadata holds values JSON cannot hold.
     """
     if signer is None:
@@ -115,10 +132,11 @@ def save_model(
 
     data = dump_pipeline(pipeline)
     encoded = encode_floats(dict(metadata or {}))
+    manifest = _signed_manifest(model_path, data, signer, encoded)
     # Model first, manifest second: a reader that sees a new model with an old
     # manifest fails verification rather than loading an unverified file.
     _atomic_write(model_path, data)
-    write_manifest(model_path, data, signer, encoded)
+    _atomic_write(manifest_path(model_path), manifest)
     logger.info("Model saved to %s (key %s)", model_path, signer.key_id)
 
 

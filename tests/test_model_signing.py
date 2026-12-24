@@ -20,7 +20,7 @@ from signing_helpers import SIGNER, TRUSTED
 from protego_cps import metrics, model_format, synthetic
 from protego_cps.cli import main
 from protego_cps.config.errors import ConfigError
-from protego_cps.detection import anomaly_detection
+from protego_cps.detection import anomaly_detection, repeats, stuck
 from protego_cps.detection.anomaly_detection import (
     ModelIntegrityError,
     ModelMismatchError,
@@ -729,3 +729,71 @@ def test_demo_uses_a_temporary_key_and_directory(tmp_path, monkeypatch):
     summary = main.run_demo(seed=0, windows=30)
     assert summary["coordinated_injected"] >= 0
     assert not (tmp_path / "models").exists()
+
+
+def _many_sources(layer, sources, records):
+    """Enough records of each source for every per-source check to be learned."""
+    rng = np.random.default_rng(11)
+    times = pd.date_range("2026-01-01", periods=records, freq="s")
+    frames = []
+    for number in range(sources):
+        frame = pd.DataFrame(synthetic.normal_records(layer, records, rng))
+        frame["timestamp"] = times
+        frame["source_id"] = f"plc-{number:04d}"
+        frames.append(frame)
+    data = pd.concat(frames, ignore_index=True)
+    data["id"] = range(1, len(data) + 1)
+    return data
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+def test_a_model_trained_on_a_thousand_sources_loads(tmp_path, layer):
+    """Issue #170: training wrote a manifest that detection refused for its size."""
+    path = model_path(str(tmp_path), layer)
+    records = _many_sources(layer, 1000, 100)
+    train_layer(layer, records, TINY_DETECTION, model_path=path, signer=SIGNER)
+    bundle = load_layer_model(layer, path, trusted_keys=TRUSTED)
+    # The runs of 1,000 sources and of any other source, as documented.
+    assert len(bundle["stuck"]["records"]) == 1001
+
+
+def test_the_largest_documented_checks_fit_the_manifest_limit(tmp_path):
+    """Issue #170: 128 fields, 1,000 sources with runs, 10,000 judged, the longest ids."""
+    fields = 128
+    ids = [f"s{number:05d}".ljust(128, "x") for number in range(repeats.MAX_SOURCES)]
+    learned = [*ids[: stuck.MAX_LEARNED_SOURCES], stuck.ANY_SOURCE]
+    metadata = {
+        "layer": "sensor",
+        "stuck": {
+            "records": {source: [stuck.MAX_RUN_RECORDS] * fields for source in learned},
+            "seconds": {source: [123456789012.34567] * fields for source in learned},
+        },
+        "repeats": {
+            "lookback": repeats.MAX_LOOKBACK,
+            "long_hours": repeats.MAX_LONG_HOURS,
+            "sources": ids,
+            "steps": [1.2345678901234567e-05] * fields,
+            "resolution": repeats.RESOLUTION_RULES[-1],
+            "runs": {
+                "tolerance": 1.2345678901234567,
+                "ceilings": {
+                    source: [repeats.MAX_CEILING] * 2 for source in ids[: repeats.RUN_MAX_SOURCES]
+                },
+            },
+        },
+    }
+    assert stuck.valid(metadata["stuck"], fields) and repeats.valid(metadata["repeats"])
+    path = str(tmp_path / "model.skops")
+    save_model(TINY, path, signer=SIGNER, metadata=metadata)
+    assert _scores(load_model(path, trusted_keys=TRUSTED)).shape == (len(PROBE),)
+
+
+def test_a_manifest_over_the_limit_is_not_written(signed_model, monkeypatch):
+    """Issue #170: the model in service stays, rather than one detection would refuse."""
+    before = signed_model.read_bytes(), _manifest(signed_model)
+    monkeypatch.setattr(anomaly_detection, "MAX_MANIFEST_BYTES", 2000)
+    with pytest.raises(ModelIntegrityError, match="fewer sources") as refused:
+        save_model(TINY, str(signed_model), signer=SIGNER, metadata={"notes": "x" * 2000})
+    assert refused.value.reason == "manifest_size"
+    assert (signed_model.read_bytes(), _manifest(signed_model)) == before
+    assert load_model(str(signed_model), trusted_keys=TRUSTED) is not None

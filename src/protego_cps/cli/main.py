@@ -600,7 +600,7 @@ def cmd_train(args):
             accept_threshold_change=args.accept_threshold_change,
             export_dir=export_dir,
         )
-    except TrainingDataError as e:
+    except (TrainingDataError, ModelIntegrityError) as e:
         logger.error("%s", e)
         return EXIT_FAILURE
     for layer, bundle in bundles.items():

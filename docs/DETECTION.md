@@ -547,7 +547,7 @@ The manifest:
  "signature": "<base64>"}
 ```
 
-Shortened: the bundle also holds `training_extent`, `repeats`, `stuck` and, with a `pair_check`, `pairs` (see "Range alerts", "Replayed readings", "Stuck values" and "Paired fields").
+Shortened: the bundle also holds `training_extent`, `repeats`, `stuck` and, with a `pair_check`, `pairs` (see "Range alerts", "Replayed readings", "Stuck values" and "Paired fields"). These hold values per source, so the manifest grows with the number of sources, to about 13 MiB at the limits of those checks; one over 16 MiB is neither written nor read.
 
 The signature covers the ASCII string `protego-cps.model-manifest.v2`, a newline, and the canonical JSON of every field except `signature`: keys sorted, no insignificant whitespace, UTF-8, and no floating-point numbers, so there is exactly one byte encoding to sign. Floats are written as `{"$float": "<repr>"}`, which restores every finite float exactly. A key's `key_id` is the first 16 bytes of SHA-256 over its raw 32-byte public key, in hex. Loaded models log the key that signed them, and `protego_model_loaded` carries it as the `key_id` label.
 
