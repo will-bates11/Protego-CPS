@@ -2,7 +2,9 @@
 
 import json
 import os
+import tomllib
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -63,7 +65,9 @@ def test_every_model_records_signed_provenance(storage, model_dir, monkeypatch):
     assert len(runs) == 1 and len(next(iter(runs))) == 32
     origin = bundles["sensor"]["provenance"]
     assert origin["run"]["started_at"] == NOW.isoformat()
-    assert origin["code"] == {"version": "0.1.0", "commit": "0123abcd"}
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    declared = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    assert origin["code"] == {"version": declared, "commit": "0123abcd"}
     assert set(origin["environment"]) == {"python", *provenance.LIBRARIES}
     assert origin["environment"]["scikit-learn"]
     assert origin["seed"] == main.DETECTION["random_state"]

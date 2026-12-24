@@ -90,6 +90,19 @@ Do not use the em dash character (U+2014) anywhere in the repository, including 
 git grep -n $'\u2014'
 ```
 
+## Releases
+
+Between releases the version on `main` is the next one with `.dev0`, so that a build of `main` never claims to be a release (alerts in CEF and the provenance of models carry the version). To release version X.Y.Z:
+
+1. In `pyproject.toml`, set the version to X.Y.Z.
+2. In `CHANGELOG.md`, rename "Unreleased" to `[X.Y.Z] - <date>` and add an empty "Unreleased" above it. At the end of the file, link `[X.Y.Z]` to its release and compare `[Unreleased]` with `vX.Y.Z`. Update "Supported versions" in `SECURITY.md`.
+3. Run `make ci` and `make image-scan`, then commit as "Release X.Y.Z" and push.
+4. Tag that commit and push the tag: `git tag -a vX.Y.Z -m "Release X.Y.Z"`, `git push origin vX.Y.Z`.
+5. Create the GitHub release from the tag, with the version's section of `CHANGELOG.md` as its text: `gh release create vX.Y.Z --verify-tag --title X.Y.Z --notes-file <file>`.
+6. Set the version in `pyproject.toml` to the next one with `.dev0`, commit and push.
+
+Container images are not published.
+
 ## Issues
 
 Report bugs and propose features through GitHub issues, with enough detail to act on: what happens, what should happen, how to reproduce, and the affected configuration. Report security problems privately as described in [SECURITY.md](SECURITY.md). Every known problem should be either fixed or tracked in an issue rather than left as a TODO comment.
