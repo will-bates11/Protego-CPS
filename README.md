@@ -99,7 +99,7 @@ src/protego_cps/
     status_server.py      # /healthz, /readyz and /metrics
     synthetic.py          # Synthetic data and attack scenarios
     logging_setup.py      # Logging configuration
-scripts/                  # Windows setup scripts, development TLS certificates, compose role check
+scripts/                  # Windows setup scripts, development TLS certificates, compose role check, evaluation inputs
 examples/                 # Bridge mapping examples; invariant files for the evaluation (experimental)
 tests/                    # Test suite
 Dockerfile                # Container image

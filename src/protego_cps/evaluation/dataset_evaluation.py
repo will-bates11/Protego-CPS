@@ -30,7 +30,9 @@ Eight configurations are compared:
 - dynamics_unchecked: the same, with relations judging every record
   ("relation_envelope": false);
 - plant_dynamics: dynamics with one model over every stage's tags, so each
-  tag is also predicted from the other stages' tags.
+  tag is also predicted from the other stages' tags. It is also reported
+  together with each optional check (range alert, stuck values, paired
+  fields) on every tag, as "with_checks".
 
 Metrics are reported per reading (a reading is flagged when any model flagged
 it), with the share of normal readings outside the training range of the
@@ -45,7 +47,8 @@ finding can be stored), and findings outside any attack per day of test data.
 
 import json
 import logging
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -123,8 +126,20 @@ def _definition(
     envelope: bool = True,
 ) -> LayerFeatures:
     """A sensor-layer feature definition, validated as a FEATURES_FILE would be."""
-    spec = _spec(fields, history_records, relations, lags, envelope)
+    return _parsed(_spec(fields, history_records, relations, lags, envelope))
+
+
+def _parsed(spec: dict[str, Any]) -> LayerFeatures:
     return parse_features(json.dumps({LAYER: spec}))[LAYER]
+
+
+def feature_spec(configuration: str, fields: list[str]) -> dict[str, Any]:
+    """The sensor-layer definition of a configuration of one model without rolling history."""
+    if configuration == "per_record":
+        return _spec(fields, None)
+    if configuration == "plant_dynamics":
+        return _spec(fields, None, relations=True, lags=LAGS)
+    raise ValueError(f"No single definition for the configuration {configuration!r}")
 
 
 def class_file(dataset: Dataset, history_records: int) -> str:
@@ -144,7 +159,7 @@ def model_definitions(
     """:return: Source name -> feature definition of the model scoring it."""
     tags = [c for c in dataset.train.columns if c not in ("timestamp", "segment")]
     if configuration == "per_record":
-        return {"plant": _definition(varying(dataset.train, tags), None)}
+        return {"plant": _parsed(feature_spec(configuration, varying(dataset.train, tags)))}
     if configuration == "history":
         return {"plant": _definition(varying(dataset.train, tags), history_records)}
     if configuration == "device_classes":
@@ -157,7 +172,7 @@ def model_definitions(
     if configuration == "plant_dynamics":
         staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
         fields = varying(dataset.train, staged)
-        return {"plant": _definition(fields, None, relations=True, lags=LAGS)}
+        return {"plant": _parsed(feature_spec(configuration, fields))}
     if configuration in ("per_stage", "relations", "dynamics", "dynamics_unchecked"):
         definitions = {}
         for stage, columns in sorted(dataset.stages.items()):
@@ -400,6 +415,15 @@ def _test_days(test: pd.DataFrame, interval_seconds: float) -> float:
     return float(seconds) / 86400
 
 
+class CheckFlags(NamedTuple):
+    """The test records an optional check flags, at one setting."""
+
+    setting: float
+    # The column correlation counts the check's records from.
+    column: str
+    flagged: np.ndarray
+
+
 def evaluate_configuration(
     dataset: Dataset,
     configuration: str,
@@ -410,7 +434,15 @@ def evaluate_configuration(
     history_records: int,
     warn_minutes: float = 60.0,
     warn_share: float = 0.5,
+    checks: Mapping[str, CheckFlags] | None = None,
 ) -> dict[str, Any]:
+    """
+    Train a configuration's models and judge the test split with them.
+    :param checks: Optional checks over every tag to report together with the
+        model, each on its own, as "with_checks" (issue #160). Only for a
+        configuration of one model over every tag, since a check belongs to
+        the model holding its fields.
+    """
     definitions = model_definitions(dataset, configuration, history_records)
     test = dataset.test.reset_index(drop=True)
     flagged = np.zeros(len(test), dtype=bool)
@@ -448,17 +480,23 @@ def evaluate_configuration(
             calibrations[segment_source] = calibration
     scored_all = pd.concat(scored_parts, ignore_index=True)
     scored_all["id"] = np.arange(1, len(scored_all) + 1)
-    findings = correlate(
-        {LAYER: scored_all},
-        window_seconds,
-        1,
-        calibration={LAYER: next(iter(calibrations.values()))},
-        alpha=correlation.get("alpha", "auto"),
-        source_calibration={LAYER: calibrations},
-        hop_seconds=window_seconds,
-    )
     events = attack_events(test)
-    return {
+
+    def judged(records: pd.DataFrame) -> tuple[int, dict[str, Any]]:
+        findings = correlate(
+            {LAYER: records},
+            window_seconds,
+            1,
+            calibration={LAYER: next(iter(calibrations.values()))},
+            alpha=correlation.get("alpha", "auto"),
+            source_calibration={LAYER: calibrations},
+            hop_seconds=window_seconds,
+        )
+        days = _test_days(test, dataset.interval_seconds)
+        return len(findings), event_metrics(findings, events, window_seconds, days)
+
+    findings, alone = judged(scored_all)
+    report: dict[str, Any] = {
         "models": {
             source: {
                 "tags": len(features.fields),
@@ -473,15 +511,55 @@ def evaluate_configuration(
             "normal_sources": sources,
             "etapr": _etapr_metrics(test["attack"], flagged),
         },
-        "findings": len(findings),
-        "events": event_metrics(
-            findings, events, window_seconds, _test_days(test, dataset.interval_seconds)
-        ),
+        "findings": findings,
+        "events": alone,
     }
+    if checks:
+        if len(definitions) != 1:
+            raise ValueError(f"{configuration} has more than one model: no check can be added")
+        report["with_checks"] = {}
+        for name, check in checks.items():
+            # As the service marks them: anomalous whatever the score, and strong.
+            both = flagged | check.flagged
+            marked = scored_all.assign(**{"is_anomaly": both, check.column: check.flagged})
+            count, together = judged(marked)
+            report["with_checks"][name] = {
+                "setting": check.setting,
+                "records": {
+                    **record_metrics(test["attack"], both),
+                    "etapr": _etapr_metrics(test["attack"], both),
+                },
+                "findings": count,
+                "events": together,
+            }
+    return report
+
+
+def _all_tags(dataset: Dataset) -> LayerFeatures:
+    """One definition over every stage's tags, which the optional checks are reported on."""
+    staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
+    return _definition(varying(dataset.train, staged), None)
 
 
 # The margins a range alert is reported at (see protego_cps.feature_config).
 RANGE_ALERT_MARGINS = (0.1, 0.25, 0.5)
+
+
+def _range_alert_flags(dataset: Dataset, margins: tuple[float, ...]) -> dict[float, CheckFlags]:
+    """Per margin, the test records with a reading outside its tag's widened training range."""
+    features = _all_tags(dataset)
+    extent = training_extent(LAYER, dataset.train, features)
+    test = dataset.test.reset_index(drop=True)
+    return {
+        margin: CheckFlags(
+            margin,
+            "outside_range",
+            np.asarray(
+                outside_extent(test, extent, features.fields, margin).any(axis=1), dtype=bool
+            ),
+        )
+        for margin in margins
+    }
 
 
 def evaluate_range_alert(
@@ -494,9 +572,7 @@ def evaluate_range_alert(
     :return: {"tags": count, "margins": {margin: event metrics, with
         "normal_outside_range", the share of normal readings outside}}.
     """
-    staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
-    features = _definition(varying(dataset.train, staged), None)
-    extent = training_extent(LAYER, dataset.train, features)
+    flags = _range_alert_flags(dataset, margins)
     test = dataset.test.reset_index(drop=True)
     normal = ~test["attack"].to_numpy(dtype=bool)
     events = attack_events(test)
@@ -511,11 +587,9 @@ def evaluate_range_alert(
     )
     # Only the alert makes a window significant: no score is strong.
     calibration = {"fp_rate": MIN_FP_RATE, "strong_threshold": -np.inf}
-    report: dict[str, Any] = {"tags": len(features.fields), "margins": {}}
+    report: dict[str, Any] = {"tags": len(_all_tags(dataset).fields), "margins": {}}
     for margin in margins:
-        outside = np.asarray(
-            outside_extent(test, extent, features.fields, margin).any(axis=1), dtype=bool
-        )
+        outside = flags[margin].flagged
         scored["is_anomaly"] = outside
         scored["outside_range"] = outside
         findings = correlate(
@@ -537,6 +611,28 @@ def evaluate_range_alert(
 STUCK_FACTORS = (2.0, 3.0)
 
 
+def _stuck_flags(dataset: Dataset, factors: tuple[float, ...]) -> dict[float, CheckFlags]:
+    """Per factor, the test records with a tag held for longer than training allows."""
+    features = _all_tags(dataset)
+    fields = list(features.fields)
+    learned = learn_stuck(_records(dataset.train, "plant", features), fields)
+    # The test files are later periods of the plant, not the training files of
+    # the same number: under another name they are judged by the largest
+    # ceilings, as one source trained on every training file would be.
+    records = _records(dataset.test.reset_index(drop=True), "plant-test", features)
+    return {
+        factor: CheckFlags(
+            factor,
+            "stuck",
+            np.asarray(
+                StuckTracker().check(LAYER, records, fields, learned, factor).any(axis=1),
+                dtype=bool,
+            ),
+        )
+        for factor in factors
+    }
+
+
 def evaluate_stuck_values(
     dataset: Dataset, window_seconds: int, factors: tuple[float, ...] = STUCK_FACTORS
 ) -> dict[str, Any]:
@@ -547,14 +643,9 @@ def evaluate_stuck_values(
     :return: {"tags": count, "factors": {factor: event metrics, with
         "normal_stuck", the share of normal readings with a stuck tag}}.
     """
-    staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
-    features = _definition(varying(dataset.train, staged), None)
-    fields = list(features.fields)
-    learned = learn_stuck(_records(dataset.train, "plant", features), fields)
+    features = _all_tags(dataset)
+    flags = _stuck_flags(dataset, factors)
     test = dataset.test.reset_index(drop=True)
-    # The test files are later periods of the plant, not the training files of
-    # the same number: under another name they are judged by the largest
-    # ceilings, as one source trained on every training file would be.
     records = _records(test, "plant-test", features)
     normal = ~test["attack"].to_numpy(dtype=bool)
     events = attack_events(test)
@@ -562,11 +653,9 @@ def evaluate_stuck_values(
     scored = records[["id", "timestamp", "source_id"]].assign(score=0.0)
     # Only the check makes a window significant: no score is strong.
     calibration = {"fp_rate": MIN_FP_RATE, "strong_threshold": -np.inf}
-    report: dict[str, Any] = {"tags": len(fields), "factors": {}}
+    report: dict[str, Any] = {"tags": len(features.fields), "factors": {}}
     for factor in factors:
-        held = np.asarray(
-            StuckTracker().check(LAYER, records, fields, learned, factor).any(axis=1), dtype=bool
-        )
+        held = flags[factor].flagged
         scored["is_anomaly"] = held
         scored["stuck"] = held
         findings = correlate(
@@ -590,6 +679,24 @@ PAIR_CORRELATION = 0.999
 PAIR_MARGINS = (0.5, 1.0)
 
 
+def _pair_flags(
+    dataset: Dataset, correlation: float, margins: tuple[float, ...]
+) -> tuple[int, dict[float, CheckFlags]]:
+    """The number of pairs found, and per margin the test records in which one disagrees."""
+    features = _all_tags(dataset)
+    fields = list(features.fields)
+    learned = learn_pairs(_records(dataset.train, "plant", features), fields, (), correlation)
+    records = _records(dataset.test.reset_index(drop=True), "plant", features)
+    return len(learned["pairs"]), {
+        margin: CheckFlags(
+            margin,
+            "disagreeing",
+            np.asarray(disagreeing(records, learned, margin).any(axis=1), dtype=bool),
+        )
+        for margin in margins
+    }
+
+
 def evaluate_pair_check(
     dataset: Dataset,
     window_seconds: int,
@@ -605,10 +712,8 @@ def evaluate_pair_check(
         {margin: event metrics, with "normal_disagreeing", the share of
         normal readings with a disagreeing pair}}.
     """
-    staged = sorted({tag for columns in dataset.stages.values() for tag in columns})
-    features = _definition(varying(dataset.train, staged), None)
-    fields = list(features.fields)
-    learned = learn_pairs(_records(dataset.train, "plant", features), fields, (), correlation)
+    features = _all_tags(dataset)
+    pairs, flags = _pair_flags(dataset, correlation, margins)
     test = dataset.test.reset_index(drop=True)
     records = _records(test, "plant", features)
     normal = ~test["attack"].to_numpy(dtype=bool)
@@ -618,13 +723,13 @@ def evaluate_pair_check(
     # Only the check makes a window significant: no score is strong.
     calibration = {"fp_rate": MIN_FP_RATE, "strong_threshold": -np.inf}
     report: dict[str, Any] = {
-        "tags": len(fields),
+        "tags": len(features.fields),
         "correlation": correlation,
-        "pairs": len(learned["pairs"]),
+        "pairs": pairs,
         "margins": {},
     }
     for margin in margins:
-        apart = np.asarray(disagreeing(records, learned, margin).any(axis=1), dtype=bool)
+        apart = flags[margin].flagged
         scored["is_anomaly"] = apart
         scored["disagreeing"] = apart
         findings = correlate(
@@ -640,6 +745,24 @@ def evaluate_pair_check(
             **event_metrics(findings, events, window_seconds, days),
         }
     return report
+
+
+# The settings the whole-plant model is reported with each check at.
+COMBINED_RANGE_MARGIN = 0.25
+COMBINED_STUCK_FACTOR = 2.0
+COMBINED_PAIR_MARGIN = 0.5
+
+
+def optional_checks(dataset: Dataset) -> dict[str, CheckFlags]:
+    """What each optional check flags in the test split, on every tag, at the settings above."""
+    ranged = _range_alert_flags(dataset, (COMBINED_RANGE_MARGIN,))
+    held = _stuck_flags(dataset, (COMBINED_STUCK_FACTOR,))
+    _, apart = _pair_flags(dataset, PAIR_CORRELATION, (COMBINED_PAIR_MARGIN,))
+    return {
+        "range_alert": ranged[COMBINED_RANGE_MARGIN],
+        "stuck_values": held[COMBINED_STUCK_FACTOR],
+        "pair_check": apart[COMBINED_PAIR_MARGIN],
+    }
 
 
 def invariant_fields(dataset: Dataset) -> list[str]:
@@ -792,6 +915,7 @@ def evaluate_dataset(
             history_records,
             warn_minutes,
             warn_share,
+            optional_checks(dataset) if configuration == "plant_dynamics" else None,
         )
     report["range_alert"] = evaluate_range_alert(dataset, window)
     report["stuck_values"] = evaluate_stuck_values(dataset, window)

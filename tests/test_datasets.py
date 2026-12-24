@@ -16,10 +16,12 @@ from protego_cps.evaluation.dataset_evaluation import (
     class_file,
     evaluate_dataset,
     event_metrics,
+    feature_spec,
     model_definitions,
 )
 from protego_cps.evaluation.datasets import DatasetError, batadal, hai, skab, swat, tep, wadi
 from protego_cps.evaluation.datasets.common import attack_events, download, field_names
+from protego_cps.feature_config import parse_features
 
 DETECTION = {
     "detector": "deviation",
@@ -719,6 +721,60 @@ def test_the_stuck_value_report_finds_a_tag_held_still(hai_fixture):
         assert events["normal_stuck"] == 0.0
 
 
+def test_the_whole_plant_model_is_reported_with_each_optional_check(hai_fixture):
+    """The model and a check together, judged as the service would (#160)."""
+    report = evaluate_dataset(
+        hai.load(str(hai_fixture)),
+        DETECTION,
+        {"alpha": "auto"},
+        train_max_records=4000,
+        configurations=("per_record", "plant_dynamics"),
+    )
+    assert "with_checks" not in report["configurations"]["per_record"]
+    model = report["configurations"]["plant_dynamics"]
+    combined = model["with_checks"]
+    assert {name: part["setting"] for name, part in combined.items()} == {
+        "range_alert": 0.25,
+        "stuck_values": 2.0,
+        "pair_check": 0.5,
+    }
+    alone = {
+        "range_alert": report["range_alert"]["margins"]["0.25"],
+        "stuck_values": report["stuck_values"]["factors"]["2.0"],
+        "pair_check": report["pair_check"]["margins"]["0.5"],
+    }
+    found = set(model["events"]["attacks_found"])
+    for name, part in combined.items():
+        assert set(part["events"]["attacks_found"]) >= found | set(alone[name]["attacks_found"])
+    # No two tags of this plant report the same quantity: the check adds nothing.
+    assert report["pair_check"]["pairs"] == 0
+    assert combined["pair_check"]["events"] == model["events"]
+    for name, value in combined["pair_check"]["records"].items():
+        assert value == model["records"][name]
+
+
+def test_a_check_adds_what_it_flags_to_the_model(hai_fixture):
+    from protego_cps.evaluation.dataset_evaluation import CheckFlags, evaluate_configuration
+
+    dataset = hai.load(str(hai_fixture))
+    normal = ~dataset.test["attack"].to_numpy(dtype=bool)
+    # One record of an attack-free window, which no model would call significant alone.
+    flagged = np.zeros(len(dataset.test), dtype=bool)
+    flagged[30] = True
+    assert normal[:180].all()
+    settings = (DETECTION, {"alpha": 1e-9}, dataset.window_seconds, 4000, 20)
+    checks = {"range_alert": CheckFlags(0.1, "outside_range", flagged)}
+    report = evaluate_configuration(dataset, "plant_dynamics", *settings, checks=checks)
+    alone, both = report["events"], report["with_checks"]["range_alert"]["events"]
+    assert both["attacks_found"] == alone["attacks_found"]
+    assert both["false_alarms"] == alone["false_alarms"] + 1
+    assert both["false_alarm_episodes"] == alone["false_alarm_episodes"] + 1
+    assert report["with_checks"]["range_alert"]["records"]["fp"] == report["records"]["fp"] + 1
+    # A check over every tag belongs to no model of a stage's tags.
+    with pytest.raises(ValueError, match="more than one model"):
+        evaluate_configuration(dataset, "dynamics", *settings, checks=checks)
+
+
 INVARIANTS = {
     "invariants": [
         {"name": "level_range", "holds": "p1_lit01 < 60"},
@@ -911,3 +967,112 @@ def test_evaluate_command_reports_dataset_problems(tmp_path, capsys):
     assert main.main(["evaluate", "--dataset", "batadal", "--path", str(tmp_path)]) == 2
     assert "Pass --download" in capsys.readouterr().err
     assert main.main(["evaluate", "--dataset", "hai", "--history"]) == 2
+
+
+# Inputs for `evaluate --injected` from a dataset (scripts/injected_inputs.py)
+
+
+def _injected_inputs():
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).parent.parent / "scripts" / "injected_inputs.py"
+    spec = importlib.util.spec_from_file_location("injected_inputs", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_injected_inputs_hold_the_last_records_and_a_model_over_every_tag(hai_fixture, tmp_path):
+    out = tmp_path / "inputs"
+    arguments = ["--dataset", "hai", "--path", str(hai_fixture), "--out", str(out)]
+    assert _injected_inputs().main([*arguments, "--last", "2000"]) == 0
+    assert sorted(p.name for p in out.iterdir()) == [
+        "application.csv",
+        "features-per_record.json",
+        "features-plant_dynamics.json",
+        "network.csv",
+        "sensor.csv",
+    ]
+    train = hai.load(str(hai_fixture)).train
+    tags = ["p1_ft01", "p1_lit01", "p2_sit01"]
+    sensor = pd.read_csv(out / "sensor.csv", parse_dates=["timestamp"])
+    expected = train.tail(2000).reset_index(drop=True)
+    assert (sensor["timestamp"] == expected["timestamp"]).all()
+    # Written exactly, not rounded.
+    assert (sensor[tags].to_numpy() == expected[tags].to_numpy()).all()
+    assert "p1_const" not in sensor and set(sensor["source_id"]) == {"plant"}
+    for layer in ("network", "application"):
+        filler = pd.read_csv(out / f"{layer}.csv", parse_dates=["timestamp"])
+        assert set(filler["source_id"]) == {"filler"}
+        assert filler["timestamp"].min() == expected["timestamp"].min()
+        assert filler["timestamp"].max() == expected["timestamp"].max()
+    dynamics = parse_features((out / "features-plant_dynamics.json").read_text())["sensor"]
+    values = parse_features((out / "features-per_record.json").read_text())["sensor"]
+    dataset = hai.load(str(hai_fixture))
+    assert dynamics == model_definitions(dataset, "plant_dynamics", 20)["plant"]
+    assert set(values.fields) == set(tags) and not values.history and not values.relations
+    # The same inputs again, byte for byte.
+    first = {p.name: p.read_bytes() for p in out.iterdir()}
+    assert _injected_inputs().main([*arguments, "--last", "2000"]) == 0
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == first
+
+
+def test_injected_inputs_come_from_one_file_of_the_dataset(hai_fixture, tmp_path):
+    out = tmp_path / "inputs"
+    arguments = ["--dataset", "hai", "--path", str(hai_fixture), "--out", str(out)]
+    # The fixture's two training files are a day apart: a gap no event may span.
+    assert _injected_inputs().main([*arguments, "--last", "5000"]) == 0
+    assert len(pd.read_csv(out / "sensor.csv")) == 3000
+
+
+def test_injected_inputs_report_a_missing_dataset(tmp_path, capsys):
+    arguments = ["--dataset", "hai", "--path", str(tmp_path), "--out", str(tmp_path / "out")]
+    assert _injected_inputs().main(arguments) == 2
+    assert "Pass --download" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_injected_command_runs_on_a_datasets_inputs(hai_fixture, tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    out = tmp_path / "inputs"
+    arguments = ["--dataset", "hai", "--path", str(hai_fixture), "--out", str(out)]
+    assert _injected_inputs().main(arguments) == 0
+    command = "import sys; from protego_cps.cli.main import main; sys.exit(main(sys.argv[1:]))"
+    records = [f"--records={layer}={out / layer}.csv" for layer in main.LAYERS]
+    result = subprocess.run(
+        [sys.executable, "-c", command, "evaluate", "--injected", "--layer=sensor", *records],
+        env={
+            **os.environ,
+            "DB_MOCK": "true",
+            "LOG_FILE": "",
+            "FEATURES_FILE": str(out / "features-plant_dynamics.json"),
+            "CORRELATION_MIN_LAYERS": "1",
+            "CORRELATION_WINDOW_SECONDS": "20",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["records"]["sensor"] == {"train": 2100, "test": 900}
+    assert report["events"] > 0
+    assert {e["source_id"] for e in report["injected"]} == {"plant"}
+
+
+def test_injected_inputs_refuse_a_last_that_keeps_nothing(hai_fixture, tmp_path, capsys):
+    arguments = ["--dataset", "hai", "--path", str(hai_fixture), "--out", str(tmp_path / "out")]
+    with pytest.raises(SystemExit) as stopped:
+        _injected_inputs().main([*arguments, "--last", "0"])
+    assert stopped.value.code == 2
+    assert "--last must be at least 1" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_configuration_of_several_models_has_no_single_definition():
+    with pytest.raises(ValueError, match="No single definition for the configuration 'per_stage'"):
+        feature_spec("per_stage", ["a", "b"])
