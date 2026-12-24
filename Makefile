@@ -33,7 +33,7 @@ typecheck:
 
 # The database tests run against a throwaway PostgreSQL container bound to
 # 127.0.0.1, removed afterwards whatever the result. Needs Docker.
-PG_IMAGE ?= postgres:18.6@sha256:5a5a84b19854a9ffaa54082c166ff4ec27473a361e496e5ea167f298f2da9722
+PG_IMAGE ?= postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
 PG_TEST_PORT ?= 55432
 PG_TEST_CONTAINER = protego-cps-test-pg
 PG_TEST_PASSWORD = protego-integration-test
