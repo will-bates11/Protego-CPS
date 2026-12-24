@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import socket
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -860,3 +861,14 @@ def test_the_command_reports_a_bad_mapping_in_one_line(tmp_path, capsys):
     assert cli.main(["mqtt", "--mapping", str(path)]) == 2
     err = capsys.readouterr().err.strip()
     assert err.count("\n") == 0 and "broker.host" in err and str(path) in err
+
+
+def test_the_missing_extra_is_not_to_be_fetched_from_pypi(tmp_path, monkeypatch, capsys):
+    """The package is not on PyPI, where anyone could offer one under its name."""
+    from protego_cps.bridge import cli
+
+    monkeypatch.setitem(sys.modules, "paho.mqtt.client", None)
+    assert cli.main(["mqtt", "--mapping", str(tmp_path / "mapping.json")]) == 2
+    message = capsys.readouterr().err
+    assert "pip install '.[mqtt]'" in message
+    assert "protego-cps[mqtt]" not in message

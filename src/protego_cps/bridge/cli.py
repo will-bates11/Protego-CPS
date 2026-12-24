@@ -168,7 +168,8 @@ def main(argv=None) -> int:
         import paho.mqtt.client  # noqa: F401
     except ImportError:
         print(
-            "Configuration error: the MQTT bridge needs its extra: pip install 'protego-cps[mqtt]'",
+            "Configuration error: the MQTT bridge needs its extra: pip install '.[mqtt]' "
+            "in the Protego CPS repository",
             file=sys.stderr,
         )
         return EXIT_CONFIG

@@ -10,6 +10,8 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
+On Python 3.11, whose virtual environments come with an old setuptools, also run `pip install --upgrade setuptools`; otherwise the dependency audit in `make check` reports that copy.
+
 ## Validation
 
 The Makefile is the source of truth; CI runs the same targets.
@@ -41,6 +43,10 @@ mingw32-make ci-container
 `mingw32-make` is GNU Make as MinGW-w64 installs it; any GNU Make works. Python is not needed on the host. The first run builds the development image from `Dockerfile.dev`. Later runs reuse the dependencies installed then until `pyproject.toml` changes; run `docker build --no-cache -f Dockerfile.dev -t protego-cps-dev:ci .` to install the newest allowed versions, as CI does on every run.
 
 A virtual environment on Windows is still useful for an editor, `make format`, `make lint`, `make typecheck` and single test files.
+
+## Sending a change
+
+Fork the repository, make the change on a branch and open a pull request against `main`. For anything larger than a fix, open an issue first, so that the approach is agreed before the work is done. Say in the pull request what the change does and how it was tested. Contributions are accepted under the project's [MIT License](LICENSE).
 
 ## Dependencies
 
