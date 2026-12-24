@@ -291,6 +291,15 @@ def _labels_match(labels, times, version):
     )
 
 
+def valve_pairs(tags: list[str]) -> list[tuple[str, str]]:
+    """
+    Each boiler valve's position command and position, as the data points table
+    of the dataset's technical details names them: P1_FCV01D and P1_FCV01Z.
+    """
+    commands = [tag for tag in tags if re.fullmatch(r"P1_[A-Z]CV\d+D", tag)]
+    return [(tag, f"{tag[:-1]}Z") for tag in commands if f"{tag[:-1]}Z" in tags]
+
+
 def _read(path, version, segment, label_path=None):
     frame = pd.read_csv(path, sep=version.separator)
     frame.columns = [str(c).strip() for c in frame.columns]
@@ -360,4 +369,5 @@ def load(directory: str, version: str | None = None, fetch: bool = False) -> Dat
     stages: dict[str, list[str]] = {}
     for tag in tags:
         stages.setdefault(layout.stage(tag), []).append(names[tag])
-    return Dataset(NAME, version, train, test, stages, 1.0, 60, files)
+    pairs = tuple((names[a], names[b]) for a, b in valve_pairs(tags))
+    return Dataset(NAME, version, train, test, stages, 1.0, 60, files, pairs=pairs)

@@ -353,7 +353,7 @@ def parse_main(argv=None):
     )
     evaluate_parser.add_argument(
         "--dataset",
-        choices=("hai", "batadal", "skab", "tep", "swat", "wadi"),
+        choices=("hai", "batadal", "skab", "tep", "intaset", "swat", "wadi"),
         help="evaluate on a public CPS dataset instead of synthetic data",
     )
     evaluate_parser.add_argument(

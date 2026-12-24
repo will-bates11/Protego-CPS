@@ -1,0 +1,82 @@
+{
+  "invariants": [
+    {
+      "name": "fcv01_follows_command",
+      "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_FCV01Z is the current position and P1_FCV01D the position command of the valve",
+      "residual": "p1_fcv01z - p1_fcv01d",
+      "for": 10
+    },
+    {
+      "name": "fcv02_follows_command",
+      "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_FCV02Z is the current position and P1_FCV02D the position command of the valve",
+      "residual": "p1_fcv02z - p1_fcv02d",
+      "for": 10
+    },
+    {
+      "name": "fcv03_follows_command",
+      "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_FCV03Z is the current position and P1_FCV03D the position command of the valve",
+      "residual": "p1_fcv03z - p1_fcv03d",
+      "for": 10
+    },
+    {
+      "name": "lcv01_follows_command",
+      "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_LCV01Z is the current position and P1_LCV01D the position command of the valve",
+      "residual": "p1_lcv01z - p1_lcv01d",
+      "for": 10
+    },
+    {
+      "name": "pcv01_follows_command",
+      "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_PCV01Z is the current position and P1_PCV01D the position command of the valve",
+      "residual": "p1_pcv01z - p1_pcv01d",
+      "for": 10
+    },
+    {
+      "name": "pcv02_follows_command",
+      "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_PCV02Z is the current position and P1_PCV02D the position command of the valve",
+      "residual": "p1_pcv02z - p1_pcv02d",
+      "for": 10
+    },
+    {
+      "name": "pressure_follows_setpoint",
+      "description": "HAI technical details (hai_dataset_technical_details.pdf): P1-PC maintains the pressure PIT01 according to the setpoint B2016",
+      "residual": "p1_pit01 - p1_b2016",
+      "for": 60
+    },
+    {
+      "name": "level_follows_setpoint",
+      "description": "HAI technical details (hai_dataset_technical_details.pdf): P1-LC maintains the water level LIT01 according to the setpoint B3004",
+      "residual": "p1_lit01 - p1_b3004",
+      "for": 60
+    },
+    {
+      "name": "outflow_follows_setpoint",
+      "description": "HAI technical details (hai_dataset_technical_details.pdf): P1-FC maintains the outflow rate FT03 according to the setpoint B3005",
+      "residual": "p1_ft03z - p1_b3005",
+      "for": 60
+    },
+    {
+      "name": "temperature_follows_setpoint",
+      "description": "HAI technical details (hai_dataset_technical_details.pdf): P1-TC maintains the temperature TIT01 according to the setpoint B4022",
+      "residual": "p1_tit01 - p1_b4022",
+      "for": 60
+    },
+    {
+      "name": "pp01a_runs_as_commanded",
+      "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_PP01AR is the running state and P1_PP01AD the start command of the pump",
+      "holds": "p1_pp01ar == p1_pp01ad",
+      "for": 5
+    },
+    {
+      "name": "pp01b_runs_as_commanded",
+      "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_PP01BR is the running state and P1_PP01BD the start command of the pump",
+      "holds": "p1_pp01br == p1_pp01bd",
+      "for": 5
+    },
+    {
+      "name": "pp02_runs_as_commanded",
+      "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_PP02R is the running state and P1_PP02D the start command of the pump",
+      "holds": "p1_pp02r == p1_pp02d",
+      "for": 5
+    }
+  ]
+}

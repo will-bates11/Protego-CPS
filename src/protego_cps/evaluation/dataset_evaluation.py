@@ -32,7 +32,9 @@ Eight configurations are compared:
 - plant_dynamics: dynamics with one model over every stage's tags, so each
   tag is also predicted from the other stages' tags. It is also reported
   together with each optional check (range alert, stuck values, paired
-  fields) on every tag, as "with_checks".
+  fields) on every tag, with the paired-field check on the pairs the dataset
+  names, if it names any, and with the declared invariants when a file is
+  given, as "with_checks".
 
 Metrics are reported per reading (a reading is flagged when any model flagged
 it), with the share of normal readings outside the training range of the
@@ -47,7 +49,7 @@ finding can be stored), and findings outside any attack per day of test data.
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -680,12 +682,15 @@ PAIR_MARGINS = (0.5, 1.0)
 
 
 def _pair_flags(
-    dataset: Dataset, correlation: float, margins: tuple[float, ...]
+    dataset: Dataset,
+    correlation: float | None,
+    margins: tuple[float, ...],
+    named: Sequence[tuple[str, str]] = (),
 ) -> tuple[int, dict[float, CheckFlags]]:
-    """The number of pairs found, and per margin the test records in which one disagrees."""
+    """The number of pairs learned, and per margin the test records in which one disagrees."""
     features = _all_tags(dataset)
     fields = list(features.fields)
-    learned = learn_pairs(_records(dataset.train, "plant", features), fields, (), correlation)
+    learned = learn_pairs(_records(dataset.train, "plant", features), fields, named, correlation)
     records = _records(dataset.test.reset_index(drop=True), "plant", features)
     return len(learned["pairs"]), {
         margin: CheckFlags(
@@ -758,16 +763,38 @@ def optional_checks(dataset: Dataset) -> dict[str, CheckFlags]:
     ranged = _range_alert_flags(dataset, (COMBINED_RANGE_MARGIN,))
     held = _stuck_flags(dataset, (COMBINED_STUCK_FACTOR,))
     _, apart = _pair_flags(dataset, PAIR_CORRELATION, (COMBINED_PAIR_MARGIN,))
-    return {
+    checks = {
         "range_alert": ranged[COMBINED_RANGE_MARGIN],
         "stuck_values": held[COMBINED_STUCK_FACTOR],
         "pair_check": apart[COMBINED_PAIR_MARGIN],
     }
+    if dataset.pairs:
+        # The paired-field check as a site would set it up, by naming the pairs.
+        _, apart = _pair_flags(dataset, None, (COMBINED_PAIR_MARGIN,), dataset.pairs)
+        checks["named_pairs"] = apart[COMBINED_PAIR_MARGIN]
+    return checks
 
 
 def invariant_fields(dataset: Dataset) -> list[str]:
     """The names an invariant file for the dataset may use: every tag."""
     return [c for c in dataset.train.columns if c not in ("timestamp", "segment", "attack")]
+
+
+def _invariant_flags(
+    dataset: Dataset, invariants: Sequence[declared.Invariant]
+) -> tuple[dict[str, Any], np.ndarray]:
+    """What the invariants learn from the training split, and the test records breaking each."""
+
+    def records(frame: pd.DataFrame) -> pd.DataFrame:
+        frame = frame.reset_index(drop=True)
+        used = sorted({f for invariant in invariants for f in invariant.fields})
+        return frame[["timestamp", *used]].assign(
+            id=np.arange(1, len(frame) + 1),
+            source_id="plant@" + frame["segment"].astype(str).to_numpy(),
+        )
+
+    learned = declared.learn(records(dataset.train), invariants)
+    return learned, declared.broken(records(dataset.test), invariants, learned)
 
 
 def evaluate_invariants(dataset: Dataset, window_seconds: int, data: Any) -> dict[str, Any]:
@@ -783,18 +810,8 @@ def evaluate_invariants(dataset: Dataset, window_seconds: int, data: Any) -> dic
     :raises declared.InvariantError: If the file is not valid for the dataset's tags.
     """
     invariants = declared.parse(data, invariant_fields(dataset))
-
-    def records(frame: pd.DataFrame) -> pd.DataFrame:
-        frame = frame.reset_index(drop=True)
-        used = sorted({f for invariant in invariants for f in invariant.fields})
-        return frame[["timestamp", *used]].assign(
-            id=np.arange(1, len(frame) + 1),
-            source_id="plant@" + frame["segment"].astype(str).to_numpy(),
-        )
-
-    learned = declared.learn(records(dataset.train), invariants)
+    learned, flags = _invariant_flags(dataset, invariants)
     test = dataset.test.reset_index(drop=True)
-    flags = declared.broken(records(test), invariants, learned)
     attack = test["attack"].to_numpy(dtype=bool)
     events = attack_events(test)
     days = _test_days(test, dataset.interval_seconds)
@@ -865,8 +882,9 @@ def evaluate_dataset(
     :param window_seconds: Correlation window; the dataset's default when None.
     :param train_max_records: Training records per model, evenly spaced over the split.
     :param history_records: Readings in the rolling history features.
-    :param invariants: A parsed invariant file; adds what its invariants alone
-        would raise to the report (experimental, see evaluate_invariants).
+    :param invariants: A parsed invariant file; adds what its invariants would
+        raise to the report, alone (see evaluate_invariants) and together with
+        plant_dynamics, as "with_checks" (experimental).
     :param warn_minutes: TRAINING_RANGE_WARN_MINUTES, for the sources that would be warned about.
     :param warn_share: TRAINING_RANGE_WARN_SHARE, likewise.
     :param configurations: The configurations to run (CONFIGURATIONS); each is
@@ -904,6 +922,16 @@ def evaluate_dataset(
     }
     if dataset.notice:
         report["notes"].append(dataset.notice)
+    checks = optional_checks(dataset) if "plant_dynamics" in configurations else {}
+    if checks and invariants is not None:
+        parsed = declared.parse(invariants, invariant_fields(dataset))
+        # Correlation has no column for this check while it is an experiment:
+        # it is counted as the paired-field check is, by its own.
+        checks["invariants"] = CheckFlags(
+            len(parsed),
+            "disagreeing",
+            np.asarray(_invariant_flags(dataset, parsed)[1].any(axis=1), dtype=bool),
+        )
     for configuration in configurations:
         report["configurations"][configuration] = evaluate_configuration(
             dataset,
@@ -915,7 +943,7 @@ def evaluate_dataset(
             history_records,
             warn_minutes,
             warn_share,
-            optional_checks(dataset) if configuration == "plant_dynamics" else None,
+            checks if configuration == "plant_dynamics" else None,
         )
     report["range_alert"] = evaluate_range_alert(dataset, window)
     report["stuck_values"] = evaluate_stuck_values(dataset, window)

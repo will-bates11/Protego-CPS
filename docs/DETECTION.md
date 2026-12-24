@@ -247,6 +247,16 @@ Measured on the public datasets with the check alone and no model (`protego-cps 
 - A margin of 0 is not usable with short training: on Tennessee Eastman (500 training samples) a margin of 0.25 flagged normal readings often enough to hit 21% of the faults by chance; 0.5 flagged none.
 - On top of the whole-plant model (`plant_dynamics` at `DETECTOR_CONTAMINATION=0.00003`, pairs at 0.999, margin 0.5; `with_checks` in its report): 32 of HAI 20.07's 38 attacks where the model alone finds 29, with no false alarm episode either way; 40 of HAIEnd's 52 against 37, with 5 episodes against 3 (eTaPR F1 0.71 against 0.65); HAI 21.03, 22.04 and 23.05, BATADAL and Tennessee Eastman unchanged in attacks found and false alarm episodes.
 - On manipulations injected into attack-free records (`protego-cps evaluate --injected`, see "Evaluation on a site's own records" in [EVALUATION.md](EVALUATION.md); one tag frozen, shifted, ramped or replayed), with a model of values alone and pairs at 0.999: 19 of 80 on the HAI 21.03 slice where values alone found 1, and 3 of 16 on BATADAL against none, with no false alarm in either. A manipulated tag is found when it has a partner; most tags have none.
+- Naming the pairs finds more than correlation does. HAI's manual lists a position command and a position for each of the boiler's six valves; correlation at 0.999 finds two of them on 20.07 and 21.03, one on 22.04 and none on 23.05. Named (five on 20.07 and 21.03, where the sixth's command never changes in training), at margin 0.5, on top of the whole-plant model (`named_pairs` in `with_checks`), attacks found and false alarm episodes:
+
+  | Dataset | Model alone | With pairs by correlation | With the named valves |
+  |---|---|---|---|
+  | HAI 20.07 | 29 of 38, 0 | 32, 0 | 33, 8 |
+  | HAI 21.03 | 37 of 50, 3 | 37, 3 | 44, 4 |
+  | HAI 22.04 | 33 of 58, 2 | 33, 2 | 38, 2 |
+  | HAI 23.05 | 25 of 52, 4 | 25, 4 | 28, 4 |
+
+  On 21.03 and 22.04 most of the gain comes from one pair, the level valve's, whose position stops following its command. On 20.07 it costs 8 episodes in 5.2 days, so watch the pairs' findings on normal operation before relying on them. This was measured after the invariants of #158 had pointed to these valves on the same data, so it is not an independent result.
 - HAI's attacks are made by the testbed's own tooling, which does not keep the controller's view and the field's consistent. Someone who controls both readings of a pair can keep them consistent: the check narrows what can be changed unseen, it does not close it. One testbed and one run per setting.
 
 ### Relations between tags

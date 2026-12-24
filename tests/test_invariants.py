@@ -65,6 +65,16 @@ def broken(entry, records, training=None):
         "min(level)",
         "exec(level)",
         "prev.level(flow)",
+        "prev(level, 0)",
+        "prev(level, 1.5)",
+        "prev(level, -2)",
+        "prev(level, flow)",
+        "prev(level, 10001)",
+        "prev(level, 2, 3)",
+        "delta(level, True)",
+        "mean(level)",
+        "mean(level, 0)",
+        "mean(level, 1 + 1)",
         "unknown + 1",
         "level ** flow",
         "level ** 9",
@@ -176,7 +186,15 @@ def test_too_many_invariants_are_refused():
 
 def test_the_example_files_are_valid():
     files = sorted(EXAMPLES.glob("*.json"))
-    assert [f.name for f in files] == ["batadal.json", "hai-22.04.json"]
+    assert [f.name for f in files] == [
+        "batadal.json",
+        "hai-20.07.json",
+        "hai-21.03.json",
+        "hai-22.04.json",
+        "hai-23.05.json",
+        "intaset.json",
+        "tep.json",
+    ]
     for path in files:
         data = json.loads(path.read_text(encoding="utf-8"))
         text = " ".join(
@@ -184,7 +202,7 @@ def test_the_example_files_are_valid():
             for entry in data["invariants"]
             for key in ("when", "holds", "residual")
         )
-        names = set(re.findall(r"[a-z_][a-z0-9_]*", text)) - {"abs", "min", "max", "prev", "delta"}
+        names = set(re.findall(r"[a-z_][a-z0-9_]*", text)) - set(invariants._FUNCTIONS)
         names -= {"and", "or", "not", "e"}
         parsed = invariants.parse(data, sorted(names))
         assert len(parsed) == len(data["invariants"])
@@ -281,6 +299,42 @@ def test_prev_and_delta_stay_within_a_source():
     }
     # The first record of a source has no previous one: not judged.
     assert broken({"holds": "prev(level) > 100"}, a) == [False, True, True]
+
+
+def test_earlier_readings_and_means_span_several_records_of_one_source():
+    a = frame("a", level=[1, 2, 4, 8, 16])
+    b = frame("b", level=[100, 100, 100, 100, 100])
+    records = pd.concat([b, a]).iloc[::-1].reset_index(drop=True)
+    nan = float("nan")
+    cases = {
+        "prev(level, 2)": [nan, nan, 1, 2, 4],
+        "delta(level, 3)": [nan, nan, nan, 7, 14],
+        "mean(level, 2)": [nan, 1.5, 3, 6, 12],
+        "mean(prev(level), 2)": [nan, nan, 1.5, 3, 6],
+        "delta(mean(level, 2), 2)": [nan, nan, nan, 4.5, 9],
+        "prev(level, 1) - prev(level)": [nan, 0, 0, 0, 0],
+        "mean(level, 1) - level": [0, 0, 0, 0, 0],
+        # Longer than any source's records: never judged.
+        "mean(level, 6)": [nan] * 5,
+        "prev(level, 10000)": [nan] * 5,
+    }
+    for text, expected in cases.items():
+        # Shifted far from zero: broken wherever the value exists.
+        flags = broken({"residual": f"({text}) + 1e6", "tolerance": 1}, records)
+        judged = [not np.isnan(value) for value in expected]
+        assert [f for f, s in zip(flags, records["source_id"], strict=True) if s == "a"][
+            ::-1
+        ] == judged, text
+        for k, value in enumerate(expected):
+            if judged[k]:
+                right = broken({"residual": f"({text}) - ({value})", "tolerance": 1e-9}, a)
+                assert not right[k], text
+
+
+def test_a_mean_over_a_missing_reading_is_not_judged():
+    records = frame(level=[1, 2, float("nan"), 4, 5, 6])
+    flags = broken({"residual": "mean(level, 2) + 100", "tolerance": 1}, records)
+    assert flags == [False, True, False, False, True, True]
 
 
 def test_an_invariant_is_reported_once_it_has_been_broken_long_enough():

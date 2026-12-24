@@ -1,10 +1,12 @@
 """Public CPS dataset loaders and the evaluation harness (issue #43), on generated fixtures."""
 
+import dataclasses
 import gzip
 import hashlib
 import io
 import json
 import os
+import zipfile
 
 import numpy as np
 import pandas as pd
@@ -18,8 +20,18 @@ from protego_cps.evaluation.dataset_evaluation import (
     event_metrics,
     feature_spec,
     model_definitions,
+    optional_checks,
 )
-from protego_cps.evaluation.datasets import DatasetError, batadal, hai, skab, swat, tep, wadi
+from protego_cps.evaluation.datasets import (
+    DatasetError,
+    batadal,
+    hai,
+    intaset,
+    skab,
+    swat,
+    tep,
+    wadi,
+)
 from protego_cps.evaluation.datasets.common import attack_events, download, field_names
 from protego_cps.feature_config import parse_features
 
@@ -510,9 +522,109 @@ def test_tep_loader(tmp_path, monkeypatch):
         tep.load(str(tmp_path))
 
 
+def _workbook(rows):
+    """A minimal .xlsx: text cells through shared strings, numbers as they are."""
+    main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    texts: list[str] = []
+    lines = []
+    for r, row in enumerate(rows, 1):
+        cells = []
+        for c, value in enumerate(row):
+            at = f"{chr(65 + c)}{r}"
+            if value is None:
+                continue
+            if isinstance(value, str):
+                texts.append(value)
+                cells.append(f'<c r="{at}" t="s"><v>{len(texts) - 1}</v></c>')
+            else:
+                cells.append(f'<c r="{at}"><v>{value!r}</v></c>')
+        lines.append(f'<row r="{r}">{"".join(cells)}</row>')
+    shared = "".join(f"<si><t>{text}</t></si>" for text in texts)
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w") as book:
+        book.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{main_ns}"><sheetData>{"".join(lines)}</sheetData></worksheet>',
+        )
+        book.writestr("xl/sharedStrings.xml", f'<sst xmlns="{main_ns}">{shared}</sst>')
+    return body.getvalue()
+
+
+INTASET_HEADER = ["Tank 1", "Tank 2", "Tank 3", "Tank 4", "Pump 1", "Pump 2"]
+
+
+def _intaset(tmp_path, monkeypatch, train=None, scenario=None):
+    rng = np.random.default_rng(6)
+
+    def rows(times, labels=None):
+        for k, t in enumerate(times):
+            row = [float(t), *(float(v) for v in rng.normal(5, 0.1, 4)), 70.0, 50.0]
+            yield row if labels is None else [*row, float(labels[k])]
+
+    # A recording that stalled: one time repeated, then a jump of 27 seconds.
+    times = [*np.arange(50) / 10, *[4.9] * 5, *(32 + np.arange(50) / 10)]
+    header = [" - Time", *(f" - {name}" for name in INTASET_HEADER)]
+    train = train or [header, *rows(times)]
+    # Published labels: 1 is normal operation, 0 a sensor fault.
+    labels = [1] * 20 + [0] * 10 + [1] * 10
+    header = ["Time", *(f"x_{name.replace(' ', '')}" for name in INTASET_HEADER), "Label"]
+    scenario = scenario or [header, *rows(np.arange(40) / 10, labels)]
+    directory = tmp_path / "intaset"
+    directory.mkdir()
+    path = directory / "InTaSet.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(intaset.TRAIN_MEMBER, _workbook(train))
+        for member in intaset.TEST_MEMBERS:
+            archive.writestr(member, _workbook(scenario))
+    monkeypatch.setattr(intaset, "FILES", {"InTaSet.zip": (_sha(path), path.stat().st_size)})
+    return path
+
+
+def test_intaset_loader(tmp_path, monkeypatch):
+    _intaset(tmp_path, monkeypatch)
+    dataset = intaset.load(str(tmp_path))
+    tags = ["tank_1", "tank_2", "tank_3", "tank_4", "pump_1", "pump_2"]
+    assert dataset.stages == {"tanks": tags}
+    # The repeated time is dropped, and nothing spans the jump.
+    assert dataset.train.groupby("segment").size().tolist() == [50, 50]
+    assert "attack" not in dataset.train
+    # Two scenarios of 40 readings, each with one fault of 10.
+    test = dataset.test
+    assert test.groupby("segment").size().tolist() == [40, 40]
+    assert attack_events(test) == [
+        (start + pd.Timedelta(seconds=2), start + pd.Timedelta(seconds=2.9))
+        for start in test.groupby("segment")["timestamp"].min()
+    ]
+    assert not test["timestamp"].isin(dataset.train["timestamp"]).any()
+    assert dataset.interval_seconds == 0.1 and dataset.window_seconds == 5
+
+
+def test_intaset_refuses_what_it_does_not_expect(tmp_path, monkeypatch):
+    with pytest.raises(DatasetError, match="Missing in"):
+        intaset.load(str(tmp_path))
+    with pytest.raises(ValueError, match="one version"):
+        intaset.load(str(tmp_path), "2")
+    path = _intaset(tmp_path, monkeypatch, scenario=[["Time", "x_Tank1"], [0.0, 1.0]])
+    with pytest.raises(DatasetError, match="columns"):
+        intaset.load(str(tmp_path))
+    # The checksum is checked before anything in the file is read.
+    path.write_bytes(path.read_bytes() + b"x")
+    with pytest.raises(DatasetError, match="SHA-256"):
+        intaset.load(str(tmp_path))
+
+
+def test_intaset_refuses_a_reading_that_is_not_a_number(tmp_path, monkeypatch):
+    header = [" - Time", *(f" - {name}" for name in INTASET_HEADER)]
+    rows = [header, [0.0, 1.0, 1.0, 1.0, 1.0, 50.0, 50.0], [0.1, 1.0, None, 1.0, 1.0, 50.0, 50.0]]
+    _intaset(tmp_path, monkeypatch, train=rows)
+    with pytest.raises(DatasetError, match="row 3"):
+        intaset.load(str(tmp_path))
+
+
 def test_new_datasets_pin_every_file():
+    assert len(intaset.FILES) == 1
     assert len(skab.FILES) == 35 and len(tep.FILES) == 23
-    for name, (sha, size) in {**skab.FILES, **tep.FILES}.items():
+    for name, (sha, size) in {**skab.FILES, **tep.FILES, **intaset.FILES}.items():
         assert len(sha) == 64 and size > 10_000, name
 
 
@@ -753,6 +865,35 @@ def test_the_whole_plant_model_is_reported_with_each_optional_check(hai_fixture)
         assert value == model["records"][name]
 
 
+def test_hai_names_each_valves_command_and_position_as_a_pair():
+    tags = ["P1_FCV01D", "P1_FCV01Z", "P1_LCV01Z", "P1_FT01", "P1_FT01Z", "P1_PP04D", "P3_LCV01D"]
+    assert hai.valve_pairs(tags) == [("P1_FCV01D", "P1_FCV01Z")]
+
+
+def test_the_whole_plant_model_is_reported_with_the_pairs_a_dataset_names(hai_fixture):
+    """A valve that stops following its command, which no correlation would pair (#158)."""
+    dataset = hai.load(str(hai_fixture))
+    assert dataset.pairs == ()
+    rng = np.random.default_rng(8)
+    for frame in (dataset.train, dataset.test):
+        frame["p1_lcv01d"] = 50 + rng.normal(0, 1, len(frame))
+        frame["p1_lcv01z"] = frame["p1_lcv01d"] + rng.normal(0, 0.5, len(frame))
+    # Within the valve's own range, for part of the first attack.
+    dataset.test.loc[600:640, "p1_lcv01z"] = 51.0
+    dataset.test.loc[600:640, "p1_lcv01d"] = 47.5
+    dataset.stages["p1"] += ["p1_lcv01d", "p1_lcv01z"]
+    dataset = dataclasses.replace(dataset, pairs=(("p1_lcv01d", "p1_lcv01z"),))
+    settings = {"train_max_records": 4000, "configurations": ("plant_dynamics",)}
+    report = evaluate_dataset(dataset, DETECTION, {"alpha": 1e-9}, **settings)
+    named = report["configurations"]["plant_dynamics"]["with_checks"]["named_pairs"]
+    assert named["setting"] == 0.5
+    assert 1 in named["events"]["attacks_found"]
+    # Pairs by correlation at 0.999 are reported as before, without the named one.
+    assert report["pair_check"]["pairs"] == 0
+    flags = optional_checks(dataset)["named_pairs"].flagged
+    assert flags[600:641].all() and flags.sum() == 41
+
+
 def test_a_check_adds_what_it_flags_to_the_model(hai_fixture):
     from protego_cps.evaluation.dataset_evaluation import CheckFlags, evaluate_configuration
 
@@ -812,6 +953,27 @@ def test_the_invariant_report_refuses_a_file_naming_an_unknown_tag(hai_fixture):
     data = {"invariants": [{"name": "a", "holds": "p9_nope == 1"}]}
     with pytest.raises(InvariantError, match="'p9_nope' is not a field"):
         evaluate_invariants(dataset, dataset.window_seconds, data)
+
+
+def test_the_whole_plant_model_is_reported_with_the_invariants(hai_fixture):
+    """What the rules add to the learned model, measured and not added up by hand (#158)."""
+    settings = {"train_max_records": 4000, "configurations": ("per_record", "plant_dynamics")}
+    dataset = hai.load(str(hai_fixture))
+    # Broken by one normal reading and by no attack.
+    row = 30
+    assert not dataset.test["attack"].iloc[:180].any()
+    dataset.test.loc[row, "p1_const"] = 7.0
+    data = {"invariants": [{"name": "constant", "holds": "p1_const < 6"}]}
+    report = evaluate_dataset(dataset, DETECTION, {"alpha": 1e-9}, invariants=data, **settings)
+    model = report["configurations"]["plant_dynamics"]
+    both = model["with_checks"]["invariants"]
+    assert report["invariants"]["false_alarm_episodes"] == 1
+    assert both["events"]["attacks_found"] == model["events"]["attacks_found"]
+    assert both["events"]["false_alarm_episodes"] == model["events"]["false_alarm_episodes"] + 1
+    assert both["setting"] == 1
+    assert "with_checks" not in report["configurations"]["per_record"]
+    without = evaluate_dataset(dataset, DETECTION, {"alpha": 1e-9}, **settings)
+    assert "invariants" not in without["configurations"]["plant_dynamics"]["with_checks"]
 
 
 @pytest.mark.usefixtures("restore_root_logging")

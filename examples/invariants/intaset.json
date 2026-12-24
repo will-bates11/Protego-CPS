@@ -1,0 +1,24 @@
+{
+  "invariants": [
+    {
+      "name": "tank1_balance",
+      "description": "Mass balance over 2 s, in cm/s: pump 2 fills tank 1, which drains by the square root of its level (Torricelli). Constants fitted on the attack-free recording",
+      "residual": "delta(mean(tank_1, 10), 20) / 2 - 0.1824 * mean(prev(pump_2, 15), 20) / 100 + 0.0422 * mean(prev(max(tank_1, 0) ** 0.5, 5), 20)"
+    },
+    {
+      "name": "tank2_balance",
+      "description": "Mass balance over 2 s, in cm/s: pump 1 fills tank 2, which drains by the square root of its level (Torricelli). Constants fitted on the attack-free recording",
+      "residual": "delta(mean(tank_2, 10), 20) / 2 - 0.0504 * mean(prev(pump_1, 15), 20) / 100 + 0.0435 * mean(prev(max(tank_2, 0) ** 0.5, 5), 20)"
+    },
+    {
+      "name": "tank3_balance",
+      "description": "Mass balance over 2 s, in cm/s: pump 1 fills tank 3, which drains by the square root of its level (Torricelli). Constants fitted on the attack-free recording",
+      "residual": "delta(mean(tank_3, 10), 20) / 2 - 0.1516 * mean(prev(pump_1, 15), 20) / 100 + 0.0545 * mean(prev(max(tank_3, 0) ** 0.5, 5), 20)"
+    },
+    {
+      "name": "tank4_balance",
+      "description": "Mass balance over 2 s, in cm/s: pump 2 fills tank 4, which drains by the square root of its level (Torricelli); tank 3 drains into it. Constants fitted on the attack-free recording",
+      "residual": "delta(mean(tank_4, 10), 20) / 2 - 0.0737 * mean(prev(pump_2, 15), 20) / 100 + 0.0321 * mean(prev(max(tank_4, 0) ** 0.5, 5), 20) - 0.0042 * mean(prev(max(tank_3, 0) ** 0.5, 5), 20)"
+    }
+  ]
+}

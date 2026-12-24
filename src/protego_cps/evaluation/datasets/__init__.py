@@ -23,6 +23,8 @@ class Dataset:
     :ivar interval_seconds: Time between readings.
     :ivar window_seconds: Correlation window used for this dataset, holding a
         useful number of readings per source.
+    :ivar pairs: Tags that the dataset's documents say follow one another (a
+        valve's command and its position), for the paired-field check.
     :ivar files: File name -> SHA-256, for the report.
     :ivar notice: Terms to remind the user of, or None.
     """
@@ -36,6 +38,7 @@ class Dataset:
     window_seconds: int
     files: dict[str, str] = field(default_factory=dict)
     notice: str | None = None
+    pairs: tuple[tuple[str, str], ...] = ()
 
 
 class DatasetError(Exception):
@@ -43,6 +46,14 @@ class DatasetError(Exception):
 
 
 def loaders():
-    from protego_cps.evaluation.datasets import batadal, hai, skab, swat, tep, wadi
+    from protego_cps.evaluation.datasets import batadal, hai, intaset, skab, swat, tep, wadi
 
-    return {"hai": hai, "batadal": batadal, "skab": skab, "tep": tep, "swat": swat, "wadi": wadi}
+    return {
+        "hai": hai,
+        "batadal": batadal,
+        "skab": skab,
+        "tep": tep,
+        "intaset": intaset,
+        "swat": swat,
+        "wadi": wadi,
+    }

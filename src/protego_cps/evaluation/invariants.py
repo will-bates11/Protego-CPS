@@ -28,10 +28,13 @@ An invariant file is a JSON object {"invariants": [...]}, each entry:
 
 Expressions are arithmetic over the layer's fields: numbers, field names,
 + - * / **, comparisons, and / or / not, parentheses, and the functions
-abs, min, max, prev(x) (the reading in the source's previous record) and
-delta(x) (x - prev(x)). An expression is parsed into a tree of these and
-nothing else and is never executed as code; anything outside the list is
-refused, as is an expression that is too long or too large.
+abs, min, max, prev(x) (the value at the source's previous record), prev(x, n)
+(n records earlier), delta(x) and delta(x, n) (x less that earlier value) and
+mean(x, n) (over the source's last n records). A balance over a tank needs a
+span: between two readings a level moves less than its sensor's noise. An
+expression is parsed into a tree of these and nothing else and is never
+executed as code; anything outside the list is refused, as is an expression
+that is too long or too large.
 
 A record lacking a reading the invariant uses, or whose expression has no
 finite value (a division by zero), is not judged for that invariant.
@@ -57,6 +60,8 @@ MAX_DESCRIPTION_LENGTH = 500
 MAX_FOR = 10_000
 MAX_EXPONENT = 8.0
 MAX_NUMBER = 1e300
+# Records that prev, delta and mean may span.
+MAX_SPAN = 10_000
 DEFAULT_MARGIN = 0.25
 MAX_MARGIN = 100.0
 # Judged training records an invariant needs for its tolerance to be learned.
@@ -83,7 +88,16 @@ _COMPARISONS: dict[type, Callable[[Any, Any], Any]] = {
     ast.Eq: np.equal,
     ast.NotEq: np.not_equal,
 }
-_FUNCTIONS = {"abs": (1, 1), "min": (2, 8), "max": (2, 8), "prev": (1, 1), "delta": (1, 1)}
+_FUNCTIONS = {
+    "abs": (1, 1),
+    "min": (2, 8),
+    "max": (2, 8),
+    "prev": (1, 2),
+    "delta": (1, 2),
+    "mean": (2, 2),
+}
+# Functions whose second value is a number of records.
+_SPANNING = {"prev", "delta", "mean"}
 
 
 class InvariantError(ValueError):
@@ -135,6 +149,13 @@ def _constant(node: ast.expr) -> float | None:
     return None
 
 
+def _span(node: ast.expr) -> int:
+    """The number of records a spanning function names."""
+    if isinstance(node, ast.Constant) and type(node.value) is int and 1 <= node.value <= MAX_SPAN:
+        return node.value
+    raise InvariantError(f"a number of records must be a whole number from 1 to {MAX_SPAN}")
+
+
 def _kind(node: ast.expr, fields: Sequence[str], used: set[str]) -> str:
     """The node's kind (NUMBER or TRUTH), refusing everything not in the language."""
 
@@ -181,7 +202,12 @@ def _kind(node: ast.expr, fields: Sequence[str], used: set[str]) -> str:
         low, high = _FUNCTIONS[name]
         if not low <= len(node.args) <= high:
             raise InvariantError(f"{name} takes {low} to {high} values")
-        for child in node.args:
+        values = node.args
+        if name in _SPANNING:
+            if len(values) == 2:
+                _span(values[1])
+            values = values[:1]
+        for child in values:
             need(child, NUMBER, name)
         return NUMBER
     raise InvariantError("only numbers, fields, + - * / **, comparisons and and/or/not are allowed")
@@ -308,6 +334,9 @@ class _Readings:
         self.follows = np.zeros(len(records), dtype=bool)
         if len(records) > 1:
             self.follows[1:] = source[1:] == source[:-1]
+        # How many earlier records of its source each record has.
+        index = np.arange(len(records))
+        self.earlier = index - np.maximum.accumulate(np.where(self.follows, 0, index))
         self.values: dict[str, np.ndarray] = {}
         for field in fields:
             if field in records:
@@ -317,11 +346,15 @@ class _Readings:
             column = column[order]
             self.values[field] = np.where(np.isfinite(column), column, np.nan)
 
-    def previous(self, values: np.ndarray) -> np.ndarray:
+    def previous(self, values: np.ndarray, records: int = 1) -> np.ndarray:
         shifted = np.full(len(values), np.nan)
-        if len(values) > 1:
-            shifted[1:] = np.where(self.follows[1:], values[:-1], np.nan)
-        return shifted
+        shifted[records:] = values[:-records]
+        return np.where(self.earlier >= records, shifted, np.nan)
+
+    def mean(self, values: np.ndarray, records: int) -> np.ndarray:
+        """Over the last `records` records of the source; NaN with fewer, or one lacking a value."""
+        means = pd.Series(values).rolling(records).mean().to_numpy()
+        return np.where(self.earlier >= records - 1, means, np.nan)
 
     def number(self, node: ast.expr) -> np.ndarray:
         """A number node's value per record; NaN where it has none."""
@@ -337,14 +370,18 @@ class _Readings:
             if isinstance(node, ast.BinOp):
                 result = _ARITHMETIC[type(node.op)](self.number(node.left), self.number(node.right))
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                values = [self.number(argument) for argument in node.args]
                 name = node.func.id
+                spanning = name in _SPANNING
+                records = _span(node.args[1]) if spanning and len(node.args) == 2 else 1
+                values = [self.number(value) for value in node.args[: 1 if spanning else None]]
                 if name == "abs":
                     result = np.abs(values[0])
                 elif name == "prev":
-                    result = self.previous(values[0])
+                    result = self.previous(values[0], records)
                 elif name == "delta":
-                    result = values[0] - self.previous(values[0])
+                    result = values[0] - self.previous(values[0], records)
+                elif name == "mean":
+                    result = self.mean(values[0], records)
                 else:
                     # NaN in any value gives NaN: not judged.
                     stacked = np.vstack(values)

@@ -1,0 +1,54 @@
+{
+  "invariants": [
+    {
+      "name": "a_feed_follows_valve",
+      "description": "teprob.f (Downs and Vogel): stream 1 is valve position times range, FTM(3) = VPOS(3) * 100 / 100, in kscmh (* 0.359 / 35.3145)",
+      "residual": "xmeas_1 - 0.0101658 * xmv_3"
+    },
+    {
+      "name": "d_feed_follows_valve",
+      "description": "teprob.f (Downs and Vogel): stream 2, FTM(1) = VPOS(1) * 400 / 100, in kg/h (* 32 * 0.454)",
+      "residual": "xmeas_2 - 58.112 * xmv_1"
+    },
+    {
+      "name": "e_feed_follows_valve",
+      "description": "teprob.f (Downs and Vogel): stream 3, FTM(2) = VPOS(2) * 400 / 100, in kg/h (* 46 * 0.454)",
+      "residual": "xmeas_3 - 83.536 * xmv_2"
+    },
+    {
+      "name": "ac_feed_follows_valve",
+      "description": "teprob.f (Downs and Vogel): stream 4, FTM(4) = VPOS(4) * 1500 / 100, in kscmh (* 0.359 / 35.3145)",
+      "residual": "xmeas_4 - 0.152487 * xmv_4"
+    },
+    {
+      "name": "separator_underflow_follows_valve",
+      "description": "teprob.f (Downs and Vogel): stream 10, FTM(11) = VPOS(7) * 1500 / 100; the liquid density of the base case (25.160 m3/h at 40.064%)",
+      "residual": "xmeas_14 - 0.62800 * xmv_7"
+    },
+    {
+      "name": "stripper_underflow_follows_valve",
+      "description": "teprob.f (Downs and Vogel): stream 11, FTM(13) = VPOS(8) * 1000 / 100; the liquid density of the base case (22.949 m3/h at 46.534%)",
+      "residual": "xmeas_17 - 0.49317 * xmv_8"
+    },
+    {
+      "name": "steam_follows_valve",
+      "description": "teprob.f (Downs and Vogel): QUC = VPOS(9) * 0.03 / 100 * (100 - stripper temperature), in kg/h (* 1040 * 0.454)",
+      "residual": "xmeas_19 - 0.141648 * xmv_9 * (100 - xmeas_18)"
+    },
+    {
+      "name": "purge_follows_valve",
+      "description": "teprob.f (Downs and Vogel): FTM(10) = VPOS(6) * 0.151169 * sqrt(separator pressure, mmHg gauge) / molecular weight, the weight from the purge gas analysis",
+      "residual": "xmeas_10 - 0.359 / 35.3145 * xmv_6 * 0.151169 * (xmeas_13 * 7.50062) ** 0.5 * 100 / (2 * xmeas_29 + 25.4 * xmeas_30 + 28 * xmeas_31 + 32 * xmeas_32 + 46 * xmeas_33 + 48 * xmeas_34 + 62 * xmeas_35 + 76 * xmeas_36)"
+    },
+    {
+      "name": "reactor_cooling_balance",
+      "description": "teprob.f (Downs and Vogel): heat balance of the reactor cooling water at rest (YP(37) = 0) with the agitator at 50%: the inlet temperature it implies is 35 C",
+      "residual": "xmeas_21 - (xmeas_9 - xmeas_21) * 94.954 / xmv_10 - 35"
+    },
+    {
+      "name": "condenser_cooling_balance",
+      "description": "teprob.f (Downs and Vogel): heat balance of the condenser cooling water at rest (YP(38) = 0), reactor outflow as the sum of streams 8, 9 and 10: the inlet temperature it implies is 40 C",
+      "residual": "xmeas_22 - (xmeas_9 - xmeas_22) * 37.428 * (1 - 1 / (1 + (((xmeas_5 + xmeas_10) * 98.369 + 15 * xmv_7) / 3528.73) ** 4)) / xmv_11 - 40"
+    }
+  ]
+}

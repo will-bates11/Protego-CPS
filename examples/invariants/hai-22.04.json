@@ -77,13 +77,6 @@
       "description": "Data points table of the HAI technical details (hai_dataset_technical_details.pdf): P1_PP02R is the running state and P1_PP02D the start command of the pump",
       "holds": "p1_pp02r == p1_pp02d",
       "for": 5
-    },
-    {
-      "name": "speed_follows_demand",
-      "description": "HAI technical details (hai_dataset_technical_details.pdf): P2-SC maintains the speed SIT01 as close as possible to the setpoint AutoSD",
-      "when": "p2_onoff == 1",
-      "residual": "p2_sit01 - p2_autosd",
-      "for": 60
     }
   ]
 }
