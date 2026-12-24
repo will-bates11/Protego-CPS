@@ -102,7 +102,7 @@ audit:
 # `docker run` options, for example a proxy.
 # Only what the build reads is copied: a virtual environment in the repository
 # takes minutes to copy from a Windows host.
-LOCK_IMAGE ?= python:3.15.2-slim@sha256:63bb298d2b7b88f176f51b5189f54ce6535c997682ea70885d2132f5d473a8a5
+LOCK_IMAGE ?= python:3.15.3-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 PIP_TOOLS_VERSION ?= 7.6.1
 DOCKER_LOCK_ARGS ?=
 # $(1): extra pip-compile options; $(2): the lock file. The MQTT bridge's lock

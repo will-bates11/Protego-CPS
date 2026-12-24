@@ -1,7 +1,7 @@
 # Development image for `make check-container`: the repository with its
 # development dependencies, so that the gate runs on Linux from any machine
 # with Docker. Not a deployment image; that is Dockerfile.
-FROM python:3.15.2-slim@sha256:63bb298d2b7b88f176f51b5189f54ce6535c997682ea70885d2132f5d473a8a5
+FROM python:3.15.3-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends make \
