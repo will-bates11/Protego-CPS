@@ -5,9 +5,10 @@ Downloads, verifies and prepares Apache Kafka for local development.
 .DESCRIPTION
 Downloads the Kafka release archive and its published SHA-512 checksum,
 refuses to continue if they do not match, extracts the archive with tar,
-points the log directory inside the installation, and formats storage for a
-single-node KRaft broker (Kafka 4 has no ZooKeeper). Requires Java 17 or
-newer on PATH and tar (included with Windows 10 1803 and later).
+points the log directory inside the installation, makes the broker listen on
+this machine only, and formats storage for a single-node KRaft broker (Kafka 4
+has no ZooKeeper). Requires Java 17 or newer on PATH and tar (included with
+Windows 10 1803 and later).
 
 Afterwards start the broker and create the topics with scripts\start_kafka.bat.
 
@@ -18,7 +19,9 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_kafka.ps1
 param(
     [string]$Version = "4.3.1",
     [string]$ScalaVersion = "2.13",
-    [string]$Destination = (Join-Path (Join-Path $PSScriptRoot "..") "kafka"),
+    # Default: kafka\ in the repository. Set below: Windows PowerShell 5.1 started
+    # with -File leaves $PSScriptRoot empty in parameter defaults.
+    [string]$Destination = "",
     # archive.apache.org keeps every release; downloads.apache.org drops old ones.
     [string]$Mirror = "https://archive.apache.org/dist/kafka"
 )
@@ -32,14 +35,22 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 }
 
+if (-not $Destination) {
+    $Destination = Join-Path (Join-Path $PSScriptRoot "..") "kafka"
+}
 $onWindows = $env:OS -eq "Windows_NT"
 $Destination = [IO.Path]::GetFullPath($Destination)
 $name = "kafka_$ScalaVersion-$Version"
 $archive = "$name.tgz"
 
-if (Test-Path (Join-Path $Destination "bin")) {
+# meta.properties is written when the storage is formatted, the last step.
+$dataPath = Join-Path $Destination "data"
+if (Test-Path (Join-Path $dataPath "meta.properties")) {
     Write-Host "Kafka is already installed in $Destination"
     exit 0
+}
+if (Test-Path $Destination) {
+    throw "$Destination exists but was not set up completely. Remove it and run this script again."
 }
 if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
     throw "Java 17 or newer is required on PATH to run Kafka."
@@ -83,12 +94,27 @@ finally {
 
 # Kafka's default log directory is under /tmp, which does not exist on Windows.
 $config = Join-Path (Join-Path $Destination "config") "server.properties"
-$dataDir = (Join-Path $Destination "data") -replace "\\", "/"
+$dataDir = $dataPath -replace "\\", "/"
 $lines = Get-Content $config
 if (-not ($lines -match "^log\.dirs=")) { throw "log.dirs not found in $config" }
-$lines -replace "^log\.dirs=.*", "log.dirs=$dataDir" | Set-Content -Encoding ASCII -Path $config
+# The broker has no authentication: listen on this machine only, not on every
+# network interface as Kafka's default configuration does. The address rather
+# than localhost, which Windows tries over IPv6 first, two seconds a connection.
+$listeners = "listeners=PLAINTEXT://127.0.0.1:9092,CONTROLLER://127.0.0.1:9093"
+if (-not ($lines -match "^listeners=")) { throw "listeners not found in $config" }
+$lines -replace "^log\.dirs=.*", "log.dirs=$dataDir" -replace "^(advertised\.)?listeners=.*", "`$1$listeners" |
+    Set-Content -Encoding ASCII -Path $config
 
 if ($onWindows) {
+    # Kafka's launcher puts the full path of each of its 100 or so libraries on
+    # one command line, which exceeds the 8191 characters cmd allows even in a
+    # short directory. Java expands the wildcard itself.
+    $launcher = Join-Path (Join-Path (Join-Path $Destination "bin") "windows") "kafka-run-class.bat"
+    $loop = '(?m)^for %%i in \("%BASE_DIR%\\libs\\\*"\) do \(\r?\n\s*call :concat "%%i"\r?\n\)'
+    $text = [IO.File]::ReadAllText($launcher)
+    if ($text -notmatch $loop) { throw "Unexpected contents of $launcher" }
+    $text = $text -replace $loop, 'set "CLASSPATH=%BASE_DIR%\libs\*"'
+    [IO.File]::WriteAllText($launcher, $text, [Text.Encoding]::ASCII)
     $storage = Join-Path (Join-Path (Join-Path $Destination "bin") "windows") "kafka-storage.bat"
 } else {
     $storage = Join-Path (Join-Path $Destination "bin") "kafka-storage.sh"

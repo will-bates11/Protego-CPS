@@ -407,7 +407,7 @@ Records are grouped into windows of `CORRELATION_WINDOW_SECONDS`, aligned to the
 
 Each window with a significant layer becomes a finding with the layers involved and, per layer, the anomaly count, record count, lowest score, tail probability, strong flag and up to 100 record ids. Severity is `high` when all three layers are significant, `medium` for two, and `low` for one; layers in which the source has gone silent count too (see "Sources that go silent"). One layer alone is `medium` when a record has a reading beyond a configured physical limit (see "Physical limits"). Every other single-layer finding stays `low` whatever shows it (a model, a range alert, a stuck value, a replay, paired fields that disagree, a silent source), and at the default `ALERT_MIN_SEVERITY` of medium it is stored and not sent as an alert: set `ALERT_MIN_SEVERITY=low` to be alerted on those as well. A finding is `correlated` when at least `CORRELATION_MIN_LAYERS` layers are significant. Windows whose anomalies are consistent with ordinary false positives produce no finding.
 
-On the synthetic evaluation with the default settings, over five seeds, there were no correlated false alarms with tumbling windows at 5, 60, 120 or 300 records per layer per window, and every coordinated attack was detected. With sliding windows correlated false alarms were 0.2% of windows at 60 records and 0.6% at 300. The detection service logs a warning when a window holds more than 120 records for a layer.
+On the synthetic evaluation with the default settings, over five seeds at 5, 60, 120 and 300 records per layer per window, every coordinated attack was detected and normal records alone raised no correlated finding, with tumbling and with sliding windows. Two real anomalies in different layers of a source, close in time but unrelated, do correlate (see "Across windows"). The detection service logs a warning when a window holds more than 120 records for a layer.
 
 Correlation is per source: records with the same `source_id` (see the message format in the README) are compared across layers, and each finding names its source. Different sources in the same window do not correlate with each other, and record counts are per source; a source's findings in nearby windows can (see "Across windows"). Records without a `source_id` share the source `unknown`.
 
@@ -482,20 +482,23 @@ If the error is raised after the replay check has remembered a batch's records (
 
 ### Tumbling and sliding windows
 
-With `CORRELATION_MODE=tumbling` (the default) windows are fixed, so related anomalies on either side of a window boundary fall into different windows. A network anomaly at 12:00:59 and an application error at 12:01:01 become two low-severity findings instead of one correlated finding.
+With `CORRELATION_MODE=tumbling` (the default) windows are fixed, so related anomalies on either side of a window boundary fall into different windows. A network anomaly at 12:00:59 and an application error at 12:01:01 become two findings: a low one, and a correlated one of medium severity that is linked to it (see "Across windows"). With `CORRELATION_LOOKBACK_WINDOWS=0` both would be low.
 
 With `CORRELATION_MODE=sliding` a window of the same length starts every quarter window, so each record belongs to four overlapping windows, and any two anomalies at most three quarters of a window apart share a window wherever the boundaries fall. One attack then makes several overlapping windows significant, so only the best are reported: of a chain of overlapping windows, the window with the most significant layers (then the fewest anomalous records, then the earliest) is kept, and windows overlapping a kept window are dropped. Each reported finding is one real window of `CORRELATION_WINDOW_SECONDS`. A finding is reported once no later window could overlap it, which with the default settings adds up to 45 seconds of delay.
 
-`protego-cps evaluate --windowing` compares both modes on the standard scenarios and on two-layer attacks (network and application) whose anomalies straddle a window boundary, 5% to 50% of a window apart. Over five seeds with the default settings:
+`protego-cps evaluate --windowing` compares both modes on the standard scenarios and on two-layer attacks (network and application) whose anomalies straddle a window boundary, 5% to 50% of a window apart. Measured on 2026-12-24 over five seeds of 500 windows, with the default settings and without links between windows (`CORRELATION_LOOKBACK_WINDOWS=0`):
 
 | Scenario | Tumbling | Sliding |
 |----------|----------|---------|
 | Attacks within one window: detected | 100% | 100% |
-| Attacks straddling a boundary: detected | 0% | 100%, one finding each |
-| Correlated false alarms, 5 records per layer per window | 0 | 0 |
-| Correlated false alarms, 60 records per layer per window | 0 | 0.17% of windows |
+| Attacks straddling a boundary: detected | 100%, 1.2 correlated findings each | 100%, one finding each |
+| The same without links | 0% | 100%, one finding each |
+| Correlated false alarms, 5 records per layer per window | 0.96% of windows | 0.84% |
+| The same without links | 0 | 0 |
+| Correlated false alarms, 60 records per layer per window | 0.88% of windows | 0.68% |
+| The same without links | 0 | 0.04% |
 
-Sliding windows cost more false alarms in busy windows because unrelated anomalies further apart can now share a window. Tumbling stays the default; choose sliding when attacks spread across layers over seconds matter more than a small rise in false alarms, and keep windows at about 60 records per layer or fewer. (Session windows, which open at an anomaly and close after a quiet gap, were not implemented: their length depends on the anomalies themselves, which biases the record-count test that keeps false alarms down.)
+The false alarms are pairs of unrelated single-layer anomalies, which the standard scenarios put in 5% of the windows; without those there were none in either mode, at up to 300 records per window. With links, the two modes find the same attacks: sliding windows report an attack across a boundary as one finding rather than sometimes two, tumbling windows report without the added delay. Tumbling stays the default. (Session windows, which open at an anomaly and close after a quiet gap, were not implemented: their length depends on the anomalies themselves, which biases the record-count test that keeps false alarms down.)
 
 Records that arrive after every window containing them has been reported are correlated on their own, as with tumbling windows.
 

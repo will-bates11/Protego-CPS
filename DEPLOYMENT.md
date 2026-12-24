@@ -252,6 +252,10 @@ REM Then stop the generator in its window, and start it again with anomalies
 protego-cps-generate --anomaly-rate 0.01 --sources 3
 ```
 
+`protego-cps findings` lists what was found. A finding appears one to two and a half minutes after its anomaly: a one-minute window is reported at the first detection cycle after it and one more minute have passed.
+
+The broker listens on 127.0.0.1 only and has no authentication. If PostgreSQL listens on IPv4 only, as a container published on 127.0.0.1 does, set `DB_HOST=127.0.0.1`: Windows tries `localhost` over IPv6 first, which adds two seconds to every connection and delays detection by minutes.
+
 On Windows the private key file's permissions are not checked; restrict it to the training account with the file's security settings.
 
 `setup_kafka.ps1` accepts `-Version`, `-Destination` and `-Mirror`. It refuses to install when the archive does not match Apache's published checksum. On Windows, stop `protego-cps detect` with Ctrl+C. Docker Desktop or WSL with the compose stack remains the simpler option.

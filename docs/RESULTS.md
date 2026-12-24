@@ -25,6 +25,7 @@ Read with these in mind:
 - **Only one layer is measured.** The datasets hold process readings only, so cross-layer correlation, which distinguishes this project, is not measured by them; the synthetic evaluation is the only measure of it.
 - **HAI and BATADAL are not independent.** The detector's threshold and window significance were chosen on HAI 21.03's test split, the relation models were developed on HAI 21.03 and 22.04, and the check of the training regime on all four HAI versions and BATADAL. Tennessee Eastman and SKAB were held out: no setting was chosen on them.
 - **The relation rows were measured again on 2026-11-26**, when readings outside the training regime stopped hiding a record's other tags (#159; see "Outside the training regime" in [DETECTION.md](DETECTION.md)). The whole-plant model went from 115 to 124 of the four HAI versions' 198 attacks, with fewer false alarm episodes on HAI 21.03 and the same on the others; it lost three attacks on HAI 21.03 and two on HAI 23.05.
+- **Every table on this page was measured again on 2026-12-24** with the same figures.
 - **SKAB's row is a failure, shown as one.** Its detections are chance (see its table).
 - **No configuration is best on every plant**, and a choice made on other plants does not carry over (see "Further datasets" in [EVALUATION.md](EVALUATION.md)). `protego-cps evaluate --injected` ranks configurations on a site's own records.
 
@@ -210,4 +211,4 @@ export DB_MOCK=true   # no database is needed; without this the command asks for
 DETECTOR_CONTAMINATION=0.00003 protego-cps evaluate --dataset hai --version 21.03 --download --config plant_dynamics
 ```
 
-The report is JSON. `--config` runs only the named configurations (default: all). On a four-core machine, `plant_dynamics` on HAI 21.03 took about two minutes and 4.1 GB of memory, and a full run about nine minutes. Files go to `datasets/`, which git ignores; nothing from a dataset is in this repository.
+The report is JSON. `--config` runs only the named configurations (default: all). On a four-core machine, `plant_dynamics` on HAI 21.03 took about two minutes and 4.7 GB of memory, and a full run about nine minutes. Files go to `datasets/`, which git ignores; nothing from a dataset is in this repository.
