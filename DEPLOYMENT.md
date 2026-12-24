@@ -1264,7 +1264,7 @@ docker compose up -d
 
 ### Upgrading from a version before 0.1.0
 
-Versions before 0.1.0 stored models as pickles, with manifests signed by the shared `MODEL_SIGNING_KEY`. Since 0.2.0 nothing in the package reads them: a pickle model is not looked at, a manifest of that kind is rejected (`unsupported_manifest`), and the layer waits for a model. Create a key pair and retrain (see "Model integrity" in [docs/DETECTION.md](docs/DETECTION.md)), or upgrade through 0.1.0, which could convert such models (see that version's DEPLOYMENT.md), and then to this version. `MODEL_SIGNING_KEY` is obsolete: remove it. Until it is removed the detection service refuses to start, so that the shared secret leaves its environment, and training warns.
+Models of versions before 0.1.0 (pickles, signed with the shared secret `MODEL_SIGNING_KEY`) are not read: create a key pair and retrain (see "Model integrity" in [docs/DETECTION.md](docs/DETECTION.md)). `MODEL_SIGNING_KEY` is ignored; remove it from the environment.
 
 ### Updates
 

@@ -38,7 +38,6 @@ from protego_cps.config.settings import (
     LOGGING,
     MODEL_DIR,
     MODEL_KEYS,
-    OBSOLETE_SIGNING_KEY,
     SERVICE,
     STATUS,
 )
@@ -152,14 +151,6 @@ def detector_trusted_keys():
         misconfiguration cannot put signing power back in the detection service,
         or if MODEL_TRUSTED_KEYS_FILE is unset or invalid.
     """
-    if OBSOLETE_SIGNING_KEY:
-        # Kept for one release after the shared secret's last use (#52), so a
-        # deployment that still distributes it to the detection service notices.
-        raise ConfigError(
-            "MODEL_SIGNING_KEY is set, but it is obsolete: models are signed with an Ed25519 "
-            "key and the detection service holds public keys only "
-            "(MODEL_TRUSTED_KEYS_FILE); remove it"
-        )
     present = [
         name
         for name, value in (
@@ -586,11 +577,6 @@ def cmd_train(args):
                 "--export-training-data must be outside MODEL_DIR, which the detection "
                 "service can read"
             )
-    if OBSOLETE_SIGNING_KEY:
-        logger.warning(
-            "MODEL_SIGNING_KEY is set but obsolete: models are signed with "
-            "MODEL_SIGNING_KEY_FILE; remove it"
-        )
     logger.info("Signing models with key %s", args.signer.key_id)
     try:
         bundles = train_models(

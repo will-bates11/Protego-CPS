@@ -596,7 +596,7 @@ The signature covers the ASCII string `protego-cps.model-manifest.v2`, a newline
 Keys:
 
 - `protego-cps keygen --out DIR` writes `DIR/model_signing_key.pem` (mode 0600) and `DIR/model_signing_key.pub.pem`, and prints the `key_id`. `--trust FILE` also appends the public key to a trusted keys file, `--name` chooses another file name, `--passphrase-file FILE` encrypts the private key (then set `MODEL_SIGNING_KEY_PASSPHRASE_FILE` for the trainer), and `--if-missing` succeeds without changes when the key pair exists. It never overwrites a key.
-- The trainer refuses a private key file that the group or others can access, and the detection service refuses to start when any private key setting (`MODEL_SIGNING_KEY_FILE`, `MODEL_SIGNING_KEY_PASSPHRASE_FILE`, or the old `MODEL_SIGNING_KEY`) is present, or when the trusted keys file holds a private key.
+- The trainer refuses a private key file that the group or others can access, and the detection service refuses to start when a private key setting (`MODEL_SIGNING_KEY_FILE` or `MODEL_SIGNING_KEY_PASSPHRASE_FILE`) is present, or when the trusted keys file holds a private key.
 - Keep the private key with the trainer only, ideally in a secrets store, and back it up; models signed with a lost key keep working, but new models need a new key (see rotation).
 - Back up manifests together with model files.
 - The manifest records the scikit-learn version; a mismatch on load is logged as a warning.

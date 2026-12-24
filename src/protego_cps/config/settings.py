@@ -59,10 +59,6 @@ class Settings:
     model_keys: dict = field(default_factory=dict)
     # The build the code came from (see _build()), recorded in model provenance.
     build: dict = field(default_factory=dict)
-    # Whether MODEL_SIGNING_KEY, the shared secret of versions before 0.1.0, is
-    # still set. Its value is not kept; the detection service refuses to start
-    # with it and training warns.
-    obsolete_signing_key: bool = False
 
 
 def _get(env, name, default=None):
@@ -614,7 +610,6 @@ def load_settings(env=None):
         features=_features(env),
         model_keys=_model_keys(env),
         build=_build(env),
-        obsolete_signing_key=bool(env.get("MODEL_SIGNING_KEY")),
     )
 
 
@@ -628,7 +623,6 @@ LOGGING = SETTINGS.logging
 # Relative paths resolve against the working directory.
 MODEL_DIR = SETTINGS.model_dir
 MODEL_KEYS = SETTINGS.model_keys
-OBSOLETE_SIGNING_KEY = SETTINGS.obsolete_signing_key
 INGESTION = SETTINGS.ingestion
 DETECTION = SETTINGS.detection
 CORRELATION = SETTINGS.correlation

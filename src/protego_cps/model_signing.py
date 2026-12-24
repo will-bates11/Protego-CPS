@@ -221,8 +221,7 @@ def load_signer(path: str, passphrase_path: str | None = None) -> Signer:
     if b"-----BEGIN" not in data:
         raise ConfigError(
             "MODEL_SIGNING_KEY_FILE does not hold a PEM private key. It names an Ed25519 "
-            "private key (create one with `protego-cps keygen`); the shared secret of "
-            "versions before 0.1.0 is no longer used"
+            "private key (create one with `protego-cps keygen`)"
         )
     try:
         key = serialization.load_pem_private_key(data, password=passphrase)

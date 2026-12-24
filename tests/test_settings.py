@@ -30,7 +30,6 @@ def test_mock_mode_defaults():
     assert s.kafka["max_message_bytes"] == 65536
     assert s.logging == {"log_file": "logs/cps_detection.log", "log_level": "INFO"}
     assert s.model_dir == "models"
-    assert s.obsolete_signing_key is False
     assert s.model_keys == {
         "signing_key_file": None,
         "signing_key_passphrase_file": None,
@@ -239,13 +238,8 @@ def test_model_key_paths():
     }
 
 
-def test_the_obsolete_signing_secret_is_noted_but_not_kept():
-    # MODEL_SIGNING_KEY signed models before 0.1.0 (#52): only that it is set is recorded.
-    key = "k" * 40
-    s = load(DB_MOCK="true", MODEL_SIGNING_KEY=key)
-    assert s.obsolete_signing_key is True
-    assert key not in repr(s)
-    assert load(DB_MOCK="true", MODEL_SIGNING_KEY="").obsolete_signing_key is False
+def test_the_signing_secret_of_versions_before_0_1_0_is_ignored():
+    assert load(DB_MOCK="true", MODEL_SIGNING_KEY="k" * 40) == load(DB_MOCK="true")
 
 
 # Ingestion and detection

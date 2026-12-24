@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import pickle
+import subprocess
+import sys
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -443,10 +445,12 @@ def test_passphrase_for_unencrypted_key_refused(tmp_path):
         load_signer(path, passphrase)
 
 
-def test_old_hmac_secret_in_key_file_explains_the_change(tmp_path):
+def test_a_key_file_that_is_not_pem_is_refused_without_showing_it(tmp_path):
     path = _write_key(tmp_path / "k", b"0123456789abcdef0123456789abcdef\n")
-    with pytest.raises(ConfigError, match="no longer used"):
+    with pytest.raises(ConfigError, match="does not hold a PEM private key") as refused:
         load_signer(path)
+    assert "0123456789abcdef" not in str(refused.value)
+    assert "0.1.0" not in str(refused.value)
 
 
 def test_non_ed25519_private_key_refused(tmp_path):
@@ -582,11 +586,33 @@ def test_detect_refuses_a_private_key_setting(monkeypatch, capsys, setting, valu
     assert "must not hold a signing key" in capsys.readouterr().err
 
 
-@pytest.mark.usefixtures("restore_root_logging", "detector_keys")
-def test_detect_refuses_the_old_hmac_secret(monkeypatch, capsys):
-    monkeypatch.setattr(main, "OBSOLETE_SIGNING_KEY", True)
-    assert main.main(["detect", "--no-ingest"]) == 2
-    assert "MODEL_SIGNING_KEY is set, but it is obsolete" in capsys.readouterr().err
+def test_detect_ignores_the_shared_secret_of_versions_before_0_1_0(key_files):
+    # In a fresh interpreter, since the settings are read from the environment on import.
+    from test_cli import _empty_environment
+
+    secret = "k" * 40
+    code = (
+        "import sys\n"
+        "from protego_cps.cli import main\n"
+        "async def run(*args, trusted_keys, **kwargs):\n"
+        "    print('started with', *trusted_keys.keys)\n"
+        "main.detect_forever = run\n"
+        "sys.exit(main.main(['detect', '--no-ingest']))\n"
+    )
+    env = {
+        **_empty_environment(),
+        "DB_MOCK": "true",
+        "LOG_FILE": "",
+        "STATUS_PORT": "0",
+        "MODEL_TRUSTED_KEYS_FILE": str(key_files.trusted),
+        "MODEL_SIGNING_KEY": secret,
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"started with {key_files.key_id}" in result.stdout
+    assert secret not in result.stdout + result.stderr
 
 
 @pytest.mark.usefixtures("restore_root_logging")
@@ -702,14 +728,6 @@ def test_a_pickle_model_of_an_earlier_version_is_not_loaded(tmp_path, caplog):
         assert not service.load_models()
     assert _Exploit.executed is False
     assert path.exists()
-
-
-@pytest.mark.usefixtures("restore_root_logging", "trainer_keys")
-def test_training_warns_about_the_obsolete_secret(monkeypatch, capsys, storage):
-    monkeypatch.setattr(main, "OBSOLETE_SIGNING_KEY", True)
-    monkeypatch.setattr(main, "_prepare_storage", lambda: storage)
-    main.main(["train"])
-    assert "MODEL_SIGNING_KEY is set but obsolete" in capsys.readouterr().err
 
 
 # metrics

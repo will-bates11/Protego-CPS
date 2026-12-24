@@ -4,6 +4,10 @@ Notable changes to this project are recorded here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Removed
+
+- The last checks for `MODEL_SIGNING_KEY`, the shared secret that signed models before 0.1.0 (#145). The detection service no longer refuses to start while it is set, and training no longer warns: both ignore it. If it is still in an environment, remove it. Models are signed and verified as before, and the detection service still refuses to start with a private key setting.
+
 ## [0.2.0] - 2026-12-24
 
 Before upgrading from 0.1.0, stop the detection service, since the new one refuses to start beside a running 0.1.0 service, and read "Changed" and "Removed": models trained with the Isolation Forest or One-Class SVM detectors, or with other relation settings than the configured ones, are refused until retrained, and pickle models from before 0.1.0 are no longer converted.
